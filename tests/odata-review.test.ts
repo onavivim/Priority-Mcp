@@ -132,6 +132,10 @@ describe('client address', () => {
     expect(() => adminConfig({ PRIORITY_ADMIN_TRUSTED_PROXY: '10.0.0.0/' })).toThrow(/Malformed/);
     expect(() => adminConfig({ PRIORITY_ADMIN_TRUSTED_PROXY: '10.0.0.0/99' })).toThrow(/Malformed/);
     expect(() => adminConfig({ PRIORITY_ADMIN_TRUSTED_PROXY: 'not-an-ip' })).toThrow(/Malformed/);
+    expect(() => adminConfig({ PRIORITY_ADMIN_TRUSTED_PROXY: '10.0.0.0/7' })).toThrow(/too broad/);
+    expect(() => adminConfig({ PRIORITY_ADMIN_TRUSTED_PROXY: '::/1' })).toThrow(/too broad/);
+    expect(clientAddress('10.1.2.3', '198.51.100.4', ['::ffff:10.0.0.0/104'])).toBe('198.51.100.4');
+    expect(clientAddress('::ffff:127.0.0.1', '203.0.113.9', ['127.0.0.1'])).toBe('203.0.113.9');
     expect(
       adminConfig({ PRIORITY_ADMIN_TRUSTED_PROXY: '10.0.0.0/8, 2001:db8::/32' }).trustedProxies,
     ).toEqual(['10.0.0.0/8', '2001:db8::/32']);

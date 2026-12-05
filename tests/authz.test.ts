@@ -42,11 +42,12 @@ describe('names', () => {
         passwordHash: null,
       }).displayName,
     ).toBe('עדה לוי');
-    expect(() => store.createRole('sales!', '')).toThrow(/Hebrew or Latin/);
-    expect(() => store.createRole('sales\u202E', '')).toThrow(/Hebrew or Latin/);
-    expect(() => store.createRole('аdmin', '')).toThrow(/Hebrew or Latin/);
-    expect(() => store.createRole('админ', '')).toThrow(/Hebrew or Latin/);
-    expect(() => store.createRole('αδμιν', '')).toThrow(/Hebrew or Latin/);
+    expect(() => store.createRole('sales!', '')).toThrow(/Hebrew or unaccented Latin/);
+    expect(() => store.createRole('sales\u202E', '')).toThrow(/Hebrew or unaccented Latin/);
+    expect(() => store.createRole('аdmin', '')).toThrow(/Hebrew or unaccented Latin/);
+    expect(() => store.createRole('админ', '')).toThrow(/Hebrew or unaccented Latin/);
+    expect(() => store.createRole('αδμιν', '')).toThrow(/Hebrew or unaccented Latin/);
+    expect(() => store.createRole('café', '')).toThrow(/é/);
     store.createRole('Sales', '');
     expect(() => store.createRole('sales', '')).toThrow(/already exists/i);
     expect(

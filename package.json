@@ -44,7 +44,7 @@
     "web:start": "node dist/web/index.js",
     "admin:setup": "npm run build && node dist/admin/setup.js",
     "admin:start": "node dist/admin/index.js",
-    "admin:unlock": "npm run build && node dist/admin/unlock.js",
+    "admin:unlock": "node dist/admin/unlock.js",
     "test:web": "vitest run tests/web",
     "test:mcp": "npm run build && node scripts/smoke.mjs",
     "test": "vitest run",

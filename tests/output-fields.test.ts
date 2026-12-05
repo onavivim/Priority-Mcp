@@ -23,8 +23,10 @@ function scannedRenames(): Map<string, Set<string>> {
     for (const match of source.matchAll(/(\w+)\s*:\s*([^,\n]{0,200})/g)) {
       const key = match[1] ?? '';
       const fields = [
-        ...(match[2] ?? '').matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\.([A-Z][A-Z0-9_]{2,})\b/g),
-        ...(match[2] ?? '').matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\[['"]([A-Z][A-Z0-9_]{2,})['"]\]/g),
+        ...(match[2] ?? '').matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\??\.([A-Z][A-Z0-9_]{2,})\b/g),
+        ...(match[2] ?? '').matchAll(
+          /\b[A-Za-z_][A-Za-z0-9_]*\??\.?\[['"]([A-Z][A-Z0-9_]{2,})['"]\]/g,
+        ),
       ].map((item) => item[1] ?? '');
       if (!/^[a-z][A-Za-z0-9_]{2,}$/.test(key) || fields.length === 0) continue;
       if (

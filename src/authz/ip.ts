@@ -21,6 +21,7 @@ export function parseTrustedProxy(rule: string): IpNetwork {
     if (!Number.isInteger(bits) || bits < 1 || bits > 32) {
       throw new Error(`Malformed trusted proxy "${rule}".`);
     }
+    assertPrefixWidth(rule, 4, bits);
     return { version: 4, base: BigInt(v4), bits };
   }
   const v6 = parseIpv6(host);
@@ -29,6 +30,12 @@ export function parseTrustedProxy(rule: string): IpNetwork {
   if (!Number.isInteger(bits) || bits < 1 || bits > 128) {
     throw new Error(`Malformed trusted proxy "${rule}".`);
   }
+  const mapped = ipv4Mapped(v6, bits);
+  if (mapped) {
+    assertPrefixWidth(rule, 4, mapped.bits);
+    return { version: 4, base: mapped.base, bits: mapped.bits };
+  }
+  assertPrefixWidth(rule, 6, bits);
   return { version: 6, base: v6, bits };
 }
 
@@ -108,6 +115,21 @@ function parseIpv6(value: string): bigint | null {
   const groups = [...left, ...Array.from({ length: missing }, () => '0'), ...right];
   if (groups.length !== 8 || groups.some((group) => !/^[0-9a-f]{1,4}$/.test(group))) return null;
   return groups.reduce((acc, group) => (acc << 16n) + BigInt(Number.parseInt(group, 16)), 0n);
+}
+
+function assertPrefixWidth(rule: string, version: 4 | 6, bits: number) {
+  const minimum = version === 4 ? 8 : 16;
+  if (bits < minimum) {
+    throw new Error(
+      `Trusted proxy "${rule}" is too broad. IPv4 prefixes must be /8 or longer, and IPv6 prefixes /16 or longer.`,
+    );
+  }
+}
+
+/** ::ffff:0:0/96 plus an IPv4 prefix. A prefix wider than that stays IPv6. */
+function ipv4Mapped(value: bigint, bits: number): { base: bigint; bits: number } | null {
+  if (bits < 96 || value >> 32n !== 0xffffn) return null;
+  return { base: value & 0xffffffffn, bits: bits - 96 };
 }
 
 function networkPrefix(value: bigint, bits: number, width: number): bigint {

@@ -101,7 +101,7 @@ function requireLabel(value: string, kind: 'Role name' | 'Display name'): string
     throw new AuthzError(
       400,
       kind === 'Role name'
-        ? 'Role name must be 1–64 characters: Hebrew or Latin letters, digits, spaces, hyphens, or underscores.'
+        ? 'Role name must be 1–64 characters: Hebrew or unaccented Latin letters (A–Z), digits, spaces, hyphens, or underscores. Accented letters such as é are not accepted.'
         : `${kind} must be 1–64 characters: letters (any language), digits, spaces, dots, hyphens, or underscores.`,
     );
   }
@@ -262,7 +262,8 @@ export class AuthzStore {
       ) STRICT;
       CREATE TABLE IF NOT EXISTS audit_retention (
         id INTEGER PRIMARY KEY CHECK (id = 1),
-        cutoff_ms INTEGER NOT NULL
+        cutoff_ms INTEGER NOT NULL,
+        retain_ms INTEGER NOT NULL DEFAULT 0
       ) STRICT;
       INSERT OR IGNORE INTO audit_retention (id, cutoff_ms) VALUES (1, 0);
       CREATE TABLE IF NOT EXISTS audit_windows (
@@ -283,12 +284,43 @@ export class AuthzStore {
           OR OLD.at >= COALESCE((SELECT cutoff_ms FROM audit_retention WHERE id = 1), 0)
         BEGIN SELECT RAISE(ABORT, 'Audit log is append-only'); END;
     `);
+    this.migrateAuditRetention();
     this.migratePermissionScope();
     this.migrateRoleNameKey();
     this.migrateLoginTables();
-    if ((this.limits.retainMs ?? 90 * 24 * 60 * 60 * 1000) <= 0) {
-      this.db.prepare('UPDATE audit_retention SET cutoff_ms=0 WHERE id=1').run();
+    const retainMs = this.limits.retainMs ?? 90 * 24 * 60 * 60 * 1000;
+    if (retainMs <= 0) {
+      this.db.prepare('UPDATE audit_retention SET cutoff_ms=0, retain_ms=0 WHERE id=1').run();
+    } else {
+      this.db.prepare('UPDATE audit_retention SET retain_ms=? WHERE id=1').run(retainMs);
     }
+  }
+
+  private migrateAuditRetention() {
+    const columns = this.db.prepare('PRAGMA table_info(audit_retention)').all() as Array<{
+      name?: string;
+    }>;
+    if (!columns.some((column) => column.name === 'retain_ms')) {
+      this.db.exec('ALTER TABLE audit_retention ADD COLUMN retain_ms INTEGER NOT NULL DEFAULT 0');
+    }
+    this.db.exec(`
+      DROP TRIGGER IF EXISTS audit_retention_cutoff;
+      CREATE TRIGGER audit_retention_cutoff BEFORE UPDATE ON audit_retention
+        WHEN NOT (
+          (NEW.retain_ms <= 0 AND NEW.cutoff_ms = 0)
+          OR (
+            NEW.retain_ms >= OLD.retain_ms
+            AND NEW.retain_ms > 0
+            AND NEW.cutoff_ms >= OLD.cutoff_ms
+            AND NEW.cutoff_ms <= (
+              CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) - OLD.retain_ms + 2000
+            )
+          )
+        )
+        BEGIN
+          SELECT RAISE(ABORT, 'Audit retention cutoff cannot move backward or past the retention line');
+        END;
+    `);
   }
 
   private migrateRoleNameKey() {
@@ -823,14 +855,18 @@ export class AuthzStore {
    * lock the account, and a source that signed in during the window is not slowed.
    */
   loginDelay(username: string, ip: string): number {
-    this.pruneLoginState(username);
-    const pair = this.throttleWait(this.pairBucket(username, ip));
-    if (pair > 0) return pair;
+    this.pruneLoginState();
+    return this.throttleWait(this.pairBucket(username, ip));
+  }
+
+  /** One-second pause for a new source after many failures. The attempt still proceeds. */
+  accountDelay(username: string, ip: string): number {
+    this.pruneLoginState();
     return this.accountSlowdown(username, ip);
   }
 
   recordLoginFailure(username: string, ip: string) {
-    this.pruneLoginState(username);
+    this.pruneLoginState();
     this.bumpThrottle(this.pairBucket(username, ip), this.limits.ipBackoffMs ?? 15 * 60_000, 3);
     this.noteLoginSource(username, ip, false);
   }
@@ -864,7 +900,7 @@ export class AuthzStore {
   }
 
   private pairBucket(username: string, ip: string) {
-    return `${this.userTag(username)}:${hashToken(ip || 'unknown')}`;
+    return `${this.userTag(username)}:${hashToken(loginSourceKey(ip || 'unknown'))}`;
   }
 
   private accountSlowdown(username: string, ip: string): number {
@@ -891,7 +927,7 @@ export class AuthzStore {
          ON CONFLICT(username, source) DO UPDATE SET slowed=1, seen_at=excluded.seen_at`,
       )
       .run(name, source, this.now());
-    return ACCOUNT_SLOW_MS;
+    return this.limits.accountBackoffMs ?? ACCOUNT_SLOW_MS;
   }
 
   private noteLoginSource(username: string, ip: string, good: boolean) {
@@ -915,11 +951,9 @@ export class AuthzStore {
       .run(name, source, now);
   }
 
-  private pruneLoginState(username: string) {
+  private pruneLoginState() {
     const cutoff = this.now() - LOGIN_WINDOW_MS;
-    this.db
-      .prepare('DELETE FROM login_sources WHERE username=? AND seen_at < ?')
-      .run(username.toLowerCase(), cutoff);
+    this.db.prepare('DELETE FROM login_sources WHERE seen_at < ?').run(cutoff);
     this.db
       .prepare('DELETE FROM login_throttle WHERE updated_at > 0 AND updated_at < ?')
       .run(cutoff);
@@ -1022,11 +1056,13 @@ export class AuthzStore {
     try {
       const retainMs = this.limits.retainMs ?? 90 * 24 * 60 * 60_000;
       if (retainMs <= 0) {
-        this.db.prepare('UPDATE audit_retention SET cutoff_ms=0 WHERE id=1').run();
+        this.db.prepare('UPDATE audit_retention SET cutoff_ms=0, retain_ms=0 WHERE id=1').run();
         return;
       }
       const cutoff = this.now() - retainMs;
-      this.db.prepare('UPDATE audit_retention SET cutoff_ms=? WHERE id=1').run(cutoff);
+      this.db
+        .prepare('UPDATE audit_retention SET cutoff_ms=?, retain_ms=? WHERE id=1')
+        .run(cutoff, retainMs);
       this.db.prepare('DELETE FROM audit_log WHERE at < ?').run(cutoff - 2000);
     } catch {
       // Best effort. The event is already inserted.

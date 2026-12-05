@@ -207,7 +207,10 @@ describe('admin login backoff', () => {
 
   it('slows an unknown source once after eight failing sources and does not lock a known address', async () => {
     const now = 1_700_000_000_000;
-    const store = new AuthzStore(':memory:', () => now, { ipBackoffMs: 60_000 });
+    const store = new AuthzStore(':memory:', () => now, {
+      ipBackoffMs: 60_000,
+      accountBackoffMs: 30,
+    });
     const password = 'correct-horse-battery';
     store.upsertAdmin('admin', await hashPassword(password));
     const auth = new AdminAuth(store);
@@ -223,13 +226,50 @@ describe('admin login backoff', () => {
     for (let octet = 1; octet <= 8; octet++) {
       await expect(auth.login('admin', 'wrong', `203.0.113.${octet}`)).rejects.toThrow(/password/i);
     }
-    await expect(auth.login('admin', password, '203.0.113.9')).rejects.toThrow(/1 second/);
+    const started = Date.now();
     await expect(auth.login('admin', password, '203.0.113.9')).resolves.toMatchObject({
       token: expect.any(String),
     });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(25);
     await expect(auth.login('admin', password, '198.51.100.10')).resolves.toMatchObject({
       token: expect.any(String),
     });
+    store.close();
+  });
+
+  it('backs off a rotating IPv6 /64 as one source', async () => {
+    const now = 1_700_000_000_000;
+    const store = new AuthzStore(':memory:', () => now, { ipBackoffMs: 60_000 });
+    const password = 'correct-horse-battery';
+    store.upsertAdmin('admin', await hashPassword(password));
+    const auth = new AdminAuth(store);
+    for (const host of ['2001:db8:abcd::1', '2001:db8:abcd::2', '2001:db8:abcd::3']) {
+      await expect(auth.login('admin', 'wrong', host)).rejects.toThrow(/password/i);
+    }
+    await expect(auth.login('admin', password, '2001:db8:abcd::ffff')).rejects.toThrow(/Retry/);
+    await expect(auth.login('admin', password, '2001:db8:eeee::1')).resolves.toMatchObject({
+      token: expect.any(String),
+    });
+    store.close();
+  });
+
+  it('prunes stale sign-in sources for every username', async () => {
+    let now = 1_700_000_000_000;
+    const store = new AuthzStore(':memory:', () => now, { ipBackoffMs: 60_000 });
+    store.upsertAdmin('admin', await hashPassword('correct-horse-battery'));
+    store.db
+      .prepare(
+        'INSERT INTO login_sources (username, source, seen_at, good, slowed) VALUES (?, ?, ?, 0, 0)',
+      )
+      .run('stranger', '4:198.51.100.9', now - 16 * 60_000);
+    now += 1;
+    await expect(new AdminAuth(store).login('admin', 'wrong', '203.0.113.20')).rejects.toThrow(
+      /password/i,
+    );
+    const left = store.db
+      .prepare('SELECT COUNT(*) AS n FROM login_sources WHERE username=?')
+      .get('stranger') as { n: number };
+    expect(Number(left.n)).toBe(0);
     store.close();
   });
 
@@ -315,6 +355,24 @@ describe('audit retention clock', () => {
     expect(() => store.db.exec('DELETE FROM audit_log')).toThrow(/append-only/);
     store.close();
   });
+
+  it('refuses a retention cutoff that moves backward or into the future', () => {
+    const store = new AuthzStore(':memory:', () => Date.now(), {
+      retainMs: 60_000,
+      auditPerMinute: 100,
+    });
+    store.audit(entry);
+    expect(() =>
+      store.db
+        .prepare('UPDATE audit_retention SET cutoff_ms=? WHERE id=1')
+        .run(Date.now() + 86_400_000),
+    ).toThrow(/cutoff/);
+    expect(() =>
+      store.db.prepare('UPDATE audit_retention SET cutoff_ms=? WHERE id=1').run(1),
+    ).toThrow(/cutoff/);
+    expect(() => store.db.exec('DELETE FROM audit_log')).toThrow(/append-only/);
+    store.close();
+  });
 });
 
 describe('admin unlock command', () => {
@@ -322,7 +380,7 @@ describe('admin unlock command', () => {
     const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as {
       scripts: Record<string, string>;
     };
-    expect(pkg.scripts['admin:unlock']).toBe('npm run build && node dist/admin/unlock.js');
+    expect(pkg.scripts['admin:unlock']).toBe('node dist/admin/unlock.js');
     const dir = mkdtempSync(join(tmpdir(), 'priority-unlock-'));
     const dbPath = join(dir, 'authz.sqlite');
     const now = 1_700_000_000_000;

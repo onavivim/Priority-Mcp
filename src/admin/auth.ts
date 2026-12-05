@@ -35,6 +35,8 @@ export class AdminAuth {
         `Too many sign-in attempts. Retry in ${Math.ceil(wait / 1000)} seconds.`,
       );
     }
+    const slow = this.store.accountDelay(username, ip);
+    if (slow > 0) await delay(slow);
     const account = this.store.credential(username);
     const verified = await verifyPassword(password, account?.passwordHash ?? (await this.dummy));
     if (verified && account && !account.disabled && account.isAdmin) {
@@ -71,4 +73,8 @@ export class AdminAuth {
     });
     throw new AuthzError(401, 'Unknown username or password.');
   }
+}
+
+function delay(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
