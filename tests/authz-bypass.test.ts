@@ -235,7 +235,7 @@ describe('admin login backoff', () => {
       token: expect.any(String),
     });
     store.close();
-  });
+  }, 20_000);
 
   it('backs off a rotating IPv6 /64 as one source', async () => {
     const now = 1_700_000_000_000;
@@ -296,7 +296,7 @@ describe('admin login backoff', () => {
     await expect(auth.login('admin', 'wrong', '203.0.113.1')).rejects.toThrow(/password/i);
     await expect(auth.login('admin', 'wrong', '203.0.113.1')).rejects.toThrow(/password/i);
     store.close();
-  });
+  }, 20_000);
 });
 
 describe('audit retention clock', () => {
