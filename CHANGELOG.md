@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `priority_print_document` downloads are pinned to the Priority host, require HTTPS (loopback HTTP only), and do not follow redirects.
 - Logs redact `priorityAppKey` / `PRIORITY_APP_KEY` / `X-App-Key` along with the PAT and password.
 - The release workflow installs with `npm ci --ignore-scripts`.
+- Override `cross-spawn` to 7.1.2. The MCP SDK pulled 7.0.6, which Node 24 `npm audit` rejects.
 
 ## [0.3.0] - 2026-11-29
 
