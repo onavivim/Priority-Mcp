@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { z } from 'zod';
+import { fieldRulesFor, runWithFieldRules } from '../authz/field-guard.js';
 import { redactToolResult } from '../authz/redact.js';
 import {
   type SessionAuth,
@@ -99,61 +100,78 @@ export function toolRegistry(
                 : {}),
               workClass: workClassForTool(name),
             });
-            return withOperation(context, async () => {
-              const started = performance.now();
-              let outcome: 'ok' | 'error' | 'cancelled' | 'incomplete' = 'ok';
-              try {
-                const result = await callback(...args);
-                if (result.isError) outcome = 'error';
-                const serializationStarted = performance.now();
-                let payload: unknown = result.structuredContent;
-                if (payload === undefined) {
-                  const content = result.content.find((c) => c.type === 'text');
-                  try {
-                    payload = content?.type === 'text' ? JSON.parse(content.text) : {};
-                  } catch {
-                    payload = { message: content?.type === 'text' ? content.text : '' };
+            const execute = () =>
+              withOperation(context, async () => {
+                const started = performance.now();
+                let outcome: 'ok' | 'error' | 'cancelled' | 'incomplete' = 'ok';
+                try {
+                  const result = await callback(...args);
+                  if (result.isError) outcome = 'error';
+                  const serializationStarted = performance.now();
+                  let payload: unknown = result.structuredContent;
+                  if (payload === undefined) {
+                    const content = result.content.find((c) => c.type === 'text');
+                    try {
+                      payload = content?.type === 'text' ? JSON.parse(content.text) : {};
+                    } catch {
+                      payload = { message: content?.type === 'text' ? content.text : '' };
+                    }
                   }
-                }
-                const evidence =
-                  payload && typeof payload === 'object'
-                    ? (payload as Record<string, unknown>)
-                    : {};
-                const contracts = [evidence.meta, evidence.search].filter(
-                  (value): value is Record<string, unknown> =>
-                    Boolean(value) && typeof value === 'object',
-                );
-                if (
-                  context.signal.aborted ||
-                  contracts.some(
-                    (meta) => meta.stopReason === 'cancelled' || meta.stopReason === 'deadline',
+                  const evidence =
+                    payload && typeof payload === 'object'
+                      ? (payload as Record<string, unknown>)
+                      : {};
+                  const contracts = [evidence.meta, evidence.search].filter(
+                    (value): value is Record<string, unknown> =>
+                      Boolean(value) && typeof value === 'object',
+                  );
+                  if (
+                    context.signal.aborted ||
+                    contracts.some(
+                      (meta) => meta.stopReason === 'cancelled' || meta.stopReason === 'deadline',
+                    )
                   )
-                )
-                  outcome = 'cancelled';
-                else if (!result.isError && contracts.some((meta) => meta.complete === false))
-                  outcome = 'incomplete';
-                const normalized =
-                  result.structuredContent !== undefined
-                    ? result
-                    : { ...result, ...textResult(payload) };
-                metrics?.record({
-                  phase: 'serialization',
-                  durationMs: performance.now() - serializationStarted,
-                  bytes: Buffer.byteLength(JSON.stringify(normalized)),
-                });
-                if (auth && principal) {
-                  try {
-                    const redacted = redactToolResult(normalized, principal, name, args[0]);
-                    finishToolCall(
-                      auth,
-                      principal,
-                      name,
-                      args[0],
-                      authStarted,
-                      redacted.isError ? 'error' : 'ok',
-                    );
-                    return redacted;
-                  } catch {
+                    outcome = 'cancelled';
+                  else if (!result.isError && contracts.some((meta) => meta.complete === false))
+                    outcome = 'incomplete';
+                  const normalized =
+                    result.structuredContent !== undefined
+                      ? result
+                      : { ...result, ...textResult(payload) };
+                  metrics?.record({
+                    phase: 'serialization',
+                    durationMs: performance.now() - serializationStarted,
+                    bytes: Buffer.byteLength(JSON.stringify(normalized)),
+                  });
+                  if (auth && principal) {
+                    try {
+                      const redacted = redactToolResult(normalized, principal, name, args[0]);
+                      finishToolCall(
+                        auth,
+                        principal,
+                        name,
+                        args[0],
+                        authStarted,
+                        redacted.isError ? 'error' : 'ok',
+                      );
+                      return redacted;
+                    } catch {
+                      finishToolCall(
+                        auth,
+                        principal,
+                        name,
+                        args[0],
+                        authStarted,
+                        'error',
+                        'redaction_failed',
+                      );
+                      return deniedToolResult('redaction_failed', name);
+                    }
+                  }
+                  return normalized;
+                } catch (error) {
+                  outcome = context.signal.aborted ? 'cancelled' : 'error';
+                  if (auth && principal) {
                     finishToolCall(
                       auth,
                       principal,
@@ -161,34 +179,20 @@ export function toolRegistry(
                       args[0],
                       authStarted,
                       'error',
-                      'redaction_failed',
+                      safeErrorDetail(error),
                     );
-                    return deniedToolResult('redaction_failed', name);
                   }
+                  throw error;
+                } finally {
+                  metrics?.record({
+                    phase: 'tool',
+                    durationMs: performance.now() - started,
+                    outcome,
+                  });
                 }
-                return normalized;
-              } catch (error) {
-                outcome = context.signal.aborted ? 'cancelled' : 'error';
-                if (auth && principal) {
-                  finishToolCall(
-                    auth,
-                    principal,
-                    name,
-                    args[0],
-                    authStarted,
-                    'error',
-                    safeErrorDetail(error),
-                  );
-                }
-                throw error;
-              } finally {
-                metrics?.record({
-                  phase: 'tool',
-                  durationMs: performance.now() - started,
-                  outcome,
-                });
-              }
-            });
+              });
+            if (!principal) return execute();
+            return runWithFieldRules(fieldRulesFor(principal), execute);
           },
         );
         if (!visible.has(name)) registered.disable();

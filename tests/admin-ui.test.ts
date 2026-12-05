@@ -157,6 +157,56 @@ describe('admin UI', () => {
     expect(store.authenticateToken(token ?? '')).toBeUndefined();
   });
 
+  it('accepts a same-origin browser login that sends Origin null', async () => {
+    const { store, app } = boot();
+    open.push(store);
+    const loginPage = await app.request(`${origin}/login`);
+    const html = await loginPage.text();
+    expect(html).toContain('name="referrer" content="strict-origin"');
+    expect(loginPage.headers.get('referrer-policy')).toBe('strict-origin');
+    const response = await app.request(`${origin}/login`, {
+      method: 'POST',
+      headers: {
+        origin: 'null',
+        'sec-fetch-site': 'same-origin',
+        'sec-fetch-mode': 'navigate',
+        'sec-fetch-dest': 'document',
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: cookie(loginPage, 'priority_admin_login_csrf'),
+      },
+      body: new URLSearchParams({
+        csrf: hidden(html, 'csrf'),
+        username: 'root',
+        password,
+      }),
+    });
+    expect(response.status).toBe(303);
+    expect(await response.text()).not.toContain('Cross-site');
+    expect(cookie(response, 'priority_admin_session')).toContain('priority_admin_session=');
+  });
+
+  it('rejects Origin null on a cross-site fetch', async () => {
+    const { store, app } = boot();
+    open.push(store);
+    const loginPage = await app.request(`${origin}/login`);
+    const response = await app.request(`${origin}/login`, {
+      method: 'POST',
+      headers: {
+        origin: 'null',
+        'sec-fetch-site': 'cross-site',
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: cookie(loginPage, 'priority_admin_login_csrf'),
+      },
+      body: new URLSearchParams({
+        csrf: hidden(await loginPage.text(), 'csrf'),
+        username: 'root',
+        password,
+      }),
+    });
+    expect(response.status).toBe(403);
+    expect(await response.text()).toContain('Cross-site submission blocked');
+  });
+
   it('rejects a cross-site post', async () => {
     const { store, app } = boot();
     open.push(store);

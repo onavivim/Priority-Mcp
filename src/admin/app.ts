@@ -59,7 +59,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     );
     c.header('X-Content-Type-Options', 'nosniff');
     c.header('X-Frame-Options', 'DENY');
-    c.header('Referrer-Policy', 'no-referrer');
+    c.header('Referrer-Policy', 'strict-origin');
     c.header('Cache-Control', 'no-store');
     await next();
   });
@@ -80,16 +80,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
       return;
     }
     if (c.req.method !== 'POST') throw new AuthzError(403, 'Method not allowed.');
-    const origin = c.req.header('origin');
-    const hostHeader = c.req.header('host');
-    const requestHost = new URL(c.req.url).host;
-    let originHost = '';
-    try {
-      originHost = origin ? new URL(origin).host : '';
-    } catch {
-      originHost = '';
-    }
-    if (!origin || originHost !== requestHost || (hostHeader && hostHeader !== requestHost)) {
+    if (!sameOriginSubmission(c)) {
       throw new AuthzError(403, 'Cross-site submission blocked.');
     }
     if (
@@ -416,6 +407,30 @@ async function pickerFor(fieldsFor: string | undefined): Promise<views.GrantPick
       fieldsFor: screen,
       fieldNote: error instanceof Error ? error.message : 'Field lookup failed.',
     };
+  }
+}
+
+/**
+ * Same-origin form posts. Chrome sends `Origin: null` when the page's referrer
+ * policy is `no-referrer`, so a missing or null Origin is accepted only together
+ * with a same-origin fetch metadata hint (or no hint). The cookies are
+ * SameSite=Strict and the body must still carry the CSRF token. A cross-site
+ * browser post is rejected even if it copied the token.
+ */
+function sameOriginSubmission(c: {
+  req: { url: string; header: (name: string) => string | undefined };
+}): boolean {
+  const hostHeader = c.req.header('host');
+  const requestHost = new URL(c.req.url).host;
+  if (hostHeader && hostHeader !== requestHost) return false;
+  const site = c.req.header('sec-fetch-site');
+  if (site === 'cross-site' || site === 'same-site') return false;
+  const origin = c.req.header('origin');
+  if (!origin || origin === 'null') return site === 'same-origin' || site === 'none' || !site;
+  try {
+    return new URL(origin).host === requestHost;
+  } catch {
+    return false;
   }
 }
 

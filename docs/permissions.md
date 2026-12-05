@@ -15,7 +15,7 @@ Checked on every tool call, resource read, and prompt fetch:
 | Access level | `read`, `write`, `irreversible`, `accounting`, `import` | A general reader does not get accounting or import tools. `write` does not include post, approve, close, void, delete-line, VAT export, or company costing. Those need `irreversible` as well. |
 | Tool | registered tool name | Allow one tool, or deny one tool that an access level would otherwise permit. A tool allow does not skip the entity check. |
 | Screen | `CUSTOMERS`, `PARTBALANCE_SUBFORM`, `*` | Every tool that reads or writes Priority is checked against the forms and expanded subforms it touches. `priority_list_customers` needs `CUSTOMERS`. `priority_get_stock_levels` needs `LOGPART` and `PARTBALANCE_SUBFORM`. A `LOGPART` grant cannot read customers. Generic tools also need the form named in the call, plus any `$expand` or deep-insert subform. A tool with no declared screen is denied. |
-| Field | `*PRICE`, `LOGPART.PRICE`, `sensitive-cost-price` | Hidden on every tool result, including nested subform rows. A hidden field cannot be filtered, sorted, selected, or written. `LOGPART.PRICE` hides that screen only. |
+| Field | `*PRICE`, `LOGPART.PRICE`, `sensitive-cost-price` | Hidden on the Priority response before a tool renames the column, and again on the tool result. A hidden field cannot be filtered, sorted, selected, or written, including through a renamed argument such as `salesRep` for `AGENTNAME`. `LOGPART.PRICE` hides that screen only. |
 
 Default is **deny**. A user grant replaces role grants for the same scope and value. An explicit tool deny wins over an access allow. An entity deny wins over a tool allow. `tools/list` is rebuilt from the database on each request, so a revoke hides the tool on the next list. A call is checked again even if the client still has the name.
 
@@ -37,13 +37,13 @@ Give that Priority user only the forms, fields, and actions the most privileged 
 
 ## Rate limits and the audit log
 
-MCP tool calls are limited per user (default 120 per minute, `PRIORITY_AUTHZ_CALLS_PER_MINUTE`). Further calls are denied. Audit writes are capped per username (default 60 per minute, `PRIORITY_AUDIT_PER_MINUTE`) so a flood cannot fill the disk. Arguments are truncated (`PRIORITY_AUDIT_MAX_ARG_CHARS`, default 4000). Rows older than `PRIORITY_AUDIT_RETAIN_DAYS` (default 90) and rows beyond `PRIORITY_AUDIT_MAX_ROWS` (default 100000) are removed by the server itself. Ordinary updates and deletes are rejected; the log stays append-only for every other connection.
+MCP tool calls are limited per user (default 120 per minute, `PRIORITY_AUTHZ_CALLS_PER_MINUTE`). Further calls are denied. Audit writes are capped per username (default 60 per minute, `PRIORITY_AUDIT_PER_MINUTE`) so a flood cannot fill the disk. Arguments are truncated (`PRIORITY_AUDIT_MAX_ARG_CHARS`, default 4000). The log is append-only: nothing can update a row, and nothing can delete one, except the server's own retention purge. That purge removes rows older than `PRIORITY_AUDIT_RETAIN_DAYS` (default 90) and, if the table is still over `PRIORITY_AUDIT_MAX_ROWS` (default 100000), the oldest rows.
 
 Admin sign-in uses a short per-account backoff (capped at 30 seconds) and a longer per-IP backoff (capped at 15 minutes). Failing the password from one address does not freeze the account for a fixed lockout window. The real admin can retry from the office after the short backoff. Rate-limited attempts are still written to the audit log when the audit cap allows it.
 
 ## Audit log
 
-Every tool call, resource read, prompt fetch, rejected HTTP bearer token, and admin change is appended to `audit_log`: who, when, name, arguments (passwords, tokens, app keys, cookies, and `pmcp_…` values removed), allow or deny, and status. Rows cannot be updated or deleted.
+Every tool call, resource read, prompt fetch, rejected HTTP bearer token, and admin change is appended to `audit_log`: who, when, name, arguments (passwords, tokens, app keys, cookies, and `pmcp_…` values removed), allow or deny, and status. The table is append-only. Updates are always rejected, and deletes are rejected for every connection except the server's retention purge described above.
 
 ## Admin UI
 
@@ -68,7 +68,7 @@ Suggested first role, "sales reader":
 
 A bookkeeping role allows `read`, `accounting`, and, only for the person who posts, `irreversible`. An import clerk allows `read`, `write`, and `import`. Closing a file also needs `irreversible`.
 
-Field hiding applies to every tool result, including nested subform rows. Deny `sensitive-cost-price` (global `*PRICE`, `*COST`, `COSTQUANT`) or one screen, such as `LOGPART.PRICE`. A hidden field cannot be filtered, sorted, selected, or written. The admin UI lists known screens and can load field names from Priority metadata when the admin process has the same Priority env vars.
+Field hiding applies to every tool result, including nested subform rows. The Priority value is replaced before a curated tool copies it to another name, so `AGENTNAME` does not come back as `salesRep`. Deny `sensitive-cost-price` (global `*PRICE`, `*COST`, `COSTQUANT`) or one screen, such as `LOGPART.PRICE`. A hidden field cannot be filtered, sorted, selected, or written. The admin UI lists known screens and can load field names from Priority metadata when the admin process has the same Priority env vars. Role names and display names may use letters from any language.
 
 ## Run both services
 
@@ -145,16 +145,19 @@ WantedBy=multi-user.target
 
 Bind both processes to the server's LAN address (the example above uses `192.168.1.10`). Open TCP 3000 and 8787 only from the office subnet in the host firewall. Do not publish either port to the internet.
 
-Put TLS in front if browsers or MCP clients should use HTTPS. A reverse proxy on the same machine can listen on `192.168.1.10:443` and forward to `127.0.0.1:3000` (MCP) and `127.0.0.1:8787` (admin). In that setup bind the two Node processes to `127.0.0.1` and set `PRIORITY_ADMIN_SECURE=1` so the admin cookie is marked Secure. Example Caddy snippet, still using the example LAN address:
+Put TLS in front if browsers or MCP clients should use HTTPS. A reverse proxy on the same machine can listen on `192.168.1.10:443` for MCP and on `192.168.1.10:8443` for the admin UI, and forward to `127.0.0.1:3000` and `127.0.0.1:8787`. In that setup bind the two Node processes to `127.0.0.1` and set `PRIORITY_ADMIN_SECURE=1` so the admin cookie is marked Secure. The admin app serves its own site from `/` (`/login`, `/users`, `/roles`, `/audit`). It does not live under an `/admin` prefix, so the proxy must forward the whole admin host or port, not a path on the MCP site. Example Caddy snippet, still using the example LAN address:
 
 ```caddy
 https://192.168.1.10 {
-  reverse_proxy /mcp* 127.0.0.1:3000
-  reverse_proxy /admin* 127.0.0.1:8787
+  reverse_proxy 127.0.0.1:3000
+}
+
+https://192.168.1.10:8443 {
+  reverse_proxy 127.0.0.1:8787
 }
 ```
 
-The admin UI always requires its own login. MCP calls always require a per-user token. The proxy does not replace either check.
+The admin UI always requires its own login. MCP calls always require a per-user token. The proxy does not replace either check. Open the admin UI at `https://192.168.1.10:8443/login`.
 
 stdio on a workstation (Cursor, Claude Desktop) uses the same database only if that process can read the file. Otherwise run stdio **without** `PRIORITY_AUTHZ` for a single local operator, or set `PRIORITY_AUTHZ_STDIO_USER` to a user that already exists in a database the workstation can open.
 

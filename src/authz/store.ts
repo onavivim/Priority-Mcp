@@ -79,6 +79,19 @@ export interface AdminSession {
 
 const ACCESS_LEVELS = new Set(['read', 'write', 'irreversible', 'accounting', 'import']);
 const USERNAME = /^[a-zA-Z0-9_.-]{1,64}$/;
+/** Letters from any language, digits, spaces, dots, hyphens, underscores. */
+const LABEL = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}$/u;
+
+function requireLabel(value: string, kind: 'Role name' | 'Display name'): string {
+  const trimmed = value.trim();
+  if (!LABEL.test(trimmed)) {
+    throw new AuthzError(
+      400,
+      `${kind} must be 1–64 characters: letters (any language), digits, spaces, dots, hyphens, or underscores.`,
+    );
+  }
+  return trimmed;
+}
 
 /**
  * Permissions and audit database for one on-prem server.
@@ -276,7 +289,9 @@ export class AuthzStore {
         'Username must be 1–64 characters: letters, digits, dot, underscore, hyphen.',
       );
     }
-    const displayName = input.displayName.trim().slice(0, 80);
+    const displayName = input.displayName.trim()
+      ? requireLabel(input.displayName, 'Display name')
+      : '';
     if (input.isAdmin && !input.passwordHash) {
       throw new AuthzError(400, 'An admin user needs a password.');
     }
@@ -385,10 +400,7 @@ export class AuthzStore {
   }
 
   createRole(name: string, description: string): RoleRecord {
-    const trimmed = name.trim();
-    if (!/^[a-zA-Z0-9_. -]{1,64}$/.test(trimmed)) {
-      throw new AuthzError(400, 'Role name must be 1–64 characters.');
-    }
+    const trimmed = requireLabel(name, 'Role name');
     const id = randomUUID();
     try {
       this.db

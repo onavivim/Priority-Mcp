@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as abortableDelay } from 'node:timers/promises';
+import { guardOutbound } from '../authz/field-guard.js';
 import type { Config } from '../config.js';
 import { createDemoFetch } from '../demo/demo-odata.js';
 import { assertNoStageViolation } from '../lib/import-stage-guard.js';
@@ -345,6 +346,18 @@ export class PriorityClient {
    * "Not found:" is un-actionable). Returns undefined for the service root and for URLs that
    * aren't under this company's base — never guesses.
    */
+  /** Form or subform the response rows belong to. The last path segment wins. */
+  private outboundEntity(url: string): string | undefined {
+    if (!url.startsWith(this.baseUrl)) return undefined;
+    const path = url.slice(this.baseUrl.length).split('?')[0]?.replace(/^\//, '') ?? '';
+    const segments = path
+      .split('/')
+      .map((segment) => segment.replace(/\(.*$/s, ''))
+      .filter((segment) => segment && !segment.startsWith('$') && !segment.startsWith('Get'));
+    const last = segments[segments.length - 1];
+    return last ? last.toUpperCase() : undefined;
+  }
+
   private requestedResource(url: string): { form: string; keyed: boolean } | undefined {
     if (!url.startsWith(this.baseUrl)) return undefined;
     const rest = url.slice(this.baseUrl.length).replace(/^\//, '');
@@ -427,7 +440,8 @@ export class PriorityClient {
     const sensitive = this.shortTtlRead(url, ctx);
     const observe = (result: { data: T; observedAt: number }, cached = false): T => {
       if (method === 'GET') recordReadObservation(ctx, result.observedAt, cached, sensitive);
-      return result.data;
+      // Redact after the cache read so one user's hidden fields are not stored for the next user.
+      return guardOutbound(result.data, this.outboundEntity(url));
     };
     const cacheable = method === 'GET' && useCache && !budget.rawText && this.activeWrites === 0;
     if (cacheable) {

@@ -231,12 +231,32 @@ function walk(
       continue;
     }
     const childEntities = upper.endsWith('_SUBFORM') ? [...entities, upper] : entities;
+    const alias = argumentAlias(upper, entities);
+    if (alias && fieldHiddenFor(alias, entities, rules)) return alias;
     if (writing && !CONTROL_KEYS.has(upper) && !upper.endsWith('_SUBFORM')) {
       if (fieldHiddenFor(upper, entities, rules)) return upper;
     }
     const found = walk(item, childEntities, rules, writing, depth + 1);
     if (found) return found;
   }
+  return undefined;
+}
+
+/**
+ * Curated tools rename Priority fields (`salesRep` is `AGENTNAME`).
+ * Check the Priority name, not only the argument key.
+ */
+export function argumentAlias(key: string, entities: string[]): string | undefined {
+  if (key === 'SALESREP') return 'AGENTNAME';
+  if (key === 'TAXID') return 'WTAXNUM';
+  if (key === 'CREDITLIMIT') return 'MAX_CREDIT';
+  if (key === 'PARENTCUSTOMERID') return 'PCUSTNAME';
+  if (key === 'CATEGORY') return 'FAMILYDES';
+  if (key === 'REFERENCE') return 'ORDNAME';
+  if (key === 'STATUS') return 'STATDES';
+  if (key === 'REMARK') return 'CUSTREMARK';
+  if (key === 'REMARKS') return 'DETAILS';
+  if (key === 'NAME' && entities.includes('CUSTOMERS')) return 'CUSTDES';
   return undefined;
 }
 

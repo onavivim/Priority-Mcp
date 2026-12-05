@@ -30,6 +30,23 @@ function person(roleGrants: Grant[] = [], userGrants: Grant[] = []): Principal {
   };
 }
 
+describe('names', () => {
+  it('accepts Hebrew role and display names and explains a rejected character', () => {
+    const store = new AuthzStore(':memory:');
+    expect(store.createRole('מכירות', 'צוות מכירות').name).toBe('מכירות');
+    expect(
+      store.createUser({
+        username: 'ada',
+        displayName: 'עדה לוי',
+        isAdmin: false,
+        passwordHash: null,
+      }).displayName,
+    ).toBe('עדה לוי');
+    expect(() => store.createRole('sales!', '')).toThrow(/letters \(any language\)/);
+    store.close();
+  });
+});
+
 describe('permission decisions', () => {
   it('denies by default, including writes, accounting, and generic tools', () => {
     const reader = person([allow('access', 'read')]);
