@@ -1,6 +1,7 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { guardSdkRecord, runWithFieldRules } from '../src/authz/field-guard.js';
 import { OUTPUT_BY_TOOL, OUTPUT_SOURCES } from '../src/authz/output-fields.js';
 import { redactValue } from '../src/authz/redact.js';
 
@@ -22,15 +23,30 @@ function scannedRenames(): Map<string, Set<string>> {
     for (const match of source.matchAll(/(\w+)\s*:\s*([^,\n]{0,200})/g)) {
       const key = match[1] ?? '';
       const fields = [
-        ...(match[2] ?? '').matchAll(
-          /(?:row|rows|c|o|item|l|inv|part|doc|line|r|rec|entry|p)\.([A-Z][A-Z0-9_]{2,})/g,
-        ),
+        ...(match[2] ?? '').matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\.([A-Z][A-Z0-9_]{2,})\b/g),
+        ...(match[2] ?? '').matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\[['"]([A-Z][A-Z0-9_]{2,})['"]\]/g),
       ].map((item) => item[1] ?? '');
       if (!/^[a-z][A-Za-z0-9_]{2,}$/.test(key) || fields.length === 0) continue;
       if (
-        ['deadlineAt', 'body', 'row', 'lines', 'reason', 'result', 'number', 'available'].includes(
-          key,
-        )
+        [
+          'deadlineAt',
+          'body',
+          'row',
+          'lines',
+          'reason',
+          'result',
+          'number',
+          'available',
+          'mode',
+          'title',
+          'chromePath',
+          'outputDir',
+          'limits',
+          'null',
+          'field',
+          'content',
+          'continues',
+        ].includes(key)
       )
         continue;
       if (fields.length === 1 && fields[0] === key.toUpperCase()) continue;
@@ -89,5 +105,13 @@ describe('renamed output keys', () => {
     ) as { ALLOWED_SUBFORM: Array<{ SECRETF: string }> };
     expect(JSON.stringify(hidden)).not.toContain('LEAK-SECRET');
     expect(hidden.ALLOWED_SUBFORM[0]?.SECRETF).toBe('[hidden]');
+  });
+
+  it('redacts a Web SDK row at the shared choke point', () => {
+    const row = runWithFieldRules([{ entity: 'ACCFNCITEMS2', pattern: 'FNCNUM' }], () =>
+      guardSdkRecord({ FNCNUM: 'SECRET-JOURNAL', DETAILS: 'rent' }, 'ACCFNCITEMS2'),
+    );
+    expect(row.FNCNUM).toBe('[hidden]');
+    expect(row.DETAILS).toBe('rent');
   });
 });

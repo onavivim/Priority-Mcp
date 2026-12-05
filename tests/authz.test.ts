@@ -42,11 +42,18 @@ describe('names', () => {
         passwordHash: null,
       }).displayName,
     ).toBe('עדה לוי');
-    expect(() => store.createRole('sales!', '')).toThrow(/letters \(any language\)/);
-    expect(() => store.createRole('sales\u202E', '')).toThrow(/letters \(any language\)/);
-    expect(() => store.createRole('аdmin', '')).toThrow(/letters \(any language\)/);
+    expect(() => store.createRole('sales!', '')).toThrow(/Hebrew or Latin/);
+    expect(() => store.createRole('sales\u202E', '')).toThrow(/Hebrew or Latin/);
+    expect(() => store.createRole('аdmin', '')).toThrow(/Hebrew or Latin/);
+    expect(() => store.createRole('админ', '')).toThrow(/Hebrew or Latin/);
+    expect(() => store.createRole('αδμιν', '')).toThrow(/Hebrew or Latin/);
     store.createRole('Sales', '');
     expect(() => store.createRole('sales', '')).toThrow(/already exists/i);
+    expect(
+      store.db
+        .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='roles_name_key'")
+        .all(),
+    ).toHaveLength(1);
     store.close();
   });
 });

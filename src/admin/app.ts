@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { knownFields, knownForms } from '../authz/entities.js';
+import { ipInNetwork, isIpAddress } from '../authz/ip.js';
 import { hashPassword } from '../authz/password.js';
 import type { AdminSession, AuthzStore } from '../authz/store.js';
 import { AuthzError } from '../authz/types.js';
@@ -437,28 +438,8 @@ function sameOriginSubmission(c: {
   }
 }
 
-function ipv4ToInt(ip: string): number | null {
-  const match = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!match) return null;
-  const parts = match.slice(1).map((part) => Number(part));
-  if (parts.some((part) => part > 255)) return null;
-  return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
-}
-
 function trustedPeer(ip: string, trusted: readonly string[]): boolean {
-  return trusted.some((rule) => {
-    if (!rule.includes('/')) return ip === rule;
-    const [base, bitsText] = rule.split('/');
-    const bits = Number(bitsText);
-    const ipInt = ipv4ToInt(ip);
-    const baseInt = base ? ipv4ToInt(base) : null;
-    if (ipInt == null || baseInt == null || !Number.isInteger(bits) || bits < 0 || bits > 32) {
-      return false;
-    }
-    if (bits === 0) return true;
-    const mask = bits === 32 ? 0xffffffff : (~0 << (32 - bits)) >>> 0;
-    return (ipInt & mask) === (baseInt & mask);
-  });
+  return isIpAddress(ip) && trusted.some((rule) => ipInNetwork(ip, rule));
 }
 
 /**
@@ -472,17 +453,18 @@ export function clientAddress(
   forwarded: string | undefined,
   trusted: readonly string[],
 ): string {
-  const normalized = (peer || 'unknown').replace(/^::ffff:/, '');
+  const normalized = (peer || 'unknown').trim().replace(/^::ffff:/i, '');
   if (!forwarded || !trustedPeer(normalized, trusted)) return normalized || 'unknown';
   const hops = forwarded
     .split(',')
-    .map((hop) => hop.trim().replace(/^::ffff:/, ''))
+    .map((hop) => hop.trim().replace(/^::ffff:/i, ''))
     .filter(Boolean);
   for (let index = hops.length - 1; index >= 0; index--) {
     const hop = hops[index];
-    if (hop && !trustedPeer(hop, trusted)) return hop;
+    if (!hop || !isIpAddress(hop)) continue;
+    if (!trustedPeer(hop, trusted)) return hop;
   }
-  return hops[0] || normalized;
+  return normalized;
 }
 
 function required(c: { get: (key: 'session') => AdminSession | undefined }): AdminSession {

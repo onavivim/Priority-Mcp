@@ -1,3 +1,5 @@
+import { parseTrustedProxies } from '../authz/ip.js';
+
 export interface AdminConfig {
   dbPath: string;
   host: string;
@@ -19,9 +21,6 @@ export function adminConfig(env: NodeJS.ProcessEnv = process.env): AdminConfig {
     secureCookie: ['1', 'true', 'yes', 'on'].includes(
       (env.PRIORITY_ADMIN_SECURE ?? '').trim().toLowerCase(),
     ),
-    trustedProxies: (env.PRIORITY_ADMIN_TRUSTED_PROXY ?? '')
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean),
+    trustedProxies: parseTrustedProxies(env.PRIORITY_ADMIN_TRUSTED_PROXY),
   };
 }

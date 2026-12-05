@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { clientAddress } from '../src/admin/app.js';
+import { adminConfig } from '../src/admin/config.js';
 import { decide } from '../src/authz/evaluate.js';
 import { prepareRawOData } from '../src/authz/odata-query.js';
 import type { Grant, Principal } from '../src/authz/types.js';
@@ -121,6 +122,19 @@ describe('client address', () => {
     expect(clientAddress('127.0.0.1', '198.51.100.4, 10.1.1.1', ['127.0.0.1', '10.0.0.0/8'])).toBe(
       '198.51.100.4',
     );
+    expect(clientAddress('2001:db8::1', '198.51.100.4', ['2001:db8::/32'])).toBe('198.51.100.4');
+    expect(clientAddress('127.0.0.1', 'not-an-ip, 203.0.113.9', ['127.0.0.1'])).toBe('203.0.113.9');
+    expect(clientAddress('127.0.0.1', 'not-an-ip, also-bad', ['127.0.0.1'])).toBe('127.0.0.1');
+    expect(clientAddress('10.1.2.3', '203.0.113.9', ['10.0.0.0/'])).toBe('10.1.2.3');
+  });
+
+  it('rejects a malformed trusted proxy when the admin config loads', () => {
+    expect(() => adminConfig({ PRIORITY_ADMIN_TRUSTED_PROXY: '10.0.0.0/' })).toThrow(/Malformed/);
+    expect(() => adminConfig({ PRIORITY_ADMIN_TRUSTED_PROXY: '10.0.0.0/99' })).toThrow(/Malformed/);
+    expect(() => adminConfig({ PRIORITY_ADMIN_TRUSTED_PROXY: 'not-an-ip' })).toThrow(/Malformed/);
+    expect(
+      adminConfig({ PRIORITY_ADMIN_TRUSTED_PROXY: '10.0.0.0/8, 2001:db8::/32' }).trustedProxies,
+    ).toEqual(['10.0.0.0/8', '2001:db8::/32']);
   });
 });
 

@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -200,6 +204,152 @@ describe('admin login backoff', () => {
     expect(trail.some((row) => row.reason === 'login_succeeded')).toBe(true);
     store.close();
   });
+
+  it('slows an unknown source once after eight failing sources and does not lock a known address', async () => {
+    const now = 1_700_000_000_000;
+    const store = new AuthzStore(':memory:', () => now, { ipBackoffMs: 60_000 });
+    const password = 'correct-horse-battery';
+    store.upsertAdmin('admin', await hashPassword(password));
+    const auth = new AdminAuth(store);
+    await expect(auth.login('admin', 'wrong', '2001:db8:1::1')).rejects.toThrow(/password/i);
+    await expect(auth.login('admin', 'wrong', '2001:db8:1::abcd')).rejects.toThrow(/password/i);
+    const grouped = store.db
+      .prepare('SELECT COUNT(*) AS n FROM login_sources WHERE username=? AND source LIKE ?')
+      .get('admin', '6:%') as { n: number };
+    expect(Number(grouped.n)).toBe(1);
+    store.db.prepare('DELETE FROM login_sources').run();
+    store.db.prepare('DELETE FROM login_throttle').run();
+    await auth.login('admin', password, '198.51.100.10');
+    for (let octet = 1; octet <= 8; octet++) {
+      await expect(auth.login('admin', 'wrong', `203.0.113.${octet}`)).rejects.toThrow(/password/i);
+    }
+    await expect(auth.login('admin', password, '203.0.113.9')).rejects.toThrow(/1 second/);
+    await expect(auth.login('admin', password, '203.0.113.9')).resolves.toMatchObject({
+      token: expect.any(String),
+    });
+    await expect(auth.login('admin', password, '198.51.100.10')).resolves.toMatchObject({
+      token: expect.any(String),
+    });
+    store.close();
+  });
+
+  it('forgets failing sources and failure counts after the window', async () => {
+    let now = 1_700_000_000_000;
+    const store = new AuthzStore(':memory:', () => now, { ipBackoffMs: 60_000 });
+    const password = 'correct-horse-battery';
+    store.upsertAdmin('admin', await hashPassword(password));
+    const auth = new AdminAuth(store);
+    for (let octet = 1; octet <= 8; octet++) {
+      await expect(auth.login('admin', 'wrong', `203.0.113.${octet}`)).rejects.toThrow(/password/i);
+    }
+    now += 15 * 60_000 + 1;
+    await expect(auth.login('admin', 'wrong', '203.0.113.9')).rejects.toThrow(/password/i);
+    const left = store.db
+      .prepare('SELECT COUNT(*) AS n FROM login_sources WHERE username=?')
+      .get('admin') as { n: number };
+    expect(Number(left.n)).toBe(1);
+    await expect(auth.login('admin', 'wrong', '203.0.113.1')).rejects.toThrow(/password/i);
+    await expect(auth.login('admin', 'wrong', '203.0.113.1')).rejects.toThrow(/password/i);
+    await expect(auth.login('admin', 'wrong', '203.0.113.1')).rejects.toThrow(/password/i);
+    await expect(auth.login('admin', 'wrong', '203.0.113.1')).rejects.toThrow(/Retry/);
+    now += 15 * 60_000 + 1;
+    await expect(auth.login('admin', 'wrong', '203.0.113.1')).rejects.toThrow(/password/i);
+    await expect(auth.login('admin', 'wrong', '203.0.113.1')).rejects.toThrow(/password/i);
+    store.close();
+  });
+});
+
+describe('audit retention clock', () => {
+  const entry = {
+    userId: 'ada',
+    username: 'ada',
+    transport: 'http' as const,
+    kind: 'tool' as const,
+    name: 'priority_healthcheck',
+    arguments: {},
+    decision: 'allow' as const,
+    reason: 'allow',
+    status: 'ok' as const,
+    durationMs: 1,
+  };
+
+  it('keeps the new event when a row is on the retention line', () => {
+    const now = 1_700_000_000_000;
+    const retainMs = 60_000;
+    const store = new AuthzStore(':memory:', () => now, { retainMs, auditPerMinute: 100 });
+    const plant = store.db.prepare(
+      `INSERT INTO audit_log
+       (at, user_id, username, transport, kind, name, arguments_json, decision, reason, status, duration_ms, detail)
+       VALUES (?, 'ada', 'ada', 'http', 'tool', ?, '{}', 'allow', 'allow', 'ok', 0, '')`,
+    );
+    plant.run(now - retainMs, 'on-line');
+    plant.run(now - retainMs - 1999, 'inside-margin');
+    plant.run(now - retainMs - 2000, 'on-margin');
+    plant.run(now - retainMs - 2001, 'past-margin');
+    expect(() => store.audit({ ...entry, name: 'kept-event' })).not.toThrow();
+    const names = store.listAudit({}).map((row) => row.name);
+    expect(names).toContain('kept-event');
+    expect(names).toContain('on-line');
+    expect(names).toContain('inside-margin');
+    expect(names).toContain('on-margin');
+    expect(names).not.toContain('past-margin');
+    store.close();
+  });
+
+  it('keeps every row when retention is zero', () => {
+    const store = new AuthzStore(':memory:', () => Date.now(), {
+      retainMs: 0,
+      auditPerMinute: 100,
+    });
+    store.audit(entry);
+    store.db
+      .prepare(
+        `INSERT INTO audit_log
+         (at, user_id, username, transport, kind, name, arguments_json, decision, reason, status, duration_ms, detail)
+         VALUES (1, 'ada', 'ada', 'http', 'tool', 'ancient', '{}', 'allow', 'allow', 'ok', 0, '')`,
+      )
+      .run();
+    store.audit({ ...entry, name: 'still-here' });
+    expect(store.listAudit({ name: 'ancient' })).toHaveLength(1);
+    expect(store.listAudit({ name: 'still-here' })).toHaveLength(1);
+    expect(() => store.db.exec('DELETE FROM audit_log')).toThrow(/append-only/);
+    store.close();
+  });
+});
+
+describe('admin unlock command', () => {
+  it('runs the built script and clears the backoff', async () => {
+    const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as {
+      scripts: Record<string, string>;
+    };
+    expect(pkg.scripts['admin:unlock']).toBe('npm run build && node dist/admin/unlock.js');
+    const dir = mkdtempSync(join(tmpdir(), 'priority-unlock-'));
+    const dbPath = join(dir, 'authz.sqlite');
+    const now = 1_700_000_000_000;
+    const store = new AuthzStore(dbPath, () => now, { ipBackoffMs: 60_000 });
+    const password = 'correct-horse-battery';
+    store.upsertAdmin('admin', await hashPassword(password));
+    const auth = new AdminAuth(store);
+    await expect(auth.login('admin', 'wrong', '203.0.113.8')).rejects.toThrow(/password/i);
+    await expect(auth.login('admin', 'wrong', '203.0.113.8')).rejects.toThrow(/password/i);
+    await expect(auth.login('admin', 'wrong', '203.0.113.8')).rejects.toThrow(/password/i);
+    await expect(auth.login('admin', 'wrong', '203.0.113.8')).rejects.toThrow(/Retry/);
+    store.close();
+    execFileSync('npx', ['tsc', '--pretty', 'false', '--noEmit', 'false'], { cwd: process.cwd() });
+    const output = execFileSync('node', ['dist/admin/unlock.js', 'admin'], {
+      cwd: process.cwd(),
+      env: { ...process.env, PRIORITY_AUTHZ_DB: dbPath },
+      encoding: 'utf8',
+    });
+    expect(output).toMatch(/Cleared/);
+    const again = new AuthzStore(dbPath, () => now);
+    await expect(
+      new AdminAuth(again).login('admin', password, '203.0.113.8'),
+    ).resolves.toMatchObject({
+      token: expect.any(String),
+    });
+    again.close();
+  }, 30_000);
 });
 
 describe('call and audit limits', () => {

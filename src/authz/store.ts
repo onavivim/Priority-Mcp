@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { normalizeFieldGrant, validFieldGrant } from './fields.js';
+import { loginSourceKey } from './ip.js';
 import { redactArgs } from './redact.js';
 import { hashToken, newApiToken, tokenPrefix } from './tokens.js';
 import { type AuditInput, AuthzError, type Grant, type Principal } from './types.js';
@@ -81,8 +82,12 @@ const ACCESS_LEVELS = new Set(['read', 'write', 'irreversible', 'accounting', 'i
 const USERNAME = /^[a-zA-Z0-9_.-]{1,64}$/;
 /** Letters from any language, digits, spaces, dots, hyphens, underscores. */
 const LABEL = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}$/u;
+/** Role names stay in Hebrew or Latin so a Cyrillic or Greek lookalike cannot impersonate one. */
+const ROLE_NAME = /^[\p{Script=Hebrew}A-Za-z0-9][\p{Script=Hebrew}A-Za-z0-9 _-]{0,63}$/u;
 
 const BIDI_OR_INVISIBLE = /[\u202A-\u202E\u2066-\u2069\u200B-\u200F\uFEFF]/u;
+const LOGIN_WINDOW_MS = 15 * 60_000;
+const ACCOUNT_SLOW_MS = 1000;
 
 function requireLabel(value: string, kind: 'Role name' | 'Display name'): string {
   const trimmed = value.normalize('NFC').trim();
@@ -91,25 +96,16 @@ function requireLabel(value: string, kind: 'Role name' | 'Display name'): string
     chars.length < 1 ||
     chars.length > 64 ||
     BIDI_OR_INVISIBLE.test(trimmed) ||
-    !LABEL.test(trimmed) ||
-    (kind === 'Role name' && mixedLookalikeScripts(trimmed))
+    (kind === 'Role name' ? !ROLE_NAME.test(trimmed) : !LABEL.test(trimmed))
   ) {
     throw new AuthzError(
       400,
-      `${kind} must be 1–64 characters: letters (any language), digits, spaces, dots, hyphens, or underscores.`,
+      kind === 'Role name'
+        ? 'Role name must be 1–64 characters: Hebrew or Latin letters, digits, spaces, hyphens, or underscores.'
+        : `${kind} must be 1–64 characters: letters (any language), digits, spaces, dots, hyphens, or underscores.`,
     );
   }
   return trimmed;
-}
-
-function mixedLookalikeScripts(value: string): boolean {
-  const scripts = new Set<string>();
-  for (const char of value) {
-    if (/\p{Script=Latin}/u.test(char)) scripts.add('latin');
-    else if (/\p{Script=Cyrillic}/u.test(char)) scripts.add('cyrillic');
-    else if (/\p{Script=Greek}/u.test(char)) scripts.add('greek');
-  }
-  return scripts.size > 1;
 }
 
 /**
@@ -253,13 +249,22 @@ export class AuthzStore {
       CREATE TABLE IF NOT EXISTS login_throttle (
         bucket TEXT PRIMARY KEY,
         failures INTEGER NOT NULL,
-        blocked_until INTEGER NOT NULL
+        blocked_until INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL DEFAULT 0
       ) STRICT;
       CREATE TABLE IF NOT EXISTS login_sources (
         username TEXT NOT NULL,
-        ip TEXT NOT NULL,
-        PRIMARY KEY (username, ip)
+        source TEXT NOT NULL,
+        seen_at INTEGER NOT NULL,
+        good INTEGER NOT NULL DEFAULT 0,
+        slowed INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (username, source)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS audit_retention (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        cutoff_ms INTEGER NOT NULL
+      ) STRICT;
+      INSERT OR IGNORE INTO audit_retention (id, cutoff_ms) VALUES (1, 0);
       CREATE TABLE IF NOT EXISTS audit_windows (
         bucket TEXT PRIMARY KEY,
         count INTEGER NOT NULL,
@@ -274,11 +279,16 @@ export class AuthzStore {
         BEGIN SELECT RAISE(ABORT, 'Audit log is append-only'); END;
       DROP TRIGGER IF EXISTS audit_log_no_delete;
       CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
-        WHEN ${(this.limits.retainMs ?? 90 * 24 * 60 * 60 * 1000) <= 0 ? '1' : `OLD.at >= (CAST(unixepoch() AS INTEGER) * 1000 - ${Math.floor(this.limits.retainMs ?? 90 * 24 * 60 * 60 * 1000)})`}
+        WHEN COALESCE((SELECT cutoff_ms FROM audit_retention WHERE id = 1), 0) <= 0
+          OR OLD.at >= COALESCE((SELECT cutoff_ms FROM audit_retention WHERE id = 1), 0)
         BEGIN SELECT RAISE(ABORT, 'Audit log is append-only'); END;
     `);
     this.migratePermissionScope();
     this.migrateRoleNameKey();
+    this.migrateLoginTables();
+    if ((this.limits.retainMs ?? 90 * 24 * 60 * 60 * 1000) <= 0) {
+      this.db.prepare('UPDATE audit_retention SET cutoff_ms=0 WHERE id=1').run();
+    }
   }
 
   private migrateRoleNameKey() {
@@ -299,6 +309,29 @@ export class AuthzStore {
     this.db.exec(
       'CREATE UNIQUE INDEX IF NOT EXISTS roles_name_key ON roles(name_key) WHERE name_key IS NOT NULL',
     );
+  }
+
+  private migrateLoginTables() {
+    const throttle = this.db.prepare('PRAGMA table_info(login_throttle)').all() as Array<{
+      name?: string;
+    }>;
+    if (!throttle.some((column) => column.name === 'updated_at')) {
+      this.db.exec('ALTER TABLE login_throttle ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0');
+    }
+    const sources = this.db.prepare('PRAGMA table_info(login_sources)').all() as Array<{
+      name?: string;
+    }>;
+    if (!sources.some((column) => column.name === 'source')) {
+      this.db.exec('DROP TABLE login_sources');
+      this.db.exec(`CREATE TABLE login_sources (
+        username TEXT NOT NULL,
+        source TEXT NOT NULL,
+        seen_at INTEGER NOT NULL,
+        good INTEGER NOT NULL DEFAULT 0,
+        slowed INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (username, source)
+      ) STRICT`);
+    }
   }
 
   /** Older databases reject a print grant because the scope CHECK was created without it. */
@@ -707,8 +740,8 @@ export class AuthzStore {
       this.noteSuppressed(bucket, entry);
       return;
     }
-    this.purgeAgedAudit();
     this.insertAudit(entry);
+    this.purgeAgedAudit();
   }
 
   listAudit(filter: {
@@ -784,42 +817,45 @@ export class AuthzStore {
    * lock the account for a fixed window that an attacker can hold shut.
    */
   /**
-   * Pair backoff blocks only that username and address. A slower account-wide
-   * cap counts distinct attacking addresses so one address cannot lock the admin out.
+   * Pair backoff blocks only that username and address. The account-wide cap
+   * counts distinct failing sources in a 15 minute window (an IPv6 /64 is one
+   * source) and slows an unknown source once, for one second. It does not
+   * lock the account, and a source that signed in during the window is not slowed.
    */
   loginDelay(username: string, ip: string): number {
-    return Math.max(
-      this.throttleWait(this.pairBucket(username, ip)),
-      this.throttleWait(this.accountBucket(username)),
-    );
+    this.pruneLoginState(username);
+    const pair = this.throttleWait(this.pairBucket(username, ip));
+    if (pair > 0) return pair;
+    return this.accountSlowdown(username, ip);
   }
 
   recordLoginFailure(username: string, ip: string) {
+    this.pruneLoginState(username);
     this.bumpThrottle(this.pairBucket(username, ip), this.limits.ipBackoffMs ?? 15 * 60_000, 3);
-    if (this.noteLoginSource(username, ip)) {
-      this.bumpThrottle(this.accountBucket(username), this.limits.accountBackoffMs ?? 30_000, 8);
-    }
+    this.noteLoginSource(username, ip, false);
   }
 
   clearLoginThrottle(username: string, ip: string) {
     this.db.prepare('DELETE FROM login_throttle WHERE bucket=?').run(this.pairBucket(username, ip));
+    this.noteLoginSource(username, ip, true);
   }
 
   /** Clear every backoff for this username. Used by `npm run admin:unlock`. */
   unlockLogin(username: string): number {
     const tag = this.userTag(username);
     const result = this.db
-      .prepare("DELETE FROM login_throttle WHERE bucket = ? OR bucket LIKE ? ESCAPE '\\'")
-      .run(this.accountBucket(username), `${tag}\\:%`);
+      .prepare("DELETE FROM login_throttle WHERE bucket LIKE ? ESCAPE '\\'")
+      .run(`${tag}\\:%`);
     this.db.prepare('DELETE FROM login_sources WHERE username=?').run(username.toLowerCase());
     return Number(result.changes);
   }
 
   private throttleWait(bucket: string): number {
     const row = this.db
-      .prepare('SELECT blocked_until FROM login_throttle WHERE bucket=?')
+      .prepare('SELECT blocked_until, updated_at FROM login_throttle WHERE bucket=?')
       .get(bucket) as Row | undefined;
     if (!row) return 0;
+    if (this.now() - Number(row.updated_at) >= LOGIN_WINDOW_MS) return 0;
     return Math.max(0, Number(row.blocked_until) - this.now());
   }
 
@@ -831,30 +867,79 @@ export class AuthzStore {
     return `${this.userTag(username)}:${hashToken(ip || 'unknown')}`;
   }
 
-  private accountBucket(username: string) {
-    return `acct:${this.userTag(username)}`;
+  private accountSlowdown(username: string, ip: string): number {
+    const name = username.toLowerCase();
+    const source = loginSourceKey(ip || 'unknown');
+    const since = this.now() - LOGIN_WINDOW_MS;
+    const failing = Number(
+      (
+        this.db
+          .prepare(
+            'SELECT COUNT(*) AS n FROM login_sources WHERE username=? AND good=0 AND seen_at>=?',
+          )
+          .get(name, since) as Row | undefined
+      )?.n ?? 0,
+    );
+    if (failing < 8) return 0;
+    const row = this.db
+      .prepare('SELECT good, slowed FROM login_sources WHERE username=? AND source=?')
+      .get(name, source) as Row | undefined;
+    if (row && (Number(row.good) === 1 || Number(row.slowed) === 1)) return 0;
+    this.db
+      .prepare(
+        `INSERT INTO login_sources (username, source, seen_at, good, slowed) VALUES (?, ?, ?, 0, 1)
+         ON CONFLICT(username, source) DO UPDATE SET slowed=1, seen_at=excluded.seen_at`,
+      )
+      .run(name, source, this.now());
+    return ACCOUNT_SLOW_MS;
   }
 
-  private noteLoginSource(username: string, ip: string): boolean {
-    const result = this.db
-      .prepare('INSERT OR IGNORE INTO login_sources (username, ip) VALUES (?, ?)')
-      .run(username.toLowerCase(), ip || 'unknown');
-    return Number(result.changes) === 1;
+  private noteLoginSource(username: string, ip: string, good: boolean) {
+    const name = username.toLowerCase();
+    const source = loginSourceKey(ip || 'unknown');
+    const now = this.now();
+    if (good) {
+      this.db
+        .prepare(
+          `INSERT INTO login_sources (username, source, seen_at, good, slowed) VALUES (?, ?, ?, 1, 0)
+           ON CONFLICT(username, source) DO UPDATE SET good=1, slowed=0, seen_at=excluded.seen_at`,
+        )
+        .run(name, source, now);
+      return;
+    }
+    this.db
+      .prepare(
+        `INSERT INTO login_sources (username, source, seen_at, good, slowed) VALUES (?, ?, ?, 0, 0)
+         ON CONFLICT(username, source) DO UPDATE SET seen_at=excluded.seen_at`,
+      )
+      .run(name, source, now);
+  }
+
+  private pruneLoginState(username: string) {
+    const cutoff = this.now() - LOGIN_WINDOW_MS;
+    this.db
+      .prepare('DELETE FROM login_sources WHERE username=? AND seen_at < ?')
+      .run(username.toLowerCase(), cutoff);
+    this.db
+      .prepare('DELETE FROM login_throttle WHERE updated_at > 0 AND updated_at < ?')
+      .run(cutoff);
   }
 
   private bumpThrottle(bucket: string, capMs: number, startAt: number) {
-    const row = this.db.prepare('SELECT failures FROM login_throttle WHERE bucket=?').get(bucket) as
-      | Row
-      | undefined;
-    const failures = Number(row?.failures ?? 0) + 1;
+    const row = this.db
+      .prepare('SELECT failures, updated_at FROM login_throttle WHERE bucket=?')
+      .get(bucket) as Row | undefined;
+    const stale = !row || this.now() - Number(row.updated_at) >= LOGIN_WINDOW_MS;
+    const failures = (stale ? 0 : Number(row?.failures ?? 0)) + 1;
     const backoff =
       failures < startAt ? 0 : Math.min(capMs, 1000 * 2 ** Math.min(failures - startAt, 16));
+    const now = this.now();
     this.db
       .prepare(
-        `INSERT INTO login_throttle (bucket, failures, blocked_until) VALUES (?, ?, ?)
-         ON CONFLICT(bucket) DO UPDATE SET failures=excluded.failures, blocked_until=excluded.blocked_until`,
+        `INSERT INTO login_throttle (bucket, failures, blocked_until, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(bucket) DO UPDATE SET failures=excluded.failures, blocked_until=excluded.blocked_until, updated_at=excluded.updated_at`,
       )
-      .run(bucket, failures, this.now() + backoff);
+      .run(bucket, failures, now + backoff, now);
   }
 
   private consumeWindow(table: 'audit_windows', bucket: string, max: number): boolean {
@@ -928,11 +1013,24 @@ export class AuthzStore {
       );
   }
 
-  /** Age purge only. The delete trigger rejects any newer row, including a full-table delete. */
+  /**
+   * Age purge only, after the new row is stored. The cutoff is the same millisecond
+   * clock as `at`. Rows are removed only when they are 2s older than that cutoff,
+   * so a row sitting on the retention line cannot make the delete trigger abort the write.
+   */
   private purgeAgedAudit() {
-    const retainMs = this.limits.retainMs ?? 90 * 24 * 60 * 60_000;
-    if (retainMs <= 0) return;
-    this.db.prepare('DELETE FROM audit_log WHERE at < ?').run(this.now() - retainMs);
+    try {
+      const retainMs = this.limits.retainMs ?? 90 * 24 * 60 * 60_000;
+      if (retainMs <= 0) {
+        this.db.prepare('UPDATE audit_retention SET cutoff_ms=0 WHERE id=1').run();
+        return;
+      }
+      const cutoff = this.now() - retainMs;
+      this.db.prepare('UPDATE audit_retention SET cutoff_ms=? WHERE id=1').run(cutoff);
+      this.db.prepare('DELETE FROM audit_log WHERE at < ?').run(cutoff - 2000);
+    } catch {
+      // Best effort. The event is already inserted.
+    }
   }
 
   createAdminSession(userId: string): { token: string; csrf: string } {
