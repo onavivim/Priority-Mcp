@@ -82,9 +82,17 @@ const USERNAME = /^[a-zA-Z0-9_.-]{1,64}$/;
 /** Letters from any language, digits, spaces, dots, hyphens, underscores. */
 const LABEL = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}$/u;
 
+const BIDI_OR_INVISIBLE = /[\u202A-\u202E\u2066-\u2069\u200B-\u200F\uFEFF]/u;
+
 function requireLabel(value: string, kind: 'Role name' | 'Display name'): string {
-  const trimmed = value.trim();
-  if (!LABEL.test(trimmed)) {
+  const trimmed = value.normalize('NFC').trim();
+  const chars = [...trimmed];
+  if (
+    chars.length < 1 ||
+    chars.length > 64 ||
+    BIDI_OR_INVISIBLE.test(trimmed) ||
+    !LABEL.test(trimmed)
+  ) {
     throw new AuthzError(
       400,
       `${kind} must be 1–64 characters: letters (any language), digits, spaces, dots, hyphens, or underscores.`,
@@ -109,9 +117,10 @@ export function authzLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): {
     const parsed = Number(value);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
   };
+  const callsPerMinute = num(env.PRIORITY_AUTHZ_CALLS_PER_MINUTE, 120);
   return {
-    callsPerMinute: num(env.PRIORITY_AUTHZ_CALLS_PER_MINUTE, 120),
-    auditPerMinute: num(env.PRIORITY_AUDIT_PER_MINUTE, 60),
+    callsPerMinute,
+    auditPerMinute: Math.max(num(env.PRIORITY_AUDIT_PER_MINUTE, callsPerMinute), callsPerMinute),
     maxRows: num(env.PRIORITY_AUDIT_MAX_ROWS, 100_000),
     retainMs: num(env.PRIORITY_AUDIT_RETAIN_DAYS, 90) * 24 * 60 * 60 * 1000,
     maxArgChars: num(env.PRIORITY_AUDIT_MAX_ARG_CHARS, 4000),
@@ -131,6 +140,7 @@ export class AuthzStore {
       maxArgChars?: number;
       accountBackoffMs?: number;
       ipBackoffMs?: number;
+      anonymousPerMinute?: number;
     } = {},
   ) {
     if (path !== ':memory:') {
@@ -226,12 +236,21 @@ export class AuthzStore {
         failures INTEGER NOT NULL,
         blocked_until INTEGER NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS audit_windows (
+        bucket TEXT PRIMARY KEY,
+        count INTEGER NOT NULL,
+        window_start INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS audit_aggregates (
+        bucket TEXT PRIMARY KEY,
+        count INTEGER NOT NULL,
+        window_start INTEGER NOT NULL
+      ) STRICT;
       CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log
         BEGIN SELECT RAISE(ABORT, 'Audit log is append-only'); END;
-      CREATE TABLE IF NOT EXISTS audit_retention_guard (open INTEGER NOT NULL);
       DROP TRIGGER IF EXISTS audit_log_no_delete;
       CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
-        WHEN (SELECT COUNT(*) FROM audit_retention_guard) = 0
+        WHEN OLD.at >= (CAST(unixepoch() AS INTEGER) * 1000 - ${Math.floor(this.limits.retainMs ?? 90 * 24 * 60 * 60 * 1000)})
         BEGIN SELECT RAISE(ABORT, 'Audit log is append-only'); END;
     `);
     this.migratePermissionScope();
@@ -401,6 +420,11 @@ export class AuthzStore {
 
   createRole(name: string, description: string): RoleRecord {
     const trimmed = requireLabel(name, 'Role name');
+    const folded = trimmed.toLocaleLowerCase();
+    const existing = this.listRoles().find(
+      (role) => role.name.normalize('NFC').toLocaleLowerCase() === folded,
+    );
+    if (existing) throw new AuthzError(409, 'That role already exists.');
     const id = randomUUID();
     try {
       this.db
@@ -619,38 +643,27 @@ export class AuthzStore {
     return true;
   }
 
+  /** Suppressed events in the current minute. Login and anonymous rows do not spend a user's budget. */
+  suppressedAudit(bucket: string): number {
+    const row = this.db
+      .prepare('SELECT count, window_start FROM audit_aggregates WHERE bucket=?')
+      .get(bucket) as Row | undefined;
+    if (!row || this.now() - Number(row.window_start) >= 60_000) return 0;
+    return Number(row.count);
+  }
+
   audit(entry: AuditInput) {
-    const maxPerMinute = this.limits.auditPerMinute ?? 60;
-    const recent = this.db
-      .prepare('SELECT COUNT(*) AS n FROM audit_log WHERE username=? AND at>?')
-      .get(entry.username.slice(0, 64), this.now() - 60_000) as Row | undefined;
-    if (Number(recent?.n ?? 0) >= maxPerMinute) return;
-    this.retainAudit();
-    const args = JSON.stringify(redactArgs(entry.arguments ?? {})).slice(
-      0,
-      this.limits.maxArgChars ?? 4000,
-    );
-    const detail = (entry.detail ?? '').slice(0, 500);
-    this.db
-      .prepare(
-        `INSERT INTO audit_log
-         (at, user_id, username, transport, kind, name, arguments_json, decision, reason, status, duration_ms, detail)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        this.now(),
-        entry.userId,
-        entry.username.slice(0, 64),
-        entry.transport.slice(0, 16),
-        entry.kind.slice(0, 16),
-        entry.name.slice(0, 80),
-        args,
-        entry.decision,
-        entry.reason.slice(0, 80),
-        entry.status.slice(0, 16),
-        entry.durationMs,
-        detail,
-      );
+    const budgeted = Boolean(entry.userId) && entry.name !== 'login' && entry.kind !== 'admin';
+    const bucket = budgeted ? `user:${entry.userId}` : `anon:${entry.ip || 'unknown'}`;
+    const limit = budgeted
+      ? Math.max(this.limits.auditPerMinute ?? 120, this.limits.callsPerMinute ?? 120)
+      : (this.limits.anonymousPerMinute ?? 30);
+    if (!this.consumeWindow('audit_windows', bucket, limit)) {
+      this.noteSuppressed(bucket, entry);
+      return;
+    }
+    this.purgeAgedAudit();
+    this.insertAudit(entry);
   }
 
   listAudit(filter: {
@@ -725,35 +738,25 @@ export class AuthzStore {
    * Per-account and per-IP backoff. A failure slows the next try; it does not
    * lock the account for a fixed window that an attacker can hold shut.
    */
+  /** Backoff is per account-and-address pair. Another address does not inherit it. */
   loginDelay(username: string, ip: string): number {
-    const now = this.now();
-    let wait = 0;
-    for (const bucket of [this.accountBucket(username), this.ipBucket(ip)]) {
-      const row = this.db
-        .prepare('SELECT blocked_until FROM login_throttle WHERE bucket=?')
-        .get(bucket) as Row | undefined;
-      if (row) wait = Math.max(wait, Number(row.blocked_until) - now);
-    }
-    return Math.max(0, wait);
+    const row = this.db
+      .prepare('SELECT blocked_until FROM login_throttle WHERE bucket=?')
+      .get(this.pairBucket(username, ip)) as Row | undefined;
+    if (!row) return 0;
+    return Math.max(0, Number(row.blocked_until) - this.now());
   }
 
   recordLoginFailure(username: string, ip: string) {
-    this.bumpThrottle(this.accountBucket(username), this.limits.accountBackoffMs ?? 30_000);
-    this.bumpThrottle(this.ipBucket(ip), this.limits.ipBackoffMs ?? 15 * 60_000);
+    this.bumpThrottle(this.pairBucket(username, ip), this.limits.ipBackoffMs ?? 15 * 60_000);
   }
 
   clearLoginThrottle(username: string, ip: string) {
-    this.db
-      .prepare('DELETE FROM login_throttle WHERE bucket=? OR bucket=?')
-      .run(this.accountBucket(username), this.ipBucket(ip));
+    this.db.prepare('DELETE FROM login_throttle WHERE bucket=?').run(this.pairBucket(username, ip));
   }
 
-  private accountBucket(username: string) {
-    return `acct:${hashToken(username.toLowerCase())}`;
-  }
-
-  private ipBucket(ip: string) {
-    return `ip:${hashToken(ip || 'unknown')}`;
+  private pairBucket(username: string, ip: string) {
+    return `pair:${hashToken(`${username.toLowerCase()}|${ip || 'unknown'}`)}`;
   }
 
   private bumpThrottle(bucket: string, capMs: number) {
@@ -770,28 +773,81 @@ export class AuthzStore {
       .run(bucket, failures, this.now() + backoff);
   }
 
-  private retainAudit() {
-    const maxRows = this.limits.maxRows ?? 100_000;
-    const retainMs = this.limits.retainMs ?? 90 * 24 * 60 * 60_000;
-    const cutoff = this.now() - retainMs;
-    const count = Number(
-      (this.db.prepare('SELECT COUNT(*) AS n FROM audit_log').get() as Row | undefined)?.n ?? 0,
-    );
-    if (count <= maxRows && cutoff <= 0) return;
-    this.db.prepare('INSERT INTO audit_retention_guard (open) VALUES (1)').run();
-    try {
-      this.db.prepare('DELETE FROM audit_log WHERE at < ?').run(cutoff);
-      const extra = count - maxRows;
-      if (extra > 0) {
-        this.db
-          .prepare(
-            'DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log ORDER BY id ASC LIMIT ?)',
-          )
-          .run(extra);
-      }
-    } finally {
-      this.db.exec('DELETE FROM audit_retention_guard');
+  private consumeWindow(table: 'audit_windows', bucket: string, max: number): boolean {
+    const now = this.now();
+    const row = this.db
+      .prepare(`SELECT count, window_start FROM ${table} WHERE bucket=?`)
+      .get(bucket) as Row | undefined;
+    if (!row || now - Number(row.window_start) >= 60_000) {
+      this.db
+        .prepare(
+          `INSERT INTO ${table} (bucket, count, window_start) VALUES (?, 1, ?)
+           ON CONFLICT(bucket) DO UPDATE SET count=1, window_start=excluded.window_start`,
+        )
+        .run(bucket, now);
+      return true;
     }
+    if (Number(row.count) >= max) return false;
+    this.db.prepare(`UPDATE ${table} SET count=count+1 WHERE bucket=?`).run(bucket);
+    return true;
+  }
+
+  private noteSuppressed(bucket: string, entry: AuditInput) {
+    const now = this.now();
+    const row = this.db
+      .prepare('SELECT count, window_start FROM audit_aggregates WHERE bucket=?')
+      .get(bucket) as Row | undefined;
+    const fresh = !row || now - Number(row.window_start) >= 60_000;
+    const count = fresh ? 1 : Number(row?.count ?? 0) + 1;
+    this.db
+      .prepare(
+        `INSERT INTO audit_aggregates (bucket, count, window_start) VALUES (?, ?, ?)
+         ON CONFLICT(bucket) DO UPDATE SET count=excluded.count, window_start=excluded.window_start`,
+      )
+      .run(bucket, count, fresh ? now : Number(row?.window_start));
+    if (fresh) {
+      this.insertAudit({
+        ...entry,
+        name: 'audit_suppressed',
+        reason: 'audit_suppressed',
+        arguments: {},
+        detail: 'count=1',
+      });
+    }
+  }
+
+  private insertAudit(entry: AuditInput) {
+    const args = JSON.stringify(redactArgs(entry.arguments ?? {})).slice(
+      0,
+      this.limits.maxArgChars ?? 4000,
+    );
+    const detail = (entry.detail ?? '').slice(0, 500);
+    this.db
+      .prepare(
+        `INSERT INTO audit_log
+         (at, user_id, username, transport, kind, name, arguments_json, decision, reason, status, duration_ms, detail)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        this.now(),
+        entry.userId,
+        entry.username.slice(0, 64),
+        entry.transport.slice(0, 16),
+        entry.kind.slice(0, 16),
+        entry.name.slice(0, 80),
+        args,
+        entry.decision,
+        entry.reason.slice(0, 80),
+        entry.status.slice(0, 16),
+        entry.durationMs,
+        detail,
+      );
+  }
+
+  /** Age purge only. The delete trigger rejects any newer row, including a full-table delete. */
+  private purgeAgedAudit() {
+    const retainMs = this.limits.retainMs ?? 90 * 24 * 60 * 60_000;
+    this.db.prepare('DELETE FROM audit_log WHERE at < ?').run(this.now() - retainMs);
   }
 
   createAdminSession(userId: string): { token: string; csrf: string } {

@@ -43,6 +43,9 @@ describe('names', () => {
       }).displayName,
     ).toBe('עדה לוי');
     expect(() => store.createRole('sales!', '')).toThrow(/letters \(any language\)/);
+    expect(() => store.createRole('sales\u202E', '')).toThrow(/letters \(any language\)/);
+    store.createRole('Sales', '');
+    expect(() => store.createRole('sales', '')).toThrow(/already exists/i);
     store.close();
   });
 });

@@ -1,7 +1,7 @@
 import { ACCOUNTING_TOOL_DEFINITIONS, TOOL_DEFINITIONS } from '../lib/capability-definitions.js';
 import { FORM_SCHEMA } from '../lib/priority-schema.js';
 import { ACCOUNTING_PROBE_FORMS } from '../services/accounting/readiness.js';
-import { type FieldRef, formReferences, prepareRawOData } from './odata-query.js';
+import { type FieldRef, describeExpand, formReferences, prepareRawOData } from './odata-query.js';
 
 /**
  * Forms and expanded subforms a tool reads or writes.
@@ -64,7 +64,7 @@ const EXTRA_FORMS: Record<string, string[]> = {
   priority_create_credit_memo: ['AINVOICEITEMS_SUBFORM'],
   priority_get_customer_contacts: ['CUSTPERSONNEL_SUBFORM'],
   priority_customer_ledger: ['ACCOUNTS_RECEIVABLE'],
-  priority_ar_open_items: ['OBLIGO_FNCITEMS_SUBFORM'],
+  priority_ar_open_items: ['OBLIGO_FNCITEMS_SUBFORM', 'CUSTOMERS'],
   priority_customer_receipts_cheques: ['TPAYMENT_SUBFORM', 'TPAYMENT2_SUBFORM'],
   impfile_get: [
     'IMPFILEINV_SUBFORM',
@@ -149,11 +149,16 @@ const EXTRA_FORMS: Record<string, string[]> = {
   impfile_costing_readiness: ['TRANSORDER_J_SUBFORM', 'TRANSIMPFILE_SUBFORM', 'DOCUMENTS_J'],
 };
 
-/** Attachment subform used for a parent we have already confirmed. */
+/** Confirmed exceptions. Every other known screen uses the common attachments subform. */
 const ATTACHMENT_SUBFORM: Record<string, string> = {
   LOGPART: 'PARTEXTFILE_SUBFORM',
   IMPFILES: 'EXTFILES_SUBFORM',
 };
+
+function attachmentSubformFor(form: string): string | undefined {
+  if (form === 'CUSTOMERS') return undefined;
+  return ATTACHMENT_SUBFORM[form] ?? (FORM_SCHEMA[form] ? 'EXTFILES_SUBFORM' : undefined);
+}
 
 const ATTACHMENT_TOOLS = new Set([
   'priority_upload_attachment',
@@ -168,7 +173,10 @@ export function declaredForms(): Set<string> {
     const touch = toolTouch(tool);
     for (const form of [...touch.forms, ...touch.defaultForms]) names.add(form);
   }
-  for (const form of Object.values(ATTACHMENT_SUBFORM)) names.add(form);
+  for (const form of Object.keys(FORM_SCHEMA)) {
+    const subform = attachmentSubformFor(form);
+    if (subform) names.add(subform);
+  }
   return names;
 }
 
@@ -271,7 +279,7 @@ export function entitiesForCall(
   const chosen = named.names.length > 0 ? named.names : touch.defaultForms;
   const attachment = ATTACHMENT_TOOLS.has(name)
     ? chosen.flatMap((form) => {
-        const mapped = ATTACHMENT_SUBFORM[form];
+        const mapped = attachmentSubformFor(form);
         return mapped ? [mapped] : [];
       })
     : [];
@@ -287,7 +295,7 @@ export function entitiesForCall(
     touch.argumentFields.length === 0 &&
     touch.defaultForms.length === 0 &&
     entities.length === 0;
-  return { entities, unmapped, needsArgument: false, fields: [] };
+  return { entities, unmapped, needsArgument: false, fields: expands.fields };
 }
 
 export function knownForms(): string[] {
@@ -299,7 +307,10 @@ export function knownForms(): string[] {
   for (const extra of Object.values(EXTRA_FORMS)) {
     for (const form of extra) names.add(form);
   }
-  for (const form of Object.values(ATTACHMENT_SUBFORM)) names.add(form);
+  for (const form of Object.keys(FORM_SCHEMA)) {
+    const subform = attachmentSubformFor(form);
+    if (subform) names.add(subform);
+  }
   for (const schema of Object.values(FORM_SCHEMA)) {
     if (schema.lineSubform) names.add(schema.lineSubform);
   }
@@ -322,33 +333,39 @@ export function knownFields(form?: string): string[] {
   return [...names].sort();
 }
 
-function readFields(paths: string[], args: unknown): { names: string[]; rejected?: string } {
+function readFields(
+  paths: string[],
+  args: unknown,
+): { names: string[]; fields: FieldRef[]; rejected?: string } {
   const found: string[] = [];
+  const fields: FieldRef[] = [];
   for (const path of paths) {
-    const value = valueAt(args, path);
-    const read = collectNames(value);
-    if (read.rejected) return read;
+    const read = collectNames(valueAt(args, path));
+    if (read.rejected) return { names: [], fields: [], rejected: read.rejected };
     found.push(...read.names);
+    fields.push(...read.fields);
   }
-  return { names: found };
+  return { names: found, fields };
 }
 
-function collectNames(value: unknown): { names: string[]; rejected?: string } {
+function collectNames(value: unknown): { names: string[]; fields: FieldRef[]; rejected?: string } {
   if (typeof value === 'string' && value.trim()) {
-    const forms = formReferences(value);
-    if (!forms) return { names: [], rejected: 'name' };
-    return { names: forms };
+    const described = describeExpand(value);
+    if (!described) return { names: [], fields: [], rejected: 'name' };
+    return { names: described.forms, fields: described.fields };
   }
   if (Array.isArray(value)) {
     const names: string[] = [];
+    const fields: FieldRef[] = [];
     for (const item of value) {
       const read = collectNames(item);
-      if (read.rejected) return read;
+      if (read.rejected) return { names: [], fields: [], rejected: read.rejected };
       names.push(...read.names);
+      fields.push(...read.fields);
     }
-    return { names };
+    return { names, fields };
   }
-  return { names: [] };
+  return { names: [], fields: [] };
 }
 
 function subformKeys(

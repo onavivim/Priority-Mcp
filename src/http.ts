@@ -181,6 +181,7 @@ export async function startHttpServer(config: Config, logger: Logger, options: H
               reason: 'invalid_token',
               status: 'denied',
               durationMs: 0,
+              ip: req.socket.remoteAddress,
             });
           } catch {
             logger.error('Audit write failed');

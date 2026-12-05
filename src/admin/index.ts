@@ -7,7 +7,10 @@ import { adminConfig } from './config.js';
 process.umask(0o077);
 const config = adminConfig();
 const store = new AuthzStore(config.dbPath, Date.now, authzLimitsFromEnv());
-const app = createAdminApp(store, { secureCookie: config.secureCookie });
+const app = createAdminApp(store, {
+  secureCookie: config.secureCookie,
+  trustedProxies: config.trustedProxies,
+});
 const server = serve({ fetch: app.fetch, hostname: config.host, port: config.port }, (info) => {
   console.info(`Priority MCP admin UI: http://${info.address}:${info.port}`);
   if (config.host !== '127.0.0.1' && config.host !== '::1' && config.host !== 'localhost') {

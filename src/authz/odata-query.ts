@@ -62,6 +62,9 @@ const ODATA_WORDS = new Set([
   'AS',
   'FILTER',
   'COMPUTE',
+  'ANY',
+  'ALL',
+  'EXPAND',
 ]);
 const SYSTEM_SEGMENTS = new Set(['$COUNT', '$VALUE', '$REF']);
 
@@ -112,19 +115,28 @@ export function canonicalizeFormName(raw: string): string | null {
  * `CUSTOMERS('X')/SUBFORM` and `%43USTOMERS` both become canonical form names.
  */
 export function formReferences(raw: string): string[] | null {
+  return parseEntityPath(raw)?.forms ?? null;
+}
+
+/**
+ * `CUSTOMERS('C1')/SUBFORM` keeps the key. A later segment that also has a key,
+ * or a key that is not a simple quoted string or number, is rejected.
+ */
+export function parseEntityPath(raw: string): { forms: string[]; key?: string } | null {
   const decoded = decodeRepeated(raw.trim());
-  if (decoded === null || decoded.includes('%')) return null;
+  if (decoded === null || barePercent(decoded) || nonAsciiOutside(decoded)) return null;
   const text = decoded.trim();
   if (!text) return null;
   if (!text.includes('/') && !text.includes('(') && !text.includes(',')) {
     const name = canonicalizeFormName(text);
-    return name ? [name] : null;
+    return name ? { forms: [name] } : null;
   }
-  const forms: string[] = [];
   const segments = splitOutside(text, '/');
   if (!segments) return null;
-  for (const segment of segments) {
-    const piece = segment.trim();
+  const forms: string[] = [];
+  let key: string | undefined;
+  for (let index = 0; index < segments.length; index++) {
+    const piece = segments[index]?.trim() ?? '';
     if (!piece) return null;
     const upper = piece.toUpperCase();
     if (SYSTEM_SEGMENTS.has(upper)) continue;
@@ -133,11 +145,29 @@ export function formReferences(raw: string): string[] | null {
     const name = canonicalizeFormName(namePart);
     if (!name) return null;
     if (open !== -1) {
-      if (!piece.endsWith(')') || piece.slice(open).includes('/')) return null;
+      if (!piece.endsWith(')')) return null;
+      if (index !== 0 || key !== undefined) return null;
+      const simple = simpleKey(piece.slice(open + 1, -1).trim());
+      if (simple === null) return null;
+      key = simple;
     }
     forms.push(name);
   }
-  return forms.length ? forms : null;
+  return forms.length ? { forms, ...(key !== undefined ? { key } : {}) } : null;
+}
+
+/** Expand item, including nested `$expand` / `$select` / `$filter`. Bare names stay valid. */
+export function describeExpand(raw: string): { forms: string[]; fields: FieldRef[] } | null {
+  const decoded = decodeRepeated(raw.trim());
+  if (decoded === null || barePercent(decoded) || nonAsciiOutside(decoded)) return null;
+  if (!decoded.includes('(')) {
+    const path = parseEntityPath(decoded);
+    return path ? { forms: path.forms, fields: [] } : null;
+  }
+  const forms: string[] = [];
+  const fields: FieldRef[] = [];
+  if (!parseExpand(decoded, forms, fields)) return null;
+  return { forms, fields };
 }
 
 export function prepareRawOData(
@@ -146,20 +176,32 @@ export function prepareRawOData(
   key: string | undefined,
 ): PreparedOData | RejectedOData {
   if (!entity || !entity.trim()) return { ok: false, detail: 'missing entity' };
-  const forms = formReferences(entity);
-  if (!forms) return { ok: false, detail: 'entity' };
+  const path = parseEntityPath(entity);
+  if (!path) return { ok: false, detail: 'entity' };
+  const forms = [...path.forms];
   const fields: FieldRef[] = [];
   let root = forms[0];
   const extraForms = forms.slice(1);
-  if (key?.trim() && /[/%()]/.test(key)) {
-    const parsed = formReferences(key);
-    if (!parsed) return { ok: false, detail: 'key' };
-    extraForms.push(...parsed);
+  let recordKey = path.key;
+  if (key?.trim()) {
+    if (/[/%()]/.test(key)) {
+      const parsed = parseEntityPath(key);
+      if (!parsed) return { ok: false, detail: 'key' };
+      extraForms.push(...parsed.forms);
+      if (parsed.key) recordKey = parsed.key;
+    } else if (recordKey && recordKey !== key) {
+      return { ok: false, detail: 'key' };
+    } else recordKey = key;
   }
   let parsedQuery = '';
   if (query?.trim()) {
     const decoded = decodeRepeated(query.trim().replace(/^\?/, '?'));
-    if (decoded === null || decoded.includes('#')) {
+    if (
+      decoded === null ||
+      decoded.includes('#') ||
+      barePercent(decoded) ||
+      nonAsciiOutside(decoded)
+    ) {
       return { ok: false, detail: 'query' };
     }
     const body = decoded.startsWith('?') ? decoded.slice(1) : decoded;
@@ -173,12 +215,13 @@ export function prepareRawOData(
   }
   const expandFromPath = extraForms.filter((form) => !queryMentionsExpand(parsedQuery, form));
   if (expandFromPath.length) {
-    const extra = `$expand=${expandFromPath.join(',')}`;
+    const extra = `$expand=${encodeURIComponent(expandFromPath.join(','))}`;
     parsedQuery = parsedQuery ? `${parsedQuery}&${extra}` : extra;
   }
   return {
     ok: true,
     entity: forms[0],
+    ...(recordKey !== undefined ? { key: recordKey } : {}),
     query: parsedQuery ? `?${parsedQuery}` : undefined,
     forms: [...new Set(forms)],
     fields,
@@ -211,23 +254,21 @@ function parseQuery(
     if (key === '$select') {
       const names = parseSelect(value, root, forms, fields);
       if (!names) return null;
-      parts.push(`$select=${names.join(',')}`);
+      parts.push(`$select=${encodeURIComponent(names.join(','))}`);
     } else if (key === '$filter') {
-      if (!parseExpression(value, root, fields)) return null;
-      if (value.includes('&') || value.includes('?')) return null;
-      parts.push(`$filter=${value}`);
+      if (!parseExpression(value, root, forms, fields)) return null;
+      parts.push(`$filter=${encodeURIComponent(value)}`);
     } else if (key === '$orderby') {
       const clause = parseOrderby(value, root, fields);
       if (!clause) return null;
-      parts.push(`$orderby=${clause}`);
+      parts.push(`$orderby=${encodeURIComponent(clause)}`);
     } else if (key === '$expand') {
       const clause = parseExpand(value, forms, fields);
       if (!clause) return null;
-      parts.push(`$expand=${clause}`);
+      parts.push(`$expand=${encodeURIComponent(clause)}`);
     } else if (key === '$apply' || key === '$search') {
-      if (!parseExpression(value, root, fields)) return null;
-      if (/[/?#]/.test(value)) return null;
-      parts.push(`${key}=${value}`);
+      if (!parseExpression(value, root, forms, fields)) return null;
+      parts.push(`${key}=${encodeURIComponent(value)}`);
     } else if (key === '$top' || key === '$skip') {
       if (!/^\d+$/.test(value)) return null;
       parts.push(`${key}=${value}`);
@@ -296,22 +337,78 @@ function parseOrderby(value: string, entity: string, fields: FieldRef[]): string
   return clauses.join(',');
 }
 
-function parseExpression(value: string, entity: string, fields: FieldRef[]): boolean {
-  if (!splitOutside(value, ',') && value.includes(',')) return false;
-  let depth = 0;
-  for (const ch of value) {
-    if (ch === '(') depth++;
-    else if (ch === ')') {
-      if (depth === 0) return false;
-      depth--;
+function parseExpression(
+  value: string,
+  entity: string,
+  forms: string[],
+  fields: FieldRef[],
+): boolean {
+  const pieces = splitOutside(value, ';');
+  if (!pieces || pieces.length !== 1) return false;
+  if (nonAsciiOutside(value)) return false;
+  const tokens = tokenize(value);
+  const lambdas = new Set<string>();
+  let nav = entity;
+  let expectForm = false;
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (!token) continue;
+    if (token === '(' || token === ')' || token === '/' || token === ':' || token === ',') {
+      if (token === ')') nav = entity;
+      continue;
     }
-  }
-  if (depth !== 0) return false;
-  for (const word of identifiersOutsideQuotes(value)) {
-    if (ODATA_WORDS.has(word) || !FIELD_NAME.test(word)) continue;
-    fields.push({ entity, name: word });
+    const word = token.toUpperCase();
+    const next = tokens[index + 1];
+    if (word === 'EXPAND' && next === '(') {
+      expectForm = true;
+      continue;
+    }
+    if (next === ':') {
+      lambdas.add(word);
+      continue;
+    }
+    const navigation = next === '/' && word.length > 1 && !lambdas.has(word);
+    if (expectForm || navigation) {
+      if (!FORM_NAME.test(word)) return false;
+      forms.push(word);
+      nav = word;
+      expectForm = false;
+      continue;
+    }
+    if (ODATA_WORDS.has(word) || !FIELD_NAME.test(word) || lambdas.has(word)) continue;
+    fields.push({ entity: nav, name: word });
   }
   return true;
+}
+
+function tokenize(value: string): string[] {
+  const tokens: string[] = [];
+  let quoted = false;
+  let current = '';
+  const flush = () => {
+    if (current) tokens.push(current);
+    current = '';
+  };
+  for (let index = 0; index < value.length; index++) {
+    const ch = value[index] ?? '';
+    if (ch === "'") {
+      if (quoted && value[index + 1] === "'") {
+        index++;
+        continue;
+      }
+      quoted = !quoted;
+      continue;
+    }
+    if (quoted) continue;
+    if (/[A-Za-z0-9_]/.test(ch)) {
+      current += ch;
+      continue;
+    }
+    flush();
+    if (ch === '(' || ch === ')' || ch === '/' || ch === ':' || ch === ',') tokens.push(ch);
+  }
+  flush();
+  return tokens;
 }
 
 function parseExpand(value: string, forms: string[], fields: FieldRef[]): string | null {
@@ -344,7 +441,7 @@ function parseExpand(value: string, forms: string[], fields: FieldRef[]): string
         if (!names) return null;
         builtOptions.push(`$select=${names.join(',')}`);
       } else if (key === '$filter' || key === '$apply' || key === '$search') {
-        if (!parseExpression(raw, name, fields)) return null;
+        if (!parseExpression(raw, name, forms, fields)) return null;
         builtOptions.push(`${key}=${raw}`);
       } else if (key === '$orderby') {
         const clause = parseOrderby(raw, name, fields);
@@ -389,19 +486,67 @@ function identifiersOutsideQuotes(text: string): string[] {
 function splitOutside(input: string, sep: string): string[] | null {
   const parts: string[] = [];
   let depth = 0;
+  let quoted = false;
   let current = '';
-  for (const ch of input) {
-    if (ch === '(') depth++;
-    else if (ch === ')') {
-      if (depth === 0) return null;
-      depth--;
+  for (let index = 0; index < input.length; index++) {
+    const ch = input[index] ?? '';
+    if (ch === "'") {
+      if (quoted && input[index + 1] === "'") {
+        current += "''";
+        index++;
+        continue;
+      }
+      quoted = !quoted;
+      current += ch;
+      continue;
     }
-    if (ch === sep && depth === 0) {
-      parts.push(current);
-      current = '';
-    } else current += ch;
+    if (!quoted) {
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        if (depth === 0) return null;
+        depth--;
+      }
+      if (ch === sep && depth === 0) {
+        parts.push(current);
+        current = '';
+        continue;
+      }
+    }
+    current += ch;
   }
-  if (depth !== 0) return null;
+  if (quoted || depth !== 0) return null;
   parts.push(current);
   return parts;
+}
+
+function barePercent(text: string): boolean {
+  return scanOutsideQuotes(text, (ch) => ch === '%');
+}
+
+function nonAsciiOutside(text: string): boolean {
+  return scanOutsideQuotes(text, (ch) => ch.charCodeAt(0) > 0x7f);
+}
+
+function scanOutsideQuotes(text: string, hit: (ch: string) => boolean): boolean {
+  let quoted = false;
+  for (let index = 0; index < text.length; index++) {
+    const ch = text[index] ?? '';
+    if (ch === "'") {
+      if (quoted && text[index + 1] === "'") {
+        index++;
+        continue;
+      }
+      quoted = !quoted;
+      continue;
+    }
+    if (!quoted && hit(ch)) return true;
+  }
+  return false;
+}
+
+function simpleKey(inner: string): string | null {
+  const quoted = inner.match(/^'([^']*)'$/);
+  if (quoted) return quoted[1] ? quoted[1] : null;
+  if (/^\d+$/.test(inner)) return inner;
+  return null;
 }

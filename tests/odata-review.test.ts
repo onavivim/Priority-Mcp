@@ -1,0 +1,110 @@
+import { describe, expect, it } from 'vitest';
+import { clientAddress } from '../src/admin/app.js';
+import { decide } from '../src/authz/evaluate.js';
+import { prepareRawOData } from '../src/authz/odata-query.js';
+import type { Grant, Principal } from '../src/authz/types.js';
+
+const allow = (scope: Grant['scope'], value: string): Grant => ({ effect: 'allow', scope, value });
+const deny = (scope: Grant['scope'], value: string): Grant => ({ effect: 'deny', scope, value });
+
+function person(roleGrants: Grant[]): Principal {
+  return {
+    id: 'u1',
+    username: 'ada',
+    displayName: 'Ada',
+    isAdmin: false,
+    disabled: false,
+    roleGrants,
+    userGrants: [],
+  };
+}
+
+const reader = person([
+  allow('access', 'read'),
+  allow('entity', 'ORDERS'),
+  allow('entity', 'ORDERITEMS_SUBFORM'),
+  allow('entity', 'CUSTOMERS'),
+  allow('entity', 'LOGPART'),
+  deny('entity', 'CUSTPERSONNEL_SUBFORM'),
+]);
+
+describe('nested expand and query smuggling', () => {
+  it('denies a nested expand inside a regular tool expand argument', () => {
+    const expand = ['ORDERITEMS_SUBFORM($expand=CUSTPERSONNEL_SUBFORM)'];
+    for (const tool of [
+      'priority_query',
+      'priority_get_record',
+      'priority_get_customer',
+      'priority_get_product',
+      'priority_get_order',
+    ]) {
+      const args =
+        tool === 'priority_get_customer' ||
+        tool === 'priority_get_product' ||
+        tool === 'priority_get_order'
+          ? { expand }
+          : { form: 'ORDERS', expand };
+      expect(decide(reader, tool, args).reason, tool).toBe('entity_denied');
+    }
+  });
+
+  it('rejects an apply value that smuggles another option with an ampersand', () => {
+    const prepared = prepareRawOData(
+      'ORDERS',
+      "?$apply=filter(CUSTNAME eq '(')&$expand=CUSTPERSONNEL_SUBFORM&x=')'",
+      undefined,
+    );
+    expect(prepared.ok).toBe(false);
+    const allowed = person([
+      allow('access', 'read'),
+      allow('entity', '*'),
+      deny('entity', 'CUSTPERSONNEL_SUBFORM'),
+    ]);
+    expect(
+      decide(allowed, 'priority_execute_odata_query', {
+        entity: 'ORDERS',
+        query: "?$apply=filter(CUSTNAME eq '(')&$expand=CUSTPERSONNEL_SUBFORM&x=')'",
+      }).reason,
+    ).not.toBe('allow');
+  });
+
+  it('authorizes navigation and expand() inside a filter and rejects a top-level semicolon', () => {
+    const limited = person([
+      allow('access', 'read'),
+      allow('entity', 'ORDERS'),
+      deny('entity', 'CUSTPERSONNEL_SUBFORM'),
+    ]);
+    expect(
+      decide(limited, 'priority_execute_odata_query', {
+        entity: 'ORDERS',
+        query: '?$filter=CUSTPERSONNEL_SUBFORM/any(l:l/NAME eq 1)',
+      }).reason,
+    ).toBe('entity_denied');
+    expect(
+      decide(limited, 'priority_execute_odata_query', {
+        entity: 'ORDERS',
+        query: '?$apply=expand(CUSTPERSONNEL_SUBFORM)',
+      }).reason,
+    ).toBe('entity_denied');
+    expect(prepareRawOData('ORDERS', '?$filter=PRICE gt 1; 1 eq 1', undefined).ok).toBe(false);
+  });
+
+  it('rejects leftover percent escapes, non-ASCII names, and a path that drops its key', () => {
+    expect(prepareRawOData('LOGPART', '?$select=%u0050RICE', undefined).ok).toBe(false);
+    expect(prepareRawOData('LOGPART', '?$filter=\uFF30RICE gt 1', undefined).ok).toBe(false);
+    const keyed = prepareRawOData("CUSTOMERS('C1')/CUSTPERSONNEL_SUBFORM", undefined, undefined);
+    expect(keyed.ok).toBe(true);
+    if (!keyed.ok) return;
+    expect(keyed.entity).toBe('CUSTOMERS');
+    expect(keyed.key).toBe('C1');
+    expect(keyed.forms).toContain('CUSTPERSONNEL_SUBFORM');
+    expect(prepareRawOData("CUSTOMERS('C1')/ORDERS('O1')", undefined, undefined).ok).toBe(false);
+  });
+});
+
+describe('client address', () => {
+  it('ignores X-Forwarded-For unless the socket peer is a trusted proxy', () => {
+    expect(clientAddress('10.0.0.8', '203.0.113.9', [])).toBe('10.0.0.8');
+    expect(clientAddress('127.0.0.1', '203.0.113.9, 10.0.0.8', ['127.0.0.1'])).toBe('203.0.113.9');
+  });
+});

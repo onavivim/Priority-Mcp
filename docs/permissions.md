@@ -37,13 +37,15 @@ Give that Priority user only the forms, fields, and actions the most privileged 
 
 ## Rate limits and the audit log
 
-MCP tool calls are limited per user (default 120 per minute, `PRIORITY_AUTHZ_CALLS_PER_MINUTE`). Further calls are denied. Audit writes are capped per username (default 60 per minute, `PRIORITY_AUDIT_PER_MINUTE`) so a flood cannot fill the disk. Arguments are truncated (`PRIORITY_AUDIT_MAX_ARG_CHARS`, default 4000). The log is append-only: nothing can update a row, and nothing can delete one, except the server's own retention purge. That purge removes rows older than `PRIORITY_AUDIT_RETAIN_DAYS` (default 90) and, if the table is still over `PRIORITY_AUDIT_MAX_ROWS` (default 100000), the oldest rows.
+MCP tool calls are limited per user (default 120 per minute, `PRIORITY_AUTHZ_CALLS_PER_MINUTE`). Further calls are denied. Audit writes for a signed-in user are capped at least as high as that call cap (`PRIORITY_AUDIT_PER_MINUTE`). Login rows and rows with no user do not spend that budget; anonymous rows are capped per client address instead. Past the cap, further events become one counted summary row rather than disappearing. Arguments are truncated (`PRIORITY_AUDIT_MAX_ARG_CHARS`, default 4000).
 
-Admin sign-in uses a short per-account backoff (capped at 30 seconds) and a longer per-IP backoff (capped at 15 minutes). Failing the password from one address does not freeze the account for a fixed lockout window. The real admin can retry from the office after the short backoff. Rate-limited attempts are still written to the audit log when the audit cap allows it.
+The log is append-only. A row cannot be updated. A row cannot be deleted unless it is older than `PRIORITY_AUDIT_RETAIN_DAYS` (default 90). The database trigger enforces that age using its own clock, so emptying the table, or deleting a recent admin change, is rejected. Retention does not drop the newest rows just because the table is large.
+
+Admin sign-in backs off each username and client-address pair (up to 15 minutes). The address is the socket peer. `X-Forwarded-For` is used only when that peer is listed in `PRIORITY_ADMIN_TRUSTED_PROXY`. A correct password is accepted even during backoff. A wrong password from a new address does not keep the account shut.
 
 ## Audit log
 
-Every tool call, resource read, prompt fetch, rejected HTTP bearer token, and admin change is appended to `audit_log`: who, when, name, arguments (passwords, tokens, app keys, cookies, and `pmcp_…` values removed), allow or deny, and status. The table is append-only. Updates are always rejected, and deletes are rejected for every connection except the server's retention purge described above.
+Every tool call, resource read, prompt fetch, rejected HTTP bearer token, and admin change is appended to `audit_log`: who, when, name, arguments (passwords, tokens, app keys, cookies, and `pmcp_…` values removed), allow or deny, and status. Updates are rejected. Deletes are rejected unless the row is already older than the retention window above. That age check is the only exception to the append-only rule.
 
 ## Admin UI
 
@@ -157,7 +159,7 @@ https://192.168.1.10:8443 {
 }
 ```
 
-The admin UI always requires its own login. MCP calls always require a per-user token. The proxy does not replace either check. Open the admin UI at `https://192.168.1.10:8443/login`.
+The admin UI always requires its own login. MCP calls always require a per-user token. The proxy does not replace either check. Open the admin UI at `https://192.168.1.10:8443/login`. If the proxy adds `X-Forwarded-For`, set `PRIORITY_ADMIN_TRUSTED_PROXY` to the proxy's address (the socket peer the admin process sees, often `127.0.0.1`). Otherwise the header is ignored.
 
 stdio on a workstation (Cursor, Claude Desktop) uses the same database only if that process can read the file. Otherwise run stdio **without** `PRIORITY_AUTHZ` for a single local operator, or set `PRIORITY_AUTHZ_STDIO_USER` to a user that already exists in a database the workstation can open.
 

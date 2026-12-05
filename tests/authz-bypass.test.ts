@@ -172,32 +172,23 @@ describe('print permission', () => {
 });
 
 describe('admin login backoff', () => {
-  it('backs off the attacking IP without freezing the account for a long lock', async () => {
+  it('backs off one address without blocking a correct password or another address', async () => {
     let now = 1_700_000_000_000;
-    const store = new AuthzStore(':memory:', () => now, {
-      accountBackoffMs: 2_000,
-      ipBackoffMs: 60_000,
-    });
+    const store = new AuthzStore(':memory:', () => now, { ipBackoffMs: 60_000 });
     const password = 'correct-horse-battery';
     const hash = await hashPassword(password);
     store.upsertAdmin('admin', hash);
     const auth = new AdminAuth(store);
     await expect(auth.login('admin', 'wrong', '203.0.113.8')).rejects.toThrow(/password/i);
     await expect(auth.login('admin', 'wrong', '203.0.113.8')).rejects.toThrow(/password/i);
-    await expect(auth.login('admin', password, '203.0.113.9')).resolves.toMatchObject({
+    await expect(auth.login('admin', 'wrong', '203.0.113.8')).rejects.toThrow(/password/i);
+    await expect(auth.login('admin', 'wrong', '203.0.113.8')).rejects.toThrow(/Retry/);
+    await expect(auth.login('admin', password, '203.0.113.8')).resolves.toMatchObject({
       token: expect.any(String),
     });
-    await expect(auth.login('admin', 'wrong', '203.0.113.8')).rejects.toThrow(/password/i);
+    await expect(auth.login('admin', 'wrong', '203.0.113.9')).rejects.toThrow(/password/i);
     now += 1_100;
     await expect(auth.login('admin', 'wrong', '203.0.113.8')).rejects.toThrow(/password/i);
-    now += 2_100;
-    await expect(auth.login('admin', 'wrong', '203.0.113.8')).rejects.toThrow(/password/i);
-    await expect(auth.login('admin', password, '203.0.113.8')).rejects.toThrow(/Retry/);
-    now += 2_500;
-    await expect(auth.login('admin', password, '203.0.113.9')).resolves.toMatchObject({
-      token: expect.any(String),
-    });
-    await expect(auth.login('admin', password, '203.0.113.8')).rejects.toThrow(/Retry/);
     const trail = store.listAudit({ name: 'login' });
     expect(trail.some((row) => row.reason === 'login_failed')).toBe(true);
     expect(trail.some((row) => row.reason === 'rate_limited')).toBe(true);
@@ -234,40 +225,78 @@ describe('call and audit limits', () => {
     };
     store.audit(entry);
     store.audit(entry);
+    store.audit({ ...entry, userId: null, username: 'reader', name: 'login', kind: 'admin' });
     store.audit(entry);
-    const rows = store.listAudit({});
-    expect(rows).toHaveLength(2);
-    expect(rows[0]?.argumentsJson.length).toBeLessThanOrEqual(12);
-    expect(() => store.db.exec('DELETE FROM audit_log')).toThrow(/append-only/);
-    expect(() => store.db.exec("UPDATE audit_log SET detail = 'x'")).toThrow(/append-only/);
+    const rows = store.listAudit({ username: 'ada' });
+    expect(rows.some((row) => row.reason === 'audit_suppressed')).toBe(true);
+    expect(store.suppressedAudit('user:ada')).toBeGreaterThan(0);
+    expect(rows[0]?.argumentsJson.length ?? 0).toBeLessThanOrEqual(12);
+    const real = new AuthzStore(':memory:');
+    real.audit({ ...entry, userId: 'ada' });
+    expect(() => real.db.exec('DELETE FROM audit_log')).toThrow(/append-only/);
+    expect(() => real.db.exec("UPDATE audit_log SET detail = 'x'")).toThrow(/append-only/);
+    real.db.exec('CREATE TABLE IF NOT EXISTS audit_retention_guard (open INTEGER)');
+    real.db.exec('INSERT INTO audit_retention_guard (open) VALUES (1)');
+    expect(() => real.db.exec('DELETE FROM audit_log')).toThrow(/append-only/);
+    real.close();
     store.close();
   });
 
-  it('drops expired and overflow audit rows only through the retention path', () => {
-    let now = 1_700_000_000_000;
-    const store = new AuthzStore(':memory:', () => now, {
-      auditPerMinute: 100,
-      maxRows: 2,
-      retainMs: 1_000,
+  it('does not let anonymous failures consume a user audit budget, and deletes only by age', () => {
+    const store = new AuthzStore(':memory:', () => Date.now(), {
+      callsPerMinute: 5,
+      auditPerMinute: 1,
+      anonymousPerMinute: 100,
     });
-    const entry = {
+    const anon = {
       userId: null,
-      username: 'ada',
+      username: 'reader',
       transport: 'http' as const,
-      kind: 'tool' as const,
+      kind: 'auth' as const,
+      name: 'http_auth',
+      arguments: {},
+      decision: 'deny' as const,
+      reason: 'invalid_token',
+      status: 'denied' as const,
+      durationMs: 0,
+      ip: '203.0.113.8',
+    };
+    for (let i = 0; i < 70; i++) store.audit(anon);
+    store.audit({
+      userId: 'reader',
+      username: 'reader',
+      transport: 'http',
+      kind: 'tool',
       name: 'priority_healthcheck',
       arguments: {},
-      decision: 'allow' as const,
+      decision: 'allow',
       reason: 'allow',
-      status: 'ok' as const,
+      status: 'ok',
       durationMs: 0,
-    };
-    store.audit(entry);
-    store.audit(entry);
-    now += 5_000;
-    store.audit(entry);
-    store.audit(entry);
-    expect(store.listAudit({})).toHaveLength(2);
+    });
+    expect(store.listAudit({ username: 'reader', name: 'priority_healthcheck' })).toHaveLength(1);
+    const aged = Date.now() - 100 * 24 * 60 * 60 * 1000;
+    store.db
+      .prepare(
+        `INSERT INTO audit_log
+         (at, user_id, username, transport, kind, name, arguments_json, decision, reason, status, duration_ms, detail)
+         VALUES (?, 'admin', 'admin', 'admin', 'admin', 'permission_granted', '{}', 'allow', 'admin', 'ok', 0, '')`,
+      )
+      .run(aged);
+    store.audit({
+      userId: 'reader',
+      username: 'reader',
+      transport: 'http',
+      kind: 'tool',
+      name: 'priority_query',
+      arguments: {},
+      decision: 'allow',
+      reason: 'allow',
+      status: 'ok',
+      durationMs: 0,
+    });
+    expect(store.listAudit({ name: 'permission_granted' })).toHaveLength(0);
+    expect(store.listAudit({ name: 'priority_healthcheck' })).toHaveLength(1);
     expect(() => store.db.exec('DELETE FROM audit_log')).toThrow(/append-only/);
     store.close();
   });

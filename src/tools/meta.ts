@@ -248,8 +248,8 @@ Example: entity="CUSTOMERS", query="?$filter=CUSTBALANCE gt 5000&$select=CUSTNAM
             detail: prepared.detail,
           });
         }
-        if (params.key && !/[/%()]/.test(params.key)) {
-          const result = await client.get(prepared.entity, params.key, prepared.query);
+        if (prepared.key) {
+          const result = await client.get(prepared.entity, prepared.key, prepared.query);
           return textResult(result);
         }
         const result = await client.list(prepared.entity, prepared.query);

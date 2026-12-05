@@ -29,7 +29,7 @@ function notice(code: string | undefined): string {
 }
 
 export function page(title: string, body: string) {
-  return `<!doctype html><html lang="en" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="strict-origin"><title>${esc(title)}</title><link rel="stylesheet" href="/assets/app.css"></head><body>${body}</body></html>`;
+  return `<!doctype html><html lang="en" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="same-origin"><title>${esc(title)}</title><link rel="stylesheet" href="/assets/app.css"></head><body>${body}</body></html>`;
 }
 
 function link(href: string, label: string, current?: string) {
@@ -53,7 +53,7 @@ export function shell(
     <main><div class="actions"><span class="muted">${esc(session.username)}</span>
       <form method="post" action="/logout"><input type="hidden" name="csrf" value="${esc(session.csrf)}"><button class="secondary" type="submit">Sign out</button></form>
     </div>${notice(flash)}${body}</main></div>`;
-  return `<!doctype html><html lang="en" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="strict-origin"><title>${esc(title)}</title><link rel="stylesheet" href="/assets/app.css"></head><body>${nav}</body></html>`;
+  return `<!doctype html><html lang="en" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="same-origin"><title>${esc(title)}</title><link rel="stylesheet" href="/assets/app.css"></head><body>${nav}</body></html>`;
 }
 
 export function loginPage(csrf: string, error?: string) {

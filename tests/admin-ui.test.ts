@@ -157,13 +157,13 @@ describe('admin UI', () => {
     expect(store.authenticateToken(token ?? '')).toBeUndefined();
   });
 
-  it('accepts a same-origin browser login that sends Origin null', async () => {
+  it('rejects a browser login that sends Origin null', async () => {
     const { store, app } = boot();
     open.push(store);
     const loginPage = await app.request(`${origin}/login`);
     const html = await loginPage.text();
-    expect(html).toContain('name="referrer" content="strict-origin"');
-    expect(loginPage.headers.get('referrer-policy')).toBe('strict-origin');
+    expect(html).toContain('name="referrer" content="same-origin"');
+    expect(loginPage.headers.get('referrer-policy')).toBe('same-origin');
     const response = await app.request(`${origin}/login`, {
       method: 'POST',
       headers: {
@@ -180,9 +180,8 @@ describe('admin UI', () => {
         password,
       }),
     });
-    expect(response.status).toBe(303);
-    expect(await response.text()).not.toContain('Cross-site');
-    expect(cookie(response, 'priority_admin_session')).toContain('priority_admin_session=');
+    expect(response.status).toBe(403);
+    expect(await response.text()).toContain('Cross-site submission blocked');
   });
 
   it('rejects Origin null on a cross-site fetch', async () => {

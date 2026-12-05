@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Override `cross-spawn` to 7.1.2. The MCP SDK pulled 7.0.6, which Node 24 `npm audit` rejects.
 - Screen grants apply to every tool that reads or writes Priority, including dedicated tools and the subforms they expand. A tool with no declared screen is denied. Field rules can be global or `FORM.FIELD`. Hidden fields are stripped from nested results and cannot be filtered, sorted, selected, or written.
 - Raw OData is decoded and parsed before authorization. Encoded screen or field names, nested `$expand`, and unparseable queries are denied, and the query sent to Priority is rebuilt. Print and PDF tools need an explicit print grant when a field on that screen is hidden. Admin sign-in uses per-account and per-IP backoff instead of a hard lock. MCP calls and audit writes are rate limited, and the audit log has size and retention caps while staying append-only.
-- Hidden Priority fields are removed from client responses before a curated tool renames them (`AGENTNAME` no longer leaks as `salesRep`). Admin login accepts a same-origin browser post that sends `Origin: null`. Role and display names may use letters from any language. The admin UI is proxied on its own host or port, not under `/admin`.
+- Hidden Priority fields are removed from client responses before a curated tool renames them (`AGENTNAME` no longer leaks as `salesRep`). Role and display names may use letters from any language. The admin UI is proxied on its own host or port, not under `/admin`.
+- Nested `$expand`, `expand()`, and navigation inside filters are authorized. Rebuilt OData values are encoded, and a path key is kept. Audit overflow is counted instead of dropped. Retention deletes only aged rows. A correct admin password is not locked out, and `X-Forwarded-For` is used only from `PRIORITY_ADMIN_TRUSTED_PROXY`.
 
 ## [0.3.0] - 2026-11-29
 

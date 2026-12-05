@@ -3,6 +3,7 @@ import { CATALOG_TOOLS } from './catalog.js';
 import { entitiesForCall } from './entities.js';
 import { effectiveGrants, entityVisible } from './evaluate.js';
 import { type FieldRule, fieldHidden, fieldRulesFromGrants } from './fields.js';
+import { outputKeyHidden } from './output-fields.js';
 import type { Principal } from './types.js';
 
 const SECRET_KEY =
@@ -54,9 +55,10 @@ export function redactValue(
   for (const [key, item] of Object.entries(record)) {
     const upper = key.toUpperCase();
     const next = upper.endsWith('_SUBFORM') ? upper : entity;
-    out[key] = fieldHidden(key, entity, rules)
-      ? '[hidden]'
-      : redactValue(item, rules, next, depth + 1);
+    out[key] =
+      fieldHidden(key, entity, rules) || outputKeyHidden(key, entity, rules)
+        ? '[hidden]'
+        : redactValue(item, rules, next, depth + 1);
   }
   return out;
 }

@@ -13,6 +13,7 @@ import * as views from './views.js';
 
 export interface AdminOptions {
   secureCookie: boolean;
+  trustedProxies?: readonly string[];
 }
 
 const SESSION = 'priority_admin_session';
@@ -59,7 +60,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     );
     c.header('X-Content-Type-Options', 'nosniff');
     c.header('X-Frame-Options', 'DENY');
-    c.header('Referrer-Policy', 'strict-origin');
+    c.header('Referrer-Policy', 'same-origin');
     c.header('Cache-Control', 'no-store');
     await next();
   });
@@ -123,8 +124,13 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
       return c.html(views.loginPage(form.csrf, 'Enter a valid username and password.'), 400);
     }
     try {
-      const forwarded = c.req.header('x-forwarded-for')?.split(',')[0]?.trim();
-      const session = await auth.login(form.username, form.password, forwarded || 'local');
+      const peer = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)
+        ?.incoming?.socket?.remoteAddress;
+      const session = await auth.login(
+        form.username,
+        form.password,
+        clientAddress(peer, c.req.header('x-forwarded-for'), options.trustedProxies ?? []),
+      );
       setCookie(c, SESSION, session.token, { ...cookieBase, maxAge: 8 * 60 * 60 });
       deleteCookie(c, LOGIN_CSRF, cookieBase);
       return c.redirect('/', 303);
@@ -411,11 +417,8 @@ async function pickerFor(fieldsFor: string | undefined): Promise<views.GrantPick
 }
 
 /**
- * Same-origin form posts. Chrome sends `Origin: null` when the page's referrer
- * policy is `no-referrer`, so a missing or null Origin is accepted only together
- * with a same-origin fetch metadata hint (or no hint). The cookies are
- * SameSite=Strict and the body must still carry the CSRF token. A cross-site
- * browser post is rejected even if it copied the token.
+ * Same-origin form posts. `Origin: null` (sandboxed iframes and data: pages) is
+ * rejected. The cookies are SameSite=Strict and the body must carry the CSRF token.
  */
 function sameOriginSubmission(c: {
   req: { url: string; header: (name: string) => string | undefined };
@@ -426,12 +429,23 @@ function sameOriginSubmission(c: {
   const site = c.req.header('sec-fetch-site');
   if (site === 'cross-site' || site === 'same-site') return false;
   const origin = c.req.header('origin');
-  if (!origin || origin === 'null') return site === 'same-origin' || site === 'none' || !site;
+  if (!origin || origin === 'null') return false;
   try {
     return new URL(origin).host === requestHost;
   } catch {
     return false;
   }
+}
+
+export function clientAddress(
+  peer: string | undefined,
+  forwarded: string | undefined,
+  trusted: readonly string[],
+): string {
+  const normalized = (peer || 'unknown').replace(/^::ffff:/, '');
+  const hop = forwarded?.split(',')[0]?.trim();
+  if (hop && trusted.includes(normalized)) return hop;
+  return normalized;
 }
 
 function required(c: { get: (key: 'session') => AdminSession | undefined }): AdminSession {

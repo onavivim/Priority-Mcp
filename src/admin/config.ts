@@ -3,6 +3,7 @@ export interface AdminConfig {
   host: string;
   port: number;
   secureCookie: boolean;
+  trustedProxies: string[];
 }
 
 export function adminConfig(env: NodeJS.ProcessEnv = process.env): AdminConfig {
@@ -18,5 +19,9 @@ export function adminConfig(env: NodeJS.ProcessEnv = process.env): AdminConfig {
     secureCookie: ['1', 'true', 'yes', 'on'].includes(
       (env.PRIORITY_ADMIN_SECURE ?? '').trim().toLowerCase(),
     ),
+    trustedProxies: (env.PRIORITY_ADMIN_TRUSTED_PROXY ?? '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean),
   };
 }

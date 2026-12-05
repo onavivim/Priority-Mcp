@@ -49,6 +49,8 @@ export interface AuditInput {
   status: string;
   durationMs: number | null;
   detail?: string;
+  /** Socket address, or the forwarded client only when the peer is a trusted proxy. */
+  ip?: string;
 }
 
 export class AuthzError extends Error {
