@@ -14,8 +14,8 @@ Checked on every tool call, resource read, and prompt fetch:
 | --- | --- | --- |
 | Access level | `read`, `write`, `irreversible`, `accounting`, `import` | A general reader does not get accounting or import tools. `write` does not include post, approve, close, void, delete-line, VAT export, or company costing. Those need `irreversible` as well. |
 | Tool | registered tool name | Allow one tool, or deny one tool that an access level would otherwise permit. A tool allow does not skip the entity check. |
-| Entity | `CUSTOMERS`, `*` | Required for generic OData tools (`priority_query`, `priority_get_record`, `priority_create_record`, `priority_update_record`, line tools, metadata, `priority_execute_odata_query`, attachments, print, close-invoice, `priority_resolve_entity`). |
-| Field | `*PRICE`, `*COST`, `COSTQUANT`, or `sensitive-cost-price` | Deny hides matching values in results (`[hidden]`). It does not by itself block the call. |
+| Screen | `CUSTOMERS`, `PARTBALANCE_SUBFORM`, `*` | Every tool that reads or writes Priority is checked against the forms and expanded subforms it touches. `priority_list_customers` needs `CUSTOMERS`. `priority_get_stock_levels` needs `LOGPART` and `PARTBALANCE_SUBFORM`. A `LOGPART` grant cannot read customers. Generic tools also need the form named in the call, plus any `$expand` or deep-insert subform. A tool with no declared screen is denied. |
+| Field | `*PRICE`, `LOGPART.PRICE`, `sensitive-cost-price` | Hidden on every tool result, including nested subform rows. A hidden field cannot be filtered, sorted, selected, or written. `LOGPART.PRICE` hides that screen only. |
 
 Default is **deny**. A user grant replaces role grants for the same scope and value. An explicit tool deny wins over an access allow. An entity deny wins over a tool allow. `tools/list` is rebuilt from the database on each request, so a revoke hides the tool on the next list. A call is checked again even if the client still has the name.
 
@@ -29,7 +29,7 @@ Every tool call, resource read, prompt fetch, rejected HTTP bearer token, and ad
 
 ## Admin UI
 
-A second process, its own port, its own login. It does not talk to Priority.
+A second process, its own port, its own login. Grants are stored locally. Field lookup can read Priority metadata when this process has the same Priority env vars; it never shows the API password.
 
 ```sh
 npm ci --ignore-scripts
@@ -44,13 +44,13 @@ The UI listens on `127.0.0.1:8787` unless you set `PRIORITY_ADMIN_HOST` and `PRI
 Suggested first role, "sales reader":
 
 1. Create a role and allow access `read`.
-2. Allow entity `CUSTOMERS` (and any other form the generic tools may touch).
+2. Allow screen `CUSTOMERS` (and each other form or subform that role may open).
 3. Create a user, assign the role, issue a token.
 4. Point the MCP client at HTTP with `Authorization: Bearer pmcp_…`.
 
 A bookkeeping role allows `read`, `accounting`, and, only for the person who posts, `irreversible`. An import clerk allows `read`, `write`, and `import`. Closing a file also needs `irreversible`.
 
-Field hiding: deny field `sensitive-cost-price` on the role. That expands to `*PRICE`, `*COST`, and `COSTQUANT`.
+Field hiding applies to every tool result, including nested subform rows. Deny `sensitive-cost-price` (global `*PRICE`, `*COST`, `COSTQUANT`) or one screen, such as `LOGPART.PRICE`. A hidden field cannot be filtered, sorted, selected, or written. The admin UI lists known screens and can load field names from Priority metadata when the admin process has the same Priority env vars.
 
 ## Run both services
 
@@ -74,13 +74,17 @@ PRIORITY_USERNAME=apiuser
 PRIORITY_PASSWORD=replace-me
 PRIORITY_READ_ONLY=true
 MCP_TRANSPORT=http
-MCP_HTTP_HOST=0.0.0.0
+# Bind to this server's LAN address. 192.168.1.10 is an example; use the address
+# of the office app server. Do not use 0.0.0.0 if the machine also has a public NIC.
+MCP_HTTP_HOST=192.168.1.10
 MCP_HTTP_PORT=3000
 PRIORITY_AUTHZ=on
 PRIORITY_AUTHZ_DB=/var/lib/priority-mcp/authz.sqlite
 PRIORITY_AUTHZ_STDIO_USER=local-agent
-PRIORITY_ADMIN_HOST=0.0.0.0
+PRIORITY_ADMIN_HOST=192.168.1.10
 PRIORITY_ADMIN_PORT=8787
+# Set when a TLS proxy terminates HTTPS in front of the admin UI.
+PRIORITY_ADMIN_SECURE=1
 ```
 
 `/etc/systemd/system/priority-mcp.service`:
@@ -121,7 +125,18 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 ```
 
-Open ports 3000 and 8787 only on the LAN interface. Do not publish them to the internet. A TLS reverse proxy is appropriate if clients are not on the same switch.
+Bind both processes to the server's LAN address (the example above uses `192.168.1.10`). Open TCP 3000 and 8787 only from the office subnet in the host firewall. Do not publish either port to the internet.
+
+Put TLS in front if browsers or MCP clients should use HTTPS. A reverse proxy on the same machine can listen on `192.168.1.10:443` and forward to `127.0.0.1:3000` (MCP) and `127.0.0.1:8787` (admin). In that setup bind the two Node processes to `127.0.0.1` and set `PRIORITY_ADMIN_SECURE=1` so the admin cookie is marked Secure. Example Caddy snippet, still using the example LAN address:
+
+```caddy
+https://192.168.1.10 {
+  reverse_proxy /mcp* 127.0.0.1:3000
+  reverse_proxy /admin* 127.0.0.1:8787
+}
+```
+
+The admin UI always requires its own login. MCP calls always require a per-user token. The proxy does not replace either check.
 
 stdio on a workstation (Cursor, Claude Desktop) uses the same database only if that process can read the file. Otherwise run stdio **without** `PRIORITY_AUTHZ` for a single local operator, or set `PRIORITY_AUTHZ_STDIO_USER` to a user that already exists in a database the workstation can open.
 
@@ -144,7 +159,7 @@ node --env-file=C:\PriorityMCP\priority-mcp.env dist\index.js
 node --env-file=C:\PriorityMCP\priority-mcp.env dist\admin\index.js
 ```
 
-6. In Windows Firewall, allow inbound TCP 3000 and 8787 from the office subnet only.
+6. Bind `MCP_HTTP_HOST` and `PRIORITY_ADMIN_HOST` to the server's LAN address (example `192.168.1.10`), not to every interface. In Windows Firewall, allow inbound TCP 3000 and 8787 from the office subnet only. Prefer a TLS reverse proxy and `PRIORITY_ADMIN_SECURE=1`, as in the Linux section.
 
 `PRIORITY_ATTACHMENT_DIR`, if you use `localPath` uploads, must be an absolute directory such as `C:\PriorityMCP\inbox`. Paths outside it are rejected. Leave it unset to disable `localPath` (base64 `fileContent` still works, subject to the tool grant).
 
@@ -154,7 +169,7 @@ node --env-file=C:\PriorityMCP\priority-mcp.env dist\admin\index.js
 {
   "mcpServers": {
     "priority": {
-      "url": "http://192.168.1.20:3000/mcp",
+      "url": "https://192.168.1.10/mcp",
       "headers": { "Authorization": "Bearer pmcp_paste_the_issued_token" }
     }
   }

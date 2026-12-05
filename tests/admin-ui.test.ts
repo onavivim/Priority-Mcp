@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createAdminApp } from '../src/admin/app.js';
+import { fieldNamesInMetadata } from '../src/admin/metadata.js';
 import { hashPassword } from '../src/authz/password.js';
 import { AuthzStore } from '../src/authz/store.js';
 
@@ -33,6 +34,20 @@ function hidden(html: string, name: string) {
   if (!value) throw new Error(`Missing ${name}`);
   return value;
 }
+
+describe('metadata field names', () => {
+  it('collects uppercase field names from a metadata document', () => {
+    expect(
+      fieldNamesInMetadata({
+        fields: [
+          { Name: 'PARTNAME', Type: 'Edm.String' },
+          { Name: 'PRICE', Type: 'Edm.Decimal' },
+          { Name: 'notAField' },
+        ],
+      }),
+    ).toEqual(['PARTNAME', 'PRICE']);
+  });
+});
 
 describe('admin UI', () => {
   const open: AuthzStore[] = [];

@@ -2,6 +2,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { decide, effectiveGrants } from '../src/authz/evaluate.js';
+import { fieldRulesFromGrants, normalizeFieldGrant } from '../src/authz/fields.js';
+import { redactValue } from '../src/authz/redact.js';
 import { redactArgs } from '../src/authz/redact.js';
 import { AuthzStore } from '../src/authz/store.js';
 import { stdioSession } from '../src/authz/surface.js';
@@ -31,7 +33,8 @@ function person(roleGrants: Grant[] = [], userGrants: Grant[] = []): Principal {
 describe('permission decisions', () => {
   it('denies by default, including writes, accounting, and generic tools', () => {
     const reader = person([allow('access', 'read')]);
-    expect(decide(reader, 'priority_get_customer', {}).allow).toBe(true);
+    expect(decide(reader, 'priority_get_customer', {}).reason).toBe('entity_denied');
+    expect(decide(reader, 'priority_healthcheck', {}).allow).toBe(true);
     expect(decide(reader, 'priority_create_order', {}).reason).toBe('default_deny');
     expect(decide(reader, 'priority_close_invoice', { form: 'AINVOICES' }).reason).toBe(
       'default_deny',
@@ -62,7 +65,7 @@ describe('permission decisions', () => {
   });
 
   it('still leaves PRIORITY_READ_ONLY in force after a write grant', () => {
-    const writer = person([allow('access', 'write')]);
+    const writer = person([allow('access', 'write'), allow('entity', '*')]);
     expect(decide(writer, 'priority_create_order', {}).allow).toBe(true);
     const guard = checkWriteAllowed({ priorityReadOnly: true } as never);
     expect(guard.blocked).toBe(true);
@@ -80,23 +83,42 @@ describe('permission decisions', () => {
   });
 
   it('keeps accounting and import behind their own levels', () => {
-    const books = person([allow('access', 'read'), allow('access', 'accounting')]);
+    const books = person([
+      allow('access', 'read'),
+      allow('access', 'accounting'),
+      allow('entity', '*'),
+    ]);
     expect(decide(books, 'acct_ledger', {}).allow).toBe(true);
     expect(decide(books, 'acct_je_post', {}).reason).toBe('default_deny');
-    const poster = person([allow('access', 'irreversible'), allow('access', 'accounting')]);
+    const poster = person([
+      allow('access', 'irreversible'),
+      allow('access', 'accounting'),
+      allow('entity', '*'),
+    ]);
     expect(decide(poster, 'acct_je_post', {}).allow).toBe(true);
-    const importer = person([allow('access', 'read'), allow('access', 'import')]);
+    const importer = person([
+      allow('access', 'read'),
+      allow('access', 'import'),
+      allow('entity', '*'),
+    ]);
     expect(decide(importer, 'impfile_get', {}).allow).toBe(true);
     expect(decide(importer, 'impfile_close_run', {}).reason).toBe('default_deny');
   });
 
   it('lets a user override replace a role grant for the same scope and value', () => {
     const principal = person(
-      [allow('access', 'read'), deny('tool', 'priority_get_customer')],
+      [
+        allow('access', 'read'),
+        allow('entity', 'CUSTOMERS'),
+        deny('tool', 'priority_get_customer'),
+      ],
       [allow('tool', 'priority_get_customer')],
     );
     expect(decide(principal, 'priority_get_customer', {}).allow).toBe(true);
-    const blocked = person([allow('access', 'read')], [deny('tool', 'priority_query')]);
+    const blocked = person(
+      [allow('access', 'read'), allow('entity', 'CUSTOMERS')],
+      [deny('tool', 'priority_query')],
+    );
     expect(
       effectiveGrants(blocked).some((grant) => grant.scope === 'tool' && grant.effect === 'deny'),
     ).toBe(true);
@@ -107,11 +129,103 @@ describe('permission decisions', () => {
   it('hides generic tools from tools/list until an entity is granted', () => {
     const reader = person([allow('access', 'read')]);
     expect(decide(reader, 'priority_query', undefined, { listOnly: true }).allow).toBe(false);
+    expect(decide(reader, 'priority_list_customers', undefined, { listOnly: true }).allow).toBe(
+      false,
+    );
     const granted = person([allow('access', 'read'), allow('entity', 'CUSTOMERS')]);
     expect(decide(granted, 'priority_query', undefined, { listOnly: true }).allow).toBe(true);
+    expect(decide(granted, 'priority_list_customers', undefined, { listOnly: true }).allow).toBe(
+      true,
+    );
     expect(decide(granted, 'priority_create_order', undefined, { listOnly: true }).allow).toBe(
       false,
     );
+  });
+
+  it('applies form grants to dedicated tools, including expanded subforms', () => {
+    const parts = person([allow('access', 'read'), allow('entity', 'LOGPART')]);
+    expect(decide(parts, 'priority_list_customers', {}).reason).toBe('entity_denied');
+    expect(decide(parts, 'priority_get_product', {}).allow).toBe(true);
+    expect(decide(parts, 'priority_get_stock_levels', {}).reason).toBe('entity_denied');
+    expect(decide(parts, 'priority_get_product', { expand: ['PARTBALANCE_SUBFORM'] }).detail).toBe(
+      'PARTBALANCE_SUBFORM',
+    );
+    const stock = person([
+      allow('access', 'read'),
+      allow('entity', 'LOGPART'),
+      allow('entity', 'PARTBALANCE_SUBFORM'),
+    ]);
+    expect(decide(stock, 'priority_get_stock_levels', {}).allow).toBe(true);
+    const buyer = person([
+      allow('access', 'read'),
+      allow('access', 'write'),
+      allow('entity', 'PORDERS'),
+      allow('entity', 'PORDERITEMS_SUBFORM'),
+    ]);
+    expect(decide(buyer, 'priority_create_purchase_order', {}).allow).toBe(true);
+    expect(decide(buyer, 'priority_list_customers', {}).reason).toBe('entity_denied');
+    expect(
+      decide(person([allow('access', 'irreversible')]), 'priority_void_invoice', {}).reason,
+    ).toBe('entity_unmapped');
+  });
+
+  it('hides fields per screen, blocks filter and sort, and rejects writes of a hidden field', () => {
+    const parts = person([
+      allow('access', 'read'),
+      allow('access', 'write'),
+      allow('entity', 'LOGPART'),
+      allow('entity', 'CUSTOMERS'),
+      allow('entity', 'ORDERS'),
+      allow('entity', 'ORDERITEMS_SUBFORM'),
+      deny('field', 'LOGPART.PRICE'),
+    ]);
+    expect(decide(parts, 'priority_query', { form: 'CUSTOMERS', filter: 'PRICE gt 1' }).allow).toBe(
+      true,
+    );
+    expect(decide(parts, 'priority_query', { form: 'LOGPART', filter: 'PRICE gt 1' }).reason).toBe(
+      'field_denied',
+    );
+    expect(
+      decide(parts, 'priority_list_products', { orderBy: 'PRICE', orderDir: 'desc' }).reason,
+    ).toBe('field_denied');
+    expect(
+      decide(parts, 'priority_query', {
+        form: 'LOGPART',
+        select: ['PARTNAME', 'PRICE'],
+      }).detail,
+    ).toBe('PRICE');
+    expect(
+      decide(parts, 'priority_update_record', {
+        form: 'LOGPART',
+        key: 'P1',
+        data: { PRICE: 9 },
+      }).reason,
+    ).toBe('field_denied');
+    expect(
+      decide(parts, 'priority_update_record', {
+        form: 'CUSTOMERS',
+        key: 'C1',
+        data: { PHONE: '1' },
+      }).allow,
+    ).toBe(true);
+    const rules = fieldRulesFromGrants([
+      { effect: 'deny', scope: 'field', value: normalizeFieldGrant('LOGPART.PRICE') },
+    ]);
+    const product = redactValue(
+      {
+        PARTNAME: 'P1',
+        PRICE: 424242,
+        PARTBALANCE_SUBFORM: [{ BALANCE: 3, PRICE: 7 }],
+      },
+      rules,
+      'LOGPART',
+    ) as { PRICE: unknown; PARTBALANCE_SUBFORM: Array<{ PRICE: unknown }> };
+    expect(product.PRICE).toBe('[hidden]');
+    expect(product.PARTBALANCE_SUBFORM[0]?.PRICE).toBe(7);
+    const customer = redactValue({ CUSTNAME: 'C1', PRICE: 424242 }, rules, 'CUSTOMERS') as {
+      PRICE: unknown;
+    };
+    expect(customer.PRICE).toBe(424242);
   });
 });
 
@@ -323,7 +437,9 @@ describe('HTTP tokens and live tool filtering', () => {
     closers.push(() => client.close());
 
     const names = () => client.listTools().then((result) => result.tools.map((tool) => tool.name));
-    expect(await names()).toContain('priority_get_customer');
+    expect(await names()).toContain('priority_healthcheck');
+    expect(await names()).not.toContain('priority_get_customer');
+    expect(await names()).not.toContain('priority_list_customers');
     expect(await names()).not.toContain('priority_create_order');
     expect(await names()).not.toContain('priority_query');
     expect(await names()).not.toContain('acct_ledger');
@@ -351,6 +467,9 @@ describe('HTTP tokens and live tool filtering', () => {
       value: 'sensitive-cost-price',
     });
     expect(await names()).toContain('priority_query');
+    expect(await names()).toContain('priority_list_customers');
+    expect(await names()).not.toContain('priority_get_product');
+    expect(await names()).not.toContain('priority_get_stock_levels');
 
     const foreign = await client.callTool({
       name: 'priority_query',

@@ -1,13 +1,12 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { CATALOG_TOOLS } from './catalog.js';
-import { entityVisible } from './evaluate.js';
+import { entitiesForCall } from './entities.js';
+import { effectiveGrants, entityVisible } from './evaluate.js';
+import { type FieldRule, fieldHidden, fieldRulesFromGrants } from './fields.js';
 import type { Principal } from './types.js';
 
 const SECRET_KEY =
   /password|passwd|secret|token|pat|authorization|cookie|app[-_]?key|filecontent|credential|session/i;
-
-const FIELD_PRESET = 'sensitive-cost-price';
-const PRESET_PATTERNS = ['*PRICE', '*COST', 'COSTQUANT'];
 
 /** Walk tool arguments before they are written to the audit log. */
 export function redactArgs(value: unknown, depth = 0): unknown {
@@ -30,58 +29,34 @@ export function redactSecrets(text: string): string {
     .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]');
 }
 
-export function fieldPatterns(principal: Principal): string[] {
-  const denies = new Set<string>();
-  for (const grant of effectiveFieldDenies(principal)) {
-    const value = grant.toLowerCase() === FIELD_PRESET ? grant.toLowerCase() : grant;
-    if (value === FIELD_PRESET) {
-      for (const pattern of PRESET_PATTERNS) denies.add(pattern);
-    } else denies.add(value);
-  }
-  return [...denies];
+function rulesFor(principal: Principal): FieldRule[] {
+  return fieldRulesFromGrants(effectiveGrants(principal));
 }
 
-function effectiveFieldDenies(principal: Principal): string[] {
-  // Imported lazily-shaped grants: user field rules replace role field rules for the same pattern.
-  const role = principal.roleGrants.filter((grant) => grant.scope === 'field');
-  const user = principal.userGrants.filter((grant) => grant.scope === 'field');
-  const overridden = new Set(user.map((grant) => normalizeField(grant.value)));
-  const merged = [...role.filter((grant) => !overridden.has(normalizeField(grant.value))), ...user];
-  return merged.filter((grant) => grant.effect === 'deny').map((grant) => grant.value);
-}
-
-function normalizeField(value: string): string {
-  return value.trim().toUpperCase();
-}
-
-export function keyHidden(key: string, patterns: string[]): boolean {
-  const name = key.toUpperCase();
-  return patterns.some((pattern) => {
-    const normalized = pattern.toUpperCase();
-    if (normalized.startsWith('*') && normalized.endsWith('*') && normalized.length > 2) {
-      return name.includes(normalized.slice(1, -1));
-    }
-    if (normalized.startsWith('*')) return name.endsWith(normalized.slice(1));
-    if (normalized.endsWith('*')) return name.startsWith(normalized.slice(0, -1));
-    return name === normalized;
-  });
-}
-
-export function redactValue(value: unknown, patterns: string[], depth = 0): unknown {
-  if (patterns.length === 0 || depth > 12) return value;
-  if (Array.isArray(value)) return value.map((item) => redactValue(item, patterns, depth + 1));
+export function redactValue(
+  value: unknown,
+  rules: FieldRule[],
+  entity: string | undefined,
+  depth = 0,
+): unknown {
+  if (rules.length === 0 || depth > 12) return value;
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, rules, entity, depth + 1));
   if (!value || typeof value !== 'object') return value;
   const record = value as Record<string, unknown>;
   if (
     typeof record.name === 'string' &&
-    keyHidden(record.name, patterns) &&
+    fieldHidden(record.name, entity, rules) &&
     ('type' in record || 'title' in record)
   ) {
     return { name: record.name, hidden: true };
   }
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(record)) {
-    out[key] = keyHidden(key, patterns) ? '[hidden]' : redactValue(item, patterns, depth + 1);
+    const upper = key.toUpperCase();
+    const next = upper.endsWith('_SUBFORM') ? upper : entity;
+    out[key] = fieldHidden(key, entity, rules)
+      ? '[hidden]'
+      : redactValue(item, rules, next, depth + 1);
   }
   return out;
 }
@@ -113,14 +88,18 @@ export function redactToolResult(
   result: CallToolResult,
   principal: Principal,
   tool: string,
+  args?: unknown,
 ): CallToolResult {
-  const patterns = fieldPatterns(principal);
+  const rules = rulesFor(principal);
   const filter = CATALOG_TOOLS.has(tool);
-  if (patterns.length === 0 && !filter) return result;
+  if (rules.length === 0 && !filter) return result;
+  const entity = entitiesForCall(tool, args, false).entities.find(
+    (name) => name !== '*' && !name.endsWith('_SUBFORM'),
+  );
   const copy = JSON.parse(JSON.stringify(result)) as CallToolResult;
   const apply = (payload: unknown) => {
     const filtered = filter ? filterCatalog(payload, principal, tool) : payload;
-    return redactValue(filtered, patterns);
+    return redactValue(filtered, rules, entity);
   };
   if (copy.structuredContent !== undefined) {
     copy.structuredContent = apply(copy.structuredContent) as Record<string, unknown>;
@@ -137,10 +116,10 @@ export function redactToolResult(
 }
 
 export function redactResourceText(text: string, principal: Principal): string {
-  const patterns = fieldPatterns(principal);
-  if (patterns.length === 0) return text;
+  const rules = rulesFor(principal);
+  if (rules.length === 0) return text;
   try {
-    return JSON.stringify(redactValue(JSON.parse(text), patterns), null, 2);
+    return JSON.stringify(redactValue(JSON.parse(text), rules, undefined), null, 2);
   } catch {
     return text;
   }

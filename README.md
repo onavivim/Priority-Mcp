@@ -858,10 +858,12 @@ Optional, for an on-prem server used by more than one person. Set `PRIORITY_AUTH
 clients send `Authorization: Bearer` with a per-user token (hashed at rest, revocable, optional
 expiry). The Priority username and password stay in the server environment. Each tool call is
 allowed or denied before Priority is contacted: by tool, by access level (`read`, `write`,
-`irreversible`, `accounting`, `import`), and by entity for the generic OData tools so
-`priority_query` cannot bypass a tool the user was not given. Field patterns such as
-`sensitive-cost-price` hide price and cost values. `tools/list` shows only the tools that user
-can call. An append-only audit log records who called what.
+`irreversible`, `accounting`, `import`), and by Priority screen. Dedicated tools are checked
+against the forms and expanded subforms they touch, so a user granted only `LOGPART` cannot
+read customers through `priority_list_customers`. Field rules can be global (`*PRICE`) or one
+screen (`LOGPART.PRICE`). Hidden fields are removed from every tool result, including nested
+subform rows, and cannot be filtered, sorted, selected, or written. `tools/list` shows only
+the tools that user can call. An append-only audit log records who called what.
 
 stdio keeps working as one configured user (`PRIORITY_AUTHZ_STDIO_USER`). `PRIORITY_READ_ONLY`,
 dry-run, and approval codes still apply after a grant.

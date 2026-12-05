@@ -143,7 +143,7 @@ export function toolRegistry(
                 });
                 if (auth && principal) {
                   try {
-                    const redacted = redactToolResult(normalized, principal, name);
+                    const redacted = redactToolResult(normalized, principal, name, args[0]);
                     finishToolCall(
                       auth,
                       principal,

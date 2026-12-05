@@ -2,10 +2,12 @@ import { randomBytes } from 'node:crypto';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
+import { knownFields, knownForms } from '../authz/entities.js';
 import { hashPassword } from '../authz/password.js';
 import type { AdminSession, AuthzStore } from '../authz/store.js';
 import { AuthzError } from '../authz/types.js';
 import { AdminAuth, equalSecret } from './auth.js';
+import { fetchFieldNames } from './metadata.js';
 import { styles } from './styles.js';
 import * as views from './views.js';
 
@@ -187,7 +189,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     return c.redirect(`/users/${user.id}?notice=user-created`, 303);
   });
 
-  app.get('/users/:id', (c) => {
+  app.get('/users/:id', async (c) => {
     const session = required(c);
     const user = store.userById(c.req.param('id'));
     if (!user) throw new AuthzError(404, 'User not found.');
@@ -199,6 +201,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
         store.listRoles(),
         store.permissionsFor('user', user.id),
         store.listTokens(user.id),
+        await pickerFor(c.req.query('fieldsFor')),
         undefined,
         c.req.query('notice'),
       ),
@@ -253,7 +256,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     });
     return c.redirect(`/users/${id}?notice=saved`, 303);
   });
-  app.post('/users/:id/tokens', (c) => {
+  app.post('/users/:id/tokens', async (c) => {
     const session = required(c);
     const id = c.req.param('id');
     const user = store.userById(id);
@@ -285,6 +288,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
         store.listRoles(),
         store.permissionsFor('user', user.id),
         store.listTokens(user.id),
+        await pickerFor(undefined),
         issued.token,
       ),
     );
@@ -326,12 +330,18 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     record(store, session, 'role_created', { roleId: role.id, name: role.name });
     return c.redirect(`/roles/${role.id}?notice=created`, 303);
   });
-  app.get('/roles/:id', (c) => {
+  app.get('/roles/:id', async (c) => {
     const session = required(c);
     const role = store.roleById(c.req.param('id'));
     if (!role) throw new AuthzError(404, 'Role not found.');
     return c.html(
-      views.rolePage(session, role, store.permissionsFor('role', role.id), c.req.query('notice')),
+      views.rolePage(
+        session,
+        role,
+        store.permissionsFor('role', role.id),
+        await pickerFor(c.req.query('fieldsFor')),
+        c.req.query('notice'),
+      ),
     );
   });
   app.post('/roles/:id/permissions', (c) => {
@@ -372,6 +382,40 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
   });
 
   return app;
+}
+
+async function pickerFor(fieldsFor: string | undefined): Promise<views.GrantPicker> {
+  const forms = knownForms();
+  const screen = fieldsFor?.trim().toUpperCase() ?? '';
+  if (!screen) return { forms, fields: knownFields() };
+  if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(screen)) {
+    return {
+      forms,
+      fields: knownFields(),
+      fieldsFor: screen,
+      fieldNote: 'Form name is not valid.',
+    };
+  }
+  try {
+    const live = await fetchFieldNames(screen);
+    const fields = [...new Set([...knownFields(screen), ...live])].sort();
+    return {
+      forms,
+      fields,
+      fieldsFor: screen,
+      fieldNote:
+        live.length > 0
+          ? `Loaded ${live.length} fields for ${screen} from Priority metadata.`
+          : `No metadata fields for ${screen}. Showing names this server already knows.`,
+    };
+  } catch (error) {
+    return {
+      forms,
+      fields: knownFields(screen),
+      fieldsFor: screen,
+      fieldNote: error instanceof Error ? error.message : 'Field lookup failed.',
+    };
+  }
 }
 
 function required(c: { get: (key: 'session') => AdminSession | undefined }): AdminSession {

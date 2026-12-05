@@ -1,5 +1,7 @@
 import { classify, requiredLevels } from './catalog.js';
-import type { Decision, Grant, Principal, ToolClass } from './types.js';
+import { entitiesForCall, toolTouch } from './entities.js';
+import { deniedFieldUse, fieldRulesFromGrants, normalizeFieldGrant } from './fields.js';
+import type { Decision, Grant, Principal } from './types.js';
 
 /**
  * Authorization is default-deny.
@@ -9,9 +11,10 @@ import type { Decision, Grant, Principal, ToolClass } from './types.js';
  *  1. An explicit tool deny wins.
  *  2. A missing access level denies, unless this tool is explicitly allowed.
  *  3. An access-level deny does not override an explicit tool allow (the exception).
- *  4. An entity deny wins over a tool allow, including curated tools whose required forms
- *     are denied. Generic OData tools also need an entity allow for the form they name,
- *     so priority_query cannot bypass a tool that was never granted.
+ *  4. Every tool that reads or writes Priority must name its screens. Each declared form
+ *     and expanded subform has to be allowed, including dedicated tools such as
+ *     priority_list_customers. A tool with no mapping is denied. A tool allow does not
+ *     skip this check. Filtering, sorting, selecting, or writing a hidden field is denied.
  * Access levels are read, write, and irreversible. Accounting and import tools also
  * require the accounting or import level, so a general reader does not see the ledger
  * or import files. PRIORITY_READ_ONLY, dryRun/confirm, and approval codes still run
@@ -41,7 +44,6 @@ export function decide(
   const grants = effectiveGrants(principal);
   const meta = classify(tool);
   const listOnly = options?.listOnly === true;
-  const entities = entitiesFrom(meta, args);
 
   if (
     grants.some(
@@ -72,24 +74,27 @@ export function decide(
     );
   if (!toolAllow && !accessAllow) return { allow: false, reason: 'default_deny' };
 
-  const targeted = new Set<string>(entities);
-  if (!meta.entityScoped) {
-    for (const form of meta.requiredForms) targeted.add(form.toUpperCase());
-  }
-  for (const form of targeted) {
-    if (entityDenied(grants, form)) return { allow: false, reason: 'entity_denied', detail: form };
-  }
-
-  if (meta.entityScoped) {
-    if (listOnly) {
-      if (!hasUsableEntity(grants)) return { allow: false, reason: 'entity_required' };
-    } else if (entities.length === 0) {
+  const touch = toolTouch(tool);
+  const resolved = entitiesForCall(tool, args, listOnly);
+  if (!touch.local && resolved.unmapped) return { allow: false, reason: 'entity_unmapped' };
+  if (resolved.needsArgument) return { allow: false, reason: 'entity_required' };
+  if (listOnly && !touch.local && touch.forms.length === 0 && touch.defaultForms.length === 0) {
+    if (touch.argumentFields.length > 0 && !hasUsableEntity(grants)) {
       return { allow: false, reason: 'entity_required' };
-    } else {
-      const missing = entities.find((entity) => !entityAllowed(grants, entity));
-      if (missing) return { allow: false, reason: 'entity_denied', detail: missing };
     }
   }
+  for (const form of resolved.entities) {
+    if (!entityAllowed(grants, form))
+      return { allow: false, reason: 'entity_denied', detail: form };
+  }
+  const fieldEntities = resolved.entities.filter((form) => form !== '*');
+  const hidden = deniedFieldUse(
+    args,
+    fieldEntities,
+    fieldRulesFromGrants(grants),
+    meta.operation !== 'read',
+  );
+  if (hidden) return { allow: false, reason: 'field_denied', detail: hidden };
   return { allow: true, reason: 'allow' };
 }
 
@@ -136,24 +141,6 @@ export function hasAnyToolAccess(principal: Principal): boolean {
   );
 }
 
-function entitiesFrom(meta: ToolClass, args: unknown): string[] {
-  const found: string[] = [];
-  for (const path of meta.entityFields) {
-    const value = valueAt(args, path);
-    if (typeof value === 'string' && value.trim()) found.push(value.trim().toUpperCase());
-  }
-  return found;
-}
-
-function valueAt(args: unknown, path: string): unknown {
-  let current = args;
-  for (const part of path.split('.')) {
-    if (!current || typeof current !== 'object') return undefined;
-    current = (current as Record<string, unknown>)[part];
-  }
-  return current;
-}
-
 function entityDenied(grants: Grant[], name: string): boolean {
   const normalized = name.toUpperCase();
   return grants.some(
@@ -190,9 +177,7 @@ function normalizeGrant(grant: Grant): Grant {
   let value = grant.value.trim();
   if (grant.scope === 'entity') value = value === '*' ? '*' : value.toUpperCase();
   else if (grant.scope === 'access') value = value.toLowerCase();
-  else if (grant.scope === 'field')
-    value =
-      value.toLowerCase() === 'sensitive-cost-price' ? 'sensitive-cost-price' : value.toUpperCase();
+  else if (grant.scope === 'field') value = normalizeFieldGrant(value);
   return { effect: grant.effect, scope: grant.scope, value };
 }
 

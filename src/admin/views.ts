@@ -131,6 +131,7 @@ export function userPage(
   allRoles: RoleRecord[],
   permissions: PermissionRecord[],
   tokens: TokenRecord[],
+  picker: GrantPicker,
   issuedToken?: string,
   flash?: string,
   error?: string,
@@ -193,7 +194,7 @@ export function userPage(
     </section>
     <section class="card"><h2>Roles</h2>${roleRows || '<p class="muted">No roles yet. Create one first.</p>'}</section>
     <section class="card"><h2>User overrides</h2><p class="muted">These replace role grants for the same scope and value. An explicit deny wins over an allow.</p>
-      ${permissionForm(session.csrf, `/users/${user.id}/permissions`)}
+      ${permissionForm(session.csrf, `/users/${user.id}/permissions`, picker)}
       <table><thead><tr><th>Effect</th><th>Scope</th><th>Value</th><th></th></tr></thead><tbody>${permRows || '<tr><td colspan="4">No overrides.</td></tr>'}</tbody></table>
     </section>
     <section class="card"><h2>API tokens</h2>
@@ -245,6 +246,7 @@ export function rolePage(
   session: { username: string; csrf: string },
   role: RoleRecord,
   permissions: PermissionRecord[],
+  picker: GrantPicker,
   flash?: string,
   error?: string,
 ) {
@@ -262,7 +264,7 @@ export function rolePage(
     ${error ? `<p class="error">${esc(error)}</p>` : ''}
     <section class="card"><h2>Grants</h2>
       <p class="muted">Access levels: read, write, irreversible, accounting, import. Generic tools such as <span class="ltr">priority_query</span> also need an entity allow (<span class="ltr">CUSTOMERS</span> or <span class="ltr">*</span>). Field pattern <span class="ltr">sensitive-cost-price</span> hides price and cost values.</p>
-      ${permissionForm(session.csrf, `/roles/${role.id}/permissions`)}
+      ${permissionForm(session.csrf, `/roles/${role.id}/permissions`, picker)}
       <table><thead><tr><th>Effect</th><th>Scope</th><th>Value</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="4">No grants. Members of this role are denied everything.</td></tr>'}</tbody></table>
     </section>
     ${catalogDetails()}`,
@@ -296,15 +298,37 @@ export function auditPage(
   );
 }
 
-function permissionForm(csrf: string, action: string) {
-  return `<form method="post" action="${esc(action)}">
+export interface GrantPicker {
+  forms: string[];
+  fields: string[];
+  fieldsFor?: string;
+  fieldNote?: string;
+}
+
+function permissionForm(csrf: string, action: string, picker: GrantPicker) {
+  const forms = picker.forms.map((form) => `<option value="${esc(form)}"></option>`).join('');
+  const fields = picker.fields
+    .map((field) => {
+      const value = picker.fieldsFor ? `${picker.fieldsFor}.${field}` : field;
+      return `<option value="${esc(value)}"></option>`;
+    })
+    .join('');
+  return `<form method="get" class="row">
+      <p><label>Screen to look up</label><input name="fieldsFor" class="ltr" list="known-forms" value="${esc(picker.fieldsFor ?? '')}" placeholder="LOGPART"></p>
+      <p class="actions"><button class="secondary" type="submit">Show fields</button></p>
+    </form>
+    ${picker.fieldNote ? `<p class="muted">${esc(picker.fieldNote)}</p>` : ''}
+    <form method="post" action="${esc(action)}">
     <input type="hidden" name="csrf" value="${esc(csrf)}">
     <div class="row">
       <p><label>Effect</label><select name="effect"><option value="allow">allow</option><option value="deny">deny</option></select></p>
-      <p><label>Scope</label><select name="scope"><option value="access">access level</option><option value="tool">tool</option><option value="entity">entity</option><option value="field">field</option></select></p>
-      <p><label>Value</label><input name="value" class="ltr" required placeholder="read, priority_query, CUSTOMERS, *PRICE"></p>
+      <p><label>Scope</label><select name="scope"><option value="entity">screen / form</option><option value="field">field</option><option value="access">access level</option><option value="tool">tool</option></select></p>
+      <p><label>Value</label><input name="value" class="ltr" list="grant-values" required placeholder="CUSTOMERS, LOGPART.PRICE, read"></p>
     </div>
+    <datalist id="known-forms">${forms}</datalist>
+    <datalist id="grant-values">${forms}${fields}<option value="*"></option><option value="read"></option><option value="write"></option><option value="irreversible"></option><option value="accounting"></option><option value="import"></option><option value="*PRICE"></option><option value="sensitive-cost-price"></option></datalist>
     <button type="submit">Add permission</button>
+    <p class="muted">A screen grant is the form or expanded subform (CUSTOMERS, PARTBALANCE_SUBFORM). A field grant is global (*PRICE) or one screen (LOGPART.PRICE). Every tool that reads a screen needs that screen granted. Line subforms are separate grants.</p>
   </form>`;
 }
 

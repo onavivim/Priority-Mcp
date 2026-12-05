@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { normalizeFieldGrant, validFieldGrant } from './fields.js';
 import { redactArgs } from './redact.js';
 import { hashToken, newApiToken, tokenPrefix } from './tokens.js';
 import { type AuditInput, AuthzError, type Grant, type Principal } from './types.js';
@@ -780,14 +781,11 @@ export function normalizeStoredGrant(
     }
     return { effect, scope, value: value === '*' ? '*' : value.toUpperCase() };
   }
-  if (value.toLowerCase() === 'sensitive-cost-price') {
-    return { effect, scope: 'field', value: 'sensitive-cost-price' };
-  }
-  if (!/^[A-Za-z*][A-Za-z0-9_*]{1,40}$/.test(value) || !/[A-Za-z]{2,}/.test(value)) {
+  if (!validFieldGrant(value)) {
     throw new AuthzError(
       400,
-      'Field pattern must be a field name, *PRICE / COST* style, or sensitive-cost-price.',
+      'Field pattern must be a field name, *PRICE / COST* style, sensitive-cost-price, or FORM.FIELD.',
     );
   }
-  return { effect, scope: 'field', value: value.toUpperCase() };
+  return { effect, scope: 'field', value: normalizeFieldGrant(value) };
 }

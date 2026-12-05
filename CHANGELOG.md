@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Logs redact `priorityAppKey` / `PRIORITY_APP_KEY` / `X-App-Key` along with the PAT and password.
 - The release workflow installs with `npm ci --ignore-scripts`.
 - Override `cross-spawn` to 7.1.2. The MCP SDK pulled 7.0.6, which Node 24 `npm audit` rejects.
+- Screen grants apply to every tool that reads or writes Priority, including dedicated tools and the subforms they expand. A tool with no declared screen is denied. Field rules can be global or `FORM.FIELD`. Hidden fields are stripped from nested results and cannot be filtered, sorted, selected, or written.
 
 ## [0.3.0] - 2026-11-29
 
