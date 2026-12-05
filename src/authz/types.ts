@@ -1,7 +1,7 @@
 /** One grant. User grants replace role grants for the same scope and value. */
 export interface Grant {
   effect: 'allow' | 'deny';
-  scope: 'tool' | 'access' | 'entity' | 'field';
+  scope: 'tool' | 'access' | 'entity' | 'field' | 'print';
   value: string;
 }
 

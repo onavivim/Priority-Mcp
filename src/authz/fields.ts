@@ -1,3 +1,4 @@
+import { decodeRepeated } from './odata-query.js';
 import type { Grant } from './types.js';
 
 const PRESET = 'sensitive-cost-price';
@@ -250,7 +251,9 @@ function hiddenIdentifier(
     for (const item of value) if (typeof item === 'string') texts.push(item);
   }
   for (const text of texts) {
-    for (const word of identifiers(text)) {
+    const decoded = decodeRepeated(text);
+    if (decoded === null) return 'encoded';
+    for (const word of identifiers(decoded)) {
       if (fieldHiddenFor(word, entities, rules)) return word;
     }
   }

@@ -77,7 +77,11 @@ describe('permission decisions', () => {
     expect(decide(clerk, 'priority_close_invoice', { form: 'AINVOICES' }).reason).toBe(
       'default_deny',
     );
-    const closer = person([allow('access', 'irreversible'), allow('entity', 'AINVOICES')]);
+    const closer = person([
+      allow('access', 'irreversible'),
+      allow('entity', 'AINVOICES'),
+      allow('entity', 'IVFNCTRANS_SUBFORM'),
+    ]);
     expect(decide(closer, 'priority_close_invoice', { form: 'AINVOICES' }).allow).toBe(true);
     expect(decide(closer, 'priority_create_order', {}).reason).toBe('default_deny');
   });

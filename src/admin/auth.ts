@@ -13,21 +13,26 @@ export class AdminAuth {
   private dummy = hashPassword(randomBytes(32).toString('base64url'));
   constructor(private store: AuthzStore) {}
 
-  async login(username: string, password: string) {
-    if (!this.store.chargeLogin(username)) {
+  async login(username: string, password: string, ip = 'local') {
+    const wait = this.store.loginDelay(username, ip);
+    if (wait > 0) {
       this.store.audit({
         userId: null,
         username: username.slice(0, 64) || 'anonymous',
         transport: 'admin',
         kind: 'admin',
         name: 'login',
-        arguments: {},
+        arguments: { ip },
         decision: 'deny',
         reason: 'rate_limited',
         status: 'denied',
         durationMs: 0,
+        detail: `retry_after_ms=${wait}`,
       });
-      throw new AuthzError(429, 'Too many sign-in attempts. Try again in 15 minutes.');
+      throw new AuthzError(
+        429,
+        `Too many sign-in attempts. Retry in ${Math.ceil(wait / 1000)} seconds.`,
+      );
     }
     const account = this.store.credential(username);
     const verified = await verifyPassword(password, account?.passwordHash ?? (await this.dummy));
@@ -44,8 +49,10 @@ export class AdminAuth {
         status: 'denied',
         durationMs: 0,
       });
+      this.store.recordLoginFailure(username, ip);
       throw new AuthzError(401, 'Unknown username or password.');
     }
+    this.store.clearLoginThrottle(username, ip);
     const session = this.store.createAdminSession(account.id);
     this.store.audit({
       userId: account.id,

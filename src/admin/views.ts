@@ -322,7 +322,7 @@ function permissionForm(csrf: string, action: string, picker: GrantPicker) {
     <input type="hidden" name="csrf" value="${esc(csrf)}">
     <div class="row">
       <p><label>Effect</label><select name="effect"><option value="allow">allow</option><option value="deny">deny</option></select></p>
-      <p><label>Scope</label><select name="scope"><option value="entity">screen / form</option><option value="field">field</option><option value="access">access level</option><option value="tool">tool</option></select></p>
+      <p><label>Scope</label><select name="scope"><option value="entity">screen / form</option><option value="field">field</option><option value="print">print</option><option value="access">access level</option><option value="tool">tool</option></select></p>
       <p><label>Value</label><input name="value" class="ltr" list="grant-values" required placeholder="CUSTOMERS, LOGPART.PRICE, read"></p>
     </div>
     <datalist id="known-forms">${forms}</datalist>

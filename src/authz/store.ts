@@ -84,11 +84,41 @@ const USERNAME = /^[a-zA-Z0-9_.-]{1,64}$/;
  * Permissions and audit database for one on-prem server.
  * node:sqlite, WAL, mode 0600. Separate from the demo portal database in src/web.
  */
+export function authzLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): {
+  callsPerMinute: number;
+  auditPerMinute: number;
+  maxRows: number;
+  retainMs: number;
+  maxArgChars: number;
+} {
+  const num = (value: string | undefined, fallback: number) => {
+    if (!value?.trim()) return fallback;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+  };
+  return {
+    callsPerMinute: num(env.PRIORITY_AUTHZ_CALLS_PER_MINUTE, 120),
+    auditPerMinute: num(env.PRIORITY_AUDIT_PER_MINUTE, 60),
+    maxRows: num(env.PRIORITY_AUDIT_MAX_ROWS, 100_000),
+    retainMs: num(env.PRIORITY_AUDIT_RETAIN_DAYS, 90) * 24 * 60 * 60 * 1000,
+    maxArgChars: num(env.PRIORITY_AUDIT_MAX_ARG_CHARS, 4000),
+  };
+}
+
 export class AuthzStore {
   readonly db: DatabaseSync;
   constructor(
     path: string,
     readonly now: () => number = Date.now,
+    readonly limits: {
+      callsPerMinute?: number;
+      auditPerMinute?: number;
+      maxRows?: number;
+      retainMs?: number;
+      maxArgChars?: number;
+      accountBackoffMs?: number;
+      ipBackoffMs?: number;
+    } = {},
   ) {
     if (path !== ':memory:') {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -151,7 +181,7 @@ export class AuthzStore {
         subject_type TEXT NOT NULL CHECK (subject_type IN ('role', 'user')),
         subject_id TEXT NOT NULL,
         effect TEXT NOT NULL CHECK (effect IN ('allow', 'deny')),
-        scope TEXT NOT NULL CHECK (scope IN ('tool', 'access', 'entity', 'field')),
+        scope TEXT NOT NULL CHECK (scope IN ('tool', 'access', 'entity', 'field', 'print')),
         value TEXT NOT NULL,
         UNIQUE (subject_type, subject_id, effect, scope, value)
       ) STRICT;
@@ -172,10 +202,48 @@ export class AuthzStore {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at);
       CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_log(username);
+      CREATE INDEX IF NOT EXISTS idx_audit_user_at ON audit_log(username, at);
+      CREATE TABLE IF NOT EXISTS call_limits (
+        bucket TEXT PRIMARY KEY,
+        count INTEGER NOT NULL,
+        window_start INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS login_throttle (
+        bucket TEXT PRIMARY KEY,
+        failures INTEGER NOT NULL,
+        blocked_until INTEGER NOT NULL
+      ) STRICT;
       CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log
         BEGIN SELECT RAISE(ABORT, 'Audit log is append-only'); END;
-      CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log
+      CREATE TABLE IF NOT EXISTS audit_retention_guard (open INTEGER NOT NULL);
+      DROP TRIGGER IF EXISTS audit_log_no_delete;
+      CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
+        WHEN (SELECT COUNT(*) FROM audit_retention_guard) = 0
         BEGIN SELECT RAISE(ABORT, 'Audit log is append-only'); END;
+    `);
+    this.migratePermissionScope();
+  }
+
+  /** Older databases reject a print grant because the scope CHECK was created without it. */
+  private migratePermissionScope() {
+    const row = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='permissions'")
+      .get() as Row | undefined;
+    const sql = String(row?.sql ?? '');
+    if (sql.includes("'print'")) return;
+    this.db.exec(`
+      CREATE TABLE permissions_new (
+        id INTEGER PRIMARY KEY,
+        subject_type TEXT NOT NULL CHECK (subject_type IN ('role', 'user')),
+        subject_id TEXT NOT NULL,
+        effect TEXT NOT NULL CHECK (effect IN ('allow', 'deny')),
+        scope TEXT NOT NULL CHECK (scope IN ('tool', 'access', 'entity', 'field', 'print')),
+        value TEXT NOT NULL,
+        UNIQUE (subject_type, subject_id, effect, scope, value)
+      ) STRICT;
+      INSERT INTO permissions_new SELECT id, subject_type, subject_id, effect, scope, value FROM permissions;
+      DROP TABLE permissions;
+      ALTER TABLE permissions_new RENAME TO permissions;
     `);
   }
 
@@ -517,8 +585,39 @@ export class AuthzStore {
     return this.principalFor(user);
   }
 
+  /** Per-user tool-call budget. Excess calls are denied; they do not each grow the audit log. */
+  allowCall(userId: string): boolean {
+    const max = this.limits.callsPerMinute ?? 120;
+    const window = 60_000;
+    const now = this.now();
+    const row = this.db
+      .prepare('SELECT count, window_start FROM call_limits WHERE bucket=?')
+      .get(userId) as Row | undefined;
+    if (!row || now - Number(row.window_start) >= window) {
+      this.db
+        .prepare(
+          `INSERT INTO call_limits (bucket, count, window_start) VALUES (?, 1, ?)
+           ON CONFLICT(bucket) DO UPDATE SET count=1, window_start=excluded.window_start`,
+        )
+        .run(userId, now);
+      return true;
+    }
+    if (Number(row.count) >= max) return false;
+    this.db.prepare('UPDATE call_limits SET count=count+1 WHERE bucket=?').run(userId);
+    return true;
+  }
+
   audit(entry: AuditInput) {
-    const args = JSON.stringify(redactArgs(entry.arguments ?? {})).slice(0, 4000);
+    const maxPerMinute = this.limits.auditPerMinute ?? 60;
+    const recent = this.db
+      .prepare('SELECT COUNT(*) AS n FROM audit_log WHERE username=? AND at>?')
+      .get(entry.username.slice(0, 64), this.now() - 60_000) as Row | undefined;
+    if (Number(recent?.n ?? 0) >= maxPerMinute) return;
+    this.retainAudit();
+    const args = JSON.stringify(redactArgs(entry.arguments ?? {})).slice(
+      0,
+      this.limits.maxArgChars ?? 4000,
+    );
     const detail = (entry.detail ?? '').slice(0, 500);
     this.db
       .prepare(
@@ -610,27 +709,77 @@ export class AuthzStore {
     return { users, tokens, admins };
   }
 
-  chargeLogin(username: string): boolean {
-    return this.transaction(() => {
-      this.db.prepare('DELETE FROM login_limits WHERE expires_at <= ?').run(this.now());
-      const buckets = [hashToken(username.toLowerCase()), 'global'] as const;
-      const limits = [10, 100] as const;
-      for (let i = 0; i < buckets.length; i++) {
-        const row = this.db
-          .prepare('SELECT count FROM login_limits WHERE bucket=?')
-          .get(buckets[i]) as Row | undefined;
-        if (Number(row?.count ?? 0) >= limits[i]) return false;
-      }
-      for (const bucket of buckets) {
+  /**
+   * Per-account and per-IP backoff. A failure slows the next try; it does not
+   * lock the account for a fixed window that an attacker can hold shut.
+   */
+  loginDelay(username: string, ip: string): number {
+    const now = this.now();
+    let wait = 0;
+    for (const bucket of [this.accountBucket(username), this.ipBucket(ip)]) {
+      const row = this.db
+        .prepare('SELECT blocked_until FROM login_throttle WHERE bucket=?')
+        .get(bucket) as Row | undefined;
+      if (row) wait = Math.max(wait, Number(row.blocked_until) - now);
+    }
+    return Math.max(0, wait);
+  }
+
+  recordLoginFailure(username: string, ip: string) {
+    this.bumpThrottle(this.accountBucket(username), this.limits.accountBackoffMs ?? 30_000);
+    this.bumpThrottle(this.ipBucket(ip), this.limits.ipBackoffMs ?? 15 * 60_000);
+  }
+
+  clearLoginThrottle(username: string, ip: string) {
+    this.db
+      .prepare('DELETE FROM login_throttle WHERE bucket=? OR bucket=?')
+      .run(this.accountBucket(username), this.ipBucket(ip));
+  }
+
+  private accountBucket(username: string) {
+    return `acct:${hashToken(username.toLowerCase())}`;
+  }
+
+  private ipBucket(ip: string) {
+    return `ip:${hashToken(ip || 'unknown')}`;
+  }
+
+  private bumpThrottle(bucket: string, capMs: number) {
+    const row = this.db.prepare('SELECT failures FROM login_throttle WHERE bucket=?').get(bucket) as
+      | Row
+      | undefined;
+    const failures = Number(row?.failures ?? 0) + 1;
+    const backoff = failures < 3 ? 0 : Math.min(capMs, 1000 * 2 ** Math.min(failures - 3, 16));
+    this.db
+      .prepare(
+        `INSERT INTO login_throttle (bucket, failures, blocked_until) VALUES (?, ?, ?)
+         ON CONFLICT(bucket) DO UPDATE SET failures=excluded.failures, blocked_until=excluded.blocked_until`,
+      )
+      .run(bucket, failures, this.now() + backoff);
+  }
+
+  private retainAudit() {
+    const maxRows = this.limits.maxRows ?? 100_000;
+    const retainMs = this.limits.retainMs ?? 90 * 24 * 60 * 60_000;
+    const cutoff = this.now() - retainMs;
+    const count = Number(
+      (this.db.prepare('SELECT COUNT(*) AS n FROM audit_log').get() as Row | undefined)?.n ?? 0,
+    );
+    if (count <= maxRows && cutoff <= 0) return;
+    this.db.prepare('INSERT INTO audit_retention_guard (open) VALUES (1)').run();
+    try {
+      this.db.prepare('DELETE FROM audit_log WHERE at < ?').run(cutoff);
+      const extra = count - maxRows;
+      if (extra > 0) {
         this.db
           .prepare(
-            `INSERT INTO login_limits (bucket, count, expires_at) VALUES (?, 1, ?)
-             ON CONFLICT(bucket) DO UPDATE SET count = count + 1`,
+            'DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log ORDER BY id ASC LIMIT ?)',
           )
-          .run(bucket, this.now() + 15 * 60_000);
+          .run(extra);
       }
-      return true;
-    });
+    } finally {
+      this.db.exec('DELETE FROM audit_retention_guard');
+    }
   }
 
   createAdminSession(userId: string): { token: string; csrf: string } {
@@ -775,9 +924,9 @@ export function normalizeStoredGrant(
     }
     return { effect, scope, value };
   }
-  if (scope === 'entity') {
+  if (scope === 'entity' || scope === 'print') {
     if (value !== '*' && !/^[A-Za-z][A-Za-z0-9_]{0,40}$/.test(value)) {
-      throw new AuthzError(400, 'Entity must be a Priority form name or *.');
+      throw new AuthzError(400, 'Screen name must be a Priority form name or *.');
     }
     return { effect, scope, value: value === '*' ? '*' : value.toUpperCase() };
   }

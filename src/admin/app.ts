@@ -132,7 +132,8 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
       return c.html(views.loginPage(form.csrf, 'Enter a valid username and password.'), 400);
     }
     try {
-      const session = await auth.login(form.username, form.password);
+      const forwarded = c.req.header('x-forwarded-for')?.split(',')[0]?.trim();
+      const session = await auth.login(form.username, form.password, forwarded || 'local');
       setCookie(c, SESSION, session.token, { ...cookieBase, maxAge: 8 * 60 * 60 });
       deleteCookie(c, LOGIN_CSRF, cookieBase);
       return c.redirect('/', 303);
@@ -424,8 +425,14 @@ function required(c: { get: (key: 'session') => AdminSession | undefined }): Adm
   return session;
 }
 
-function scopeOf(value: string | undefined): 'tool' | 'access' | 'entity' | 'field' {
-  if (value === 'tool' || value === 'access' || value === 'entity' || value === 'field')
+function scopeOf(value: string | undefined): 'tool' | 'access' | 'entity' | 'field' | 'print' {
+  if (
+    value === 'tool' ||
+    value === 'access' ||
+    value === 'entity' ||
+    value === 'field' ||
+    value === 'print'
+  )
     return value;
   throw new AuthzError(400, 'Unknown permission scope.');
 }

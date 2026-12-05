@@ -1,6 +1,11 @@
 import { classify, requiredLevels } from './catalog.js';
 import { entitiesForCall, toolTouch } from './entities.js';
-import { deniedFieldUse, fieldRulesFromGrants, normalizeFieldGrant } from './fields.js';
+import {
+  deniedFieldUse,
+  fieldHiddenFor,
+  fieldRulesFromGrants,
+  normalizeFieldGrant,
+} from './fields.js';
 import type { Decision, Grant, Principal } from './types.js';
 
 /**
@@ -76,6 +81,8 @@ export function decide(
 
   const touch = toolTouch(tool);
   const resolved = entitiesForCall(tool, args, listOnly);
+  if (resolved.rejected)
+    return { allow: false, reason: 'query_rejected', detail: resolved.rejected };
   if (!touch.local && resolved.unmapped) return { allow: false, reason: 'entity_unmapped' };
   if (resolved.needsArgument) return { allow: false, reason: 'entity_required' };
   if (listOnly && !touch.local && touch.forms.length === 0 && touch.defaultForms.length === 0) {
@@ -88,14 +95,55 @@ export function decide(
       return { allow: false, reason: 'entity_denied', detail: form };
   }
   const fieldEntities = resolved.entities.filter((form) => form !== '*');
-  const hidden = deniedFieldUse(
-    args,
-    fieldEntities,
-    fieldRulesFromGrants(grants),
-    meta.operation !== 'read',
-  );
+  const rules = fieldRulesFromGrants(grants);
+  for (const field of resolved.fields) {
+    if (fieldHiddenFor(field.name, [field.entity, ...fieldEntities], rules)) {
+      return { allow: false, reason: 'field_denied', detail: field.name };
+    }
+  }
+  const hidden = deniedFieldUse(args, fieldEntities, rules, meta.operation !== 'read');
   if (hidden) return { allow: false, reason: 'field_denied', detail: hidden };
+  if (!listOnly && printBlocked(tool, args, fieldEntities, grants, rules)) {
+    return { allow: false, reason: 'print_blocked', detail: fieldEntities.join(',') };
+  }
   return { allow: true, reason: 'allow' };
+}
+
+const PRINT_TOOLS = new Set(['priority_print_document', 'priority_customer_ledger']);
+
+function printBlocked(
+  tool: string,
+  args: unknown,
+  forms: string[],
+  grants: Grant[],
+  rules: ReturnType<typeof fieldRulesFromGrants>,
+): boolean {
+  if (!PRINT_TOOLS.has(tool)) return false;
+  if (
+    tool === 'priority_customer_ledger' &&
+    args &&
+    typeof args === 'object' &&
+    (args as { pdf?: boolean }).pdf === false
+  ) {
+    return false;
+  }
+  const affected = forms.filter((form) =>
+    rules.some((rule) => !rule.entity || rule.entity === form),
+  );
+  if (rules.some((rule) => !rule.entity) && forms.length === 0) return !printCovers(grants, '*');
+  if (affected.length === 0 && !rules.some((rule) => !rule.entity)) return false;
+  const targets = affected.length > 0 ? affected : forms;
+  if (rules.some((rule) => !rule.entity) && targets.length === 0) return !printCovers(grants, '*');
+  return targets.some((form) => !printCovers(grants, form));
+}
+
+function printCovers(grants: Grant[], form: string): boolean {
+  return grants.some(
+    (grant) =>
+      grant.effect === 'allow' &&
+      grant.scope === 'print' &&
+      (grant.value === '*' || grant.value === form),
+  );
 }
 
 export function canListTool(principal: Principal, tool: string): boolean {
@@ -175,7 +223,8 @@ function hasUsableEntity(grants: Grant[]): boolean {
 
 function normalizeGrant(grant: Grant): Grant {
   let value = grant.value.trim();
-  if (grant.scope === 'entity') value = value === '*' ? '*' : value.toUpperCase();
+  if (grant.scope === 'entity' || grant.scope === 'print')
+    value = value === '*' ? '*' : value.toUpperCase();
   else if (grant.scope === 'access') value = value.toLowerCase();
   else if (grant.scope === 'field') value = normalizeFieldGrant(value);
   return { effect: grant.effect, scope: grant.scope, value };

@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { AuthzStore } from './authz/store.js';
+import { AuthzStore, authzLimitsFromEnv } from './authz/store.js';
 import { stdioSession } from './authz/surface.js';
 import { isDemoRequested, loadConfig } from './config.js';
 import { startHttpServer } from './http.js';
@@ -28,7 +28,11 @@ const logger = createLogger(config);
 let authzStore: AuthzStore | undefined;
 if (config.priorityAuthz) {
   try {
-    authzStore = new AuthzStore(config.priorityAuthzDb ?? 'data/authz.sqlite');
+    authzStore = new AuthzStore(
+      config.priorityAuthzDb ?? 'data/authz.sqlite',
+      Date.now,
+      authzLimitsFromEnv(),
+    );
   } catch (error) {
     logger.error(
       { message: error instanceof Error ? error.message : 'open failed' },

@@ -1,12 +1,12 @@
 import type { Server } from 'node:http';
 import { serve } from '@hono/node-server';
-import { AuthzStore } from '../authz/store.js';
+import { AuthzStore, authzLimitsFromEnv } from '../authz/store.js';
 import { createAdminApp } from './app.js';
 import { adminConfig } from './config.js';
 
 process.umask(0o077);
 const config = adminConfig();
-const store = new AuthzStore(config.dbPath);
+const store = new AuthzStore(config.dbPath, Date.now, authzLimitsFromEnv());
 const app = createAdminApp(store, { secureCookie: config.secureCookie });
 const server = serve({ fetch: app.fetch, hostname: config.host, port: config.port }, (info) => {
   console.info(`Priority MCP admin UI: http://${info.address}:${info.port}`);

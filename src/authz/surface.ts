@@ -88,6 +88,10 @@ export function beginToolCall(
     writeAudit(auth, null, 'tool', name, args, 'deny', 'user_disabled', 'denied', started);
     return { continue: false, result: deniedToolResult('user_disabled', name) };
   }
+  if (!auth.store.allowCall(principal.id)) {
+    writeAudit(auth, principal, 'tool', name, {}, 'deny', 'rate_limited', 'denied', started);
+    return { continue: false, result: deniedToolResult('rate_limited', name) };
+  }
   let decision: ReturnType<typeof decide>;
   try {
     decision = decide(principal, name, args);

@@ -1,6 +1,7 @@
 import { ACCOUNTING_TOOL_DEFINITIONS, TOOL_DEFINITIONS } from '../lib/capability-definitions.js';
 import { FORM_SCHEMA } from '../lib/priority-schema.js';
 import { ACCOUNTING_PROBE_FORMS } from '../services/accounting/readiness.js';
+import { type FieldRef, formReferences, prepareRawOData } from './odata-query.js';
 
 /**
  * Forms and expanded subforms a tool reads or writes.
@@ -38,9 +39,9 @@ const ARGUMENT_FIELDS: Record<string, { fields: string[]; expand?: string[] }> =
   priority_get_entity_metadata: { fields: ['entity'] },
   priority_get_entity_schema: { fields: ['entity'] },
   priority_execute_odata_query: { fields: ['entity'] },
-  priority_upload_attachment: { fields: ['entityType'] },
-  priority_list_attachments: { fields: ['entityType'] },
-  priority_get_attachment_url: { fields: ['entityType'] },
+  priority_upload_attachment: { fields: ['entityType'], expand: ['subform'] },
+  priority_list_attachments: { fields: ['entityType'], expand: ['subform'] },
+  priority_get_attachment_url: { fields: ['entityType'], expand: ['subform'] },
   priority_print_document: { fields: ['form'] },
   priority_close_invoice: { fields: ['form'] },
   priority_resolve_entity: { fields: ['identity.form'] },
@@ -63,8 +64,113 @@ const EXTRA_FORMS: Record<string, string[]> = {
   priority_create_credit_memo: ['AINVOICEITEMS_SUBFORM'],
   priority_get_customer_contacts: ['CUSTPERSONNEL_SUBFORM'],
   priority_customer_ledger: ['ACCOUNTS_RECEIVABLE'],
-  impfile_get: ['IMPFILEITEMS_SUBFORM'],
+  priority_ar_open_items: ['OBLIGO_FNCITEMS_SUBFORM'],
+  priority_customer_receipts_cheques: ['TPAYMENT_SUBFORM', 'TPAYMENT2_SUBFORM'],
+  impfile_get: [
+    'IMPFILEINV_SUBFORM',
+    'MANIVDUTIES_SUBFORM',
+    'MANIVPARTS2_SUBFORM',
+    'EXPIVDUTIES_SUBFORM',
+    'IMPFILECUSTOMS_SUBFORM',
+    'IMPFILEITEMS_SUBFORM',
+    'IMPFILEPORDI_SUBFORM',
+  ],
+  impfile_link_invoice: ['IMPFILEIV', 'IMPFILEIVS_SUBFORM'],
+  pinvoice_create: ['PORDERITEMS_SUBFORM'],
+  impfile_run_calc_guide: ['IMPFILECUSTOMS_SUBFORM'],
+  bonded_receipt: ['IMPFILEITEMS_SUBFORM', 'TRANSORDER_P_SUBFORM'],
+  bonded_release_draft: ['TRANSORDER_J_SUBFORM', 'TRANSIMPFILE_SUBFORM'],
+  bonded_line_costs_guide: ['TRANSORDER_J_SUBFORM', 'TRANSIMPFILE_SUBFORM'],
+  acct_bank_snapshot: ['BANKLINES_SUBFORM', 'ARFNCITEMS3_SUBFORM', 'ACCFNCITEMS2_SUBFORM'],
+  acct_bank_statement_sync: ['BANKLINES_SUBFORM'],
+  acct_ap_invoice_draft: ['PINVOICEITEMS_SUBFORM'],
+  acct_ar_receipt_draft: ['TPAYMENT_SUBFORM', 'TFNCITEMS_SUBFORM'],
+  acct_ap_payment_draft: ['HFNCITEMS_SUBFORM', 'ARFNCITEMS3_SUBFORM'],
+  acct_ap_payment_close: ['HFNCITEMS_SUBFORM'],
+  acct_bank_recon_approve: ['FNCITEMS_SUBFORM'],
+  acct_account_recon_approve: ['ARFNCITEMS3_SUBFORM', 'ARFNCITEMS4_SUBFORM'],
+  acct_je_draft: ['FNCITEMS_SUBFORM'],
+  acct_ledger: [
+    'ACCFNCITEMS2_SUBFORM',
+    'ARFNCITEMS3_SUBFORM',
+    'ARFNCITEMS4_SUBFORM',
+    'FNCBAL_SUBFORM',
+    'FNCBAL2_SUBFORM',
+  ],
+  acct_trial_balance: ['FNCBAL_SUBFORM', 'FNCBAL2_SUBFORM'],
+  impfile_preflight: [
+    'IMPFILEINV_SUBFORM',
+    'MANIVDUTIES_SUBFORM',
+    'MANIVPARTS2_SUBFORM',
+    'EXPIVDUTIES_SUBFORM',
+    'IMPFILECUSTOMS_SUBFORM',
+    'IMPFILEITEMS_SUBFORM',
+    'IMPFILEPORDI_SUBFORM',
+    'IMPFILEIVS_SUBFORM',
+    'PINVOICEITEMS_SUBFORM',
+    'TRANSORDER_J_SUBFORM',
+    'TRANSIMPFILE_SUBFORM',
+    'LOGPART',
+    'PARTTRANSLAST2_SUBFORM',
+  ],
+  impfile_landed_cost: [
+    'IMPFILEINV_SUBFORM',
+    'MANIVDUTIES_SUBFORM',
+    'MANIVPARTS2_SUBFORM',
+    'EXPIVDUTIES_SUBFORM',
+    'IMPFILECUSTOMS_SUBFORM',
+    'IMPFILEITEMS_SUBFORM',
+    'IMPFILEPORDI_SUBFORM',
+  ],
+  impfile_close: ['IMPFILEITEMS_SUBFORM', 'IMPFILECUSTOMS_SUBFORM'],
+  impfile_reopen: ['IMPFILEITEMS_SUBFORM'],
+  impfile_manual_alloc: ['MANIVDUTIES_SUBFORM', 'MANIVPARTS2_SUBFORM'],
+  impfile_expected_costs: ['EXPIVDUTIES_SUBFORM'],
+  po_match: ['PORDERITEMS_SUBFORM', 'PORDERTRANS_SUBFORM', 'PORDERIV_SUBFORM'],
+  pinvoice_set_declaration: [
+    'COUNTRIES',
+    'IMPFILEIV',
+    'IMPFILEIVS_SUBFORM',
+    'PINVOICEITEMS_SUBFORM',
+  ],
+  priority_close_invoice: ['IVFNCTRANS_SUBFORM'],
+  priority_product_sales_by_period: ['AINVOICEITEMS_SUBFORM', 'TRANSORDER_D_SUBFORM'],
+  impfile_cost_report: [
+    'LOGPART',
+    'PARTTRANSLAST2_SUBFORM',
+    'TRANSORDER_J_SUBFORM',
+    'TRANSIMPFILE_SUBFORM',
+    'PINVOICEITEMS_SUBFORM',
+    'IMPFILEIVS_SUBFORM',
+    'IMPFILEINV_SUBFORM',
+    'IMPFILEITEMS_SUBFORM',
+    'IMPFILECUSTOMS_SUBFORM',
+  ],
+  impfile_costing_readiness: ['TRANSORDER_J_SUBFORM', 'TRANSIMPFILE_SUBFORM', 'DOCUMENTS_J'],
 };
+
+/** Attachment subform used for a parent we have already confirmed. */
+const ATTACHMENT_SUBFORM: Record<string, string> = {
+  LOGPART: 'PARTEXTFILE_SUBFORM',
+  IMPFILES: 'EXTFILES_SUBFORM',
+};
+
+const ATTACHMENT_TOOLS = new Set([
+  'priority_upload_attachment',
+  'priority_list_attachments',
+  'priority_get_attachment_url',
+]);
+
+/** Every form a registered tool declares, including subforms and default probes. */
+export function declaredForms(): Set<string> {
+  const names = new Set<string>();
+  for (const tool of KNOWN.keys()) {
+    const touch = toolTouch(tool);
+    for (const form of [...touch.forms, ...touch.defaultForms]) names.add(form);
+  }
+  for (const form of Object.values(ATTACHMENT_SUBFORM)) names.add(form);
+  return names;
+}
 
 const KNOWN = new Map(
   [...TOOL_DEFINITIONS, ...ACCOUNTING_TOOL_DEFINITIONS].map((tool) => [tool.name, tool]),
@@ -107,41 +213,81 @@ export function entitiesForCall(
   name: string,
   args: unknown,
   listOnly: boolean,
-): { entities: string[]; unmapped: boolean; needsArgument: boolean } {
+): {
+  entities: string[];
+  unmapped: boolean;
+  needsArgument: boolean;
+  rejected?: string;
+  fields: FieldRef[];
+} {
+  const empty = {
+    entities: [] as string[],
+    unmapped: false,
+    needsArgument: false,
+    fields: [] as FieldRef[],
+  };
+  if (name === 'priority_execute_odata_query' && !listOnly) {
+    const record = args && typeof args === 'object' ? (args as Record<string, unknown>) : {};
+    const prepared = prepareRawOData(
+      typeof record.entity === 'string' ? record.entity : undefined,
+      typeof record.query === 'string' ? record.query : undefined,
+      typeof record.key === 'string' ? record.key : undefined,
+    );
+    if (!prepared.ok) return { ...empty, rejected: prepared.detail };
+    return {
+      entities: prepared.forms,
+      unmapped: false,
+      needsArgument: false,
+      fields: prepared.fields,
+    };
+  }
   if (name === 'priority_get_capabilities') {
     const refresh = Boolean(valueAt(args, 'refresh') || valueAt(args, 'forceRefresh'));
-    if (!refresh || listOnly) {
-      return { entities: [], unmapped: false, needsArgument: false };
-    }
-    return { entities: ['*'], unmapped: false, needsArgument: false };
+    if (!refresh || listOnly) return empty;
+    return { ...empty, entities: ['*'] };
   }
   const touch = toolTouch(name);
-  if (touch.local) return { entities: [], unmapped: false, needsArgument: false };
+  if (touch.local) return empty;
   const named = readFields(touch.argumentFields, args);
+  if (named.rejected) return { ...empty, rejected: named.rejected };
   const expands = readFields(touch.expandFields, args);
+  if (expands.rejected) return { ...empty, rejected: expands.rejected };
   const writtenSubforms = subformKeys(args);
+  if (writtenSubforms.rejected) return { ...empty, rejected: writtenSubforms.rejected };
   if (listOnly) {
     const entities = unique([...touch.forms, ...touch.defaultForms]);
     const unmapped =
       entities.length === 0 && touch.argumentFields.length === 0 && touch.defaultForms.length === 0;
-    return { entities, unmapped, needsArgument: false };
+    return { entities, unmapped, needsArgument: false, fields: [] };
   }
   if (
     touch.argumentFields.length > 0 &&
-    named.length === 0 &&
+    named.names.length === 0 &&
     touch.defaultForms.length === 0 &&
     touch.forms.length === 0
   ) {
-    return { entities: [], unmapped: false, needsArgument: true };
+    return { entities: [], unmapped: false, needsArgument: true, fields: [] };
   }
-  const chosen = named.length > 0 ? named : touch.defaultForms;
-  const entities = unique([...touch.forms, ...chosen, ...expands, ...writtenSubforms]);
+  const chosen = named.names.length > 0 ? named.names : touch.defaultForms;
+  const attachment = ATTACHMENT_TOOLS.has(name)
+    ? chosen.flatMap((form) => {
+        const mapped = ATTACHMENT_SUBFORM[form];
+        return mapped ? [mapped] : [];
+      })
+    : [];
+  const entities = unique([
+    ...touch.forms,
+    ...chosen,
+    ...expands.names,
+    ...writtenSubforms.names,
+    ...attachment,
+  ]);
   const unmapped =
     touch.forms.length === 0 &&
     touch.argumentFields.length === 0 &&
     touch.defaultForms.length === 0 &&
     entities.length === 0;
-  return { entities, unmapped, needsArgument: false };
+  return { entities, unmapped, needsArgument: false, fields: [] };
 }
 
 export function knownForms(): string[] {
@@ -153,6 +299,7 @@ export function knownForms(): string[] {
   for (const extra of Object.values(EXTRA_FORMS)) {
     for (const form of extra) names.add(form);
   }
+  for (const form of Object.values(ATTACHMENT_SUBFORM)) names.add(form);
   for (const schema of Object.values(FORM_SCHEMA)) {
     if (schema.lineSubform) names.add(schema.lineSubform);
   }
@@ -175,33 +322,58 @@ export function knownFields(form?: string): string[] {
   return [...names].sort();
 }
 
-function readFields(paths: string[], args: unknown): string[] {
+function readFields(paths: string[], args: unknown): { names: string[]; rejected?: string } {
   const found: string[] = [];
   for (const path of paths) {
     const value = valueAt(args, path);
-    collectNames(value, found);
+    const read = collectNames(value);
+    if (read.rejected) return read;
+    found.push(...read.names);
   }
-  return found;
+  return { names: found };
 }
 
-function collectNames(value: unknown, found: string[]) {
-  if (typeof value === 'string' && value.trim()) found.push(value.trim().toUpperCase());
-  else if (Array.isArray(value)) {
-    for (const item of value) collectNames(item, found);
+function collectNames(value: unknown): { names: string[]; rejected?: string } {
+  if (typeof value === 'string' && value.trim()) {
+    const forms = formReferences(value);
+    if (!forms) return { names: [], rejected: 'name' };
+    return { names: forms };
   }
-}
-
-function subformKeys(value: unknown, found: string[] = [], depth = 0): string[] {
-  if (depth > 6 || !value || typeof value !== 'object') return found;
   if (Array.isArray(value)) {
-    for (const item of value) subformKeys(item, found, depth + 1);
-    return found;
+    const names: string[] = [];
+    for (const item of value) {
+      const read = collectNames(item);
+      if (read.rejected) return read;
+      names.push(...read.names);
+    }
+    return { names };
+  }
+  return { names: [] };
+}
+
+function subformKeys(
+  value: unknown,
+  found: string[] = [],
+  depth = 0,
+): { names: string[]; rejected?: string } {
+  if (depth > 6 || !value || typeof value !== 'object') return { names: found };
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const read = subformKeys(item, found, depth + 1);
+      if (read.rejected) return read;
+    }
+    return { names: found };
   }
   for (const [key, item] of Object.entries(value)) {
-    if (key.toUpperCase().endsWith('_SUBFORM')) found.push(key.toUpperCase());
-    subformKeys(item, found, depth + 1);
+    if (key.toUpperCase().endsWith('_SUBFORM') || key.includes('%')) {
+      const forms = formReferences(key);
+      if (!forms) return { names: found, rejected: 'name' };
+      found.push(...forms);
+    }
+    const read = subformKeys(item, found, depth + 1);
+    if (read.rejected) return read;
   }
-  return found;
+  return { names: found };
 }
 
 function valueAt(args: unknown, path: string): unknown {

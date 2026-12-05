@@ -23,6 +23,24 @@ stdio is one configured person (`PRIORITY_AUTHZ_STDIO_USER`), not a login. Multi
 
 Invalid, expired, revoked, and disabled-user tokens are rejected. The shared `MCP_HTTP_AUTH_TOKEN` is ignored while permissions are on.
 
+Screen names are decoded and canonicalized before the check. Encoded names (`%43USTOMERS`), mixed case, resource paths (`CUSTOMERS('X')/SUBFORM`), `$ref`/`$value`/`$count`, and comma-joined expands are not treated as a different screen. A name that is not a Priority form (`A`–`Z`, digits, underscore) is rejected. Raw `priority_execute_odata_query` strings are parsed (`$expand`, including nested options, `$select`, `$filter`, `$orderby`, `$apply`, `$search`) and rebuilt. A query that cannot be parsed is denied.
+
+## Shared Priority API user
+
+Every granted call still runs as the one Priority API user configured on the server (`PRIORITY_PAT` or `PRIORITY_USERNAME` / `PRIORITY_PASSWORD`). This layer does not create Priority users and cannot see Priority's own screen permissions. A bug or a missing grant here would let a caller do anything that API user can do.
+
+Give that Priority user only the forms, fields, and actions the most privileged MCP role needs. Keep it out of Priority's administrator group. Leave `PRIORITY_READ_ONLY=true` until a role actually needs writes. Treat the API password like a master key: file mode `0600`, not in git, not in the admin UI.
+
+## Print and PDF output
+
+`priority_print_document` and `priority_customer_ledger` (when it builds a PDF) do not pass through field redaction, because the document is a rendered file. If the caller has any hidden field on the forms being printed (or a global field rule), the print is denied unless the role or user has an explicit **print** grant for each of those forms, or `print` `*`. `priority_customer_ledger` with `pdf: false` stays a JSON read and is redacted as usual.
+
+## Rate limits and the audit log
+
+MCP tool calls are limited per user (default 120 per minute, `PRIORITY_AUTHZ_CALLS_PER_MINUTE`). Further calls are denied. Audit writes are capped per username (default 60 per minute, `PRIORITY_AUDIT_PER_MINUTE`) so a flood cannot fill the disk. Arguments are truncated (`PRIORITY_AUDIT_MAX_ARG_CHARS`, default 4000). Rows older than `PRIORITY_AUDIT_RETAIN_DAYS` (default 90) and rows beyond `PRIORITY_AUDIT_MAX_ROWS` (default 100000) are removed by the server itself. Ordinary updates and deletes are rejected; the log stays append-only for every other connection.
+
+Admin sign-in uses a short per-account backoff (capped at 30 seconds) and a longer per-IP backoff (capped at 15 minutes). Failing the password from one address does not freeze the account for a fixed lockout window. The real admin can retry from the office after the short backoff. Rate-limited attempts are still written to the audit log when the audit cap allows it.
+
 ## Audit log
 
 Every tool call, resource read, prompt fetch, rejected HTTP bearer token, and admin change is appended to `audit_log`: who, when, name, arguments (passwords, tokens, app keys, cookies, and `pmcp_…` values removed), allow or deny, and status. Rows cannot be updated or deleted.
