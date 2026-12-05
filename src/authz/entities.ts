@@ -1,7 +1,13 @@
 import { ACCOUNTING_TOOL_DEFINITIONS, TOOL_DEFINITIONS } from '../lib/capability-definitions.js';
 import { FORM_SCHEMA } from '../lib/priority-schema.js';
 import { ACCOUNTING_PROBE_FORMS } from '../services/accounting/readiness.js';
-import { type FieldRef, describeExpand, formReferences, prepareRawOData } from './odata-query.js';
+import {
+  type FieldRef,
+  describeCallClauses,
+  describeExpand,
+  formReferences,
+  prepareRawOData,
+} from './odata-query.js';
 
 /**
  * Forms and expanded subforms a tool reads or writes.
@@ -44,7 +50,7 @@ const ARGUMENT_FIELDS: Record<string, { fields: string[]; expand?: string[] }> =
   priority_get_attachment_url: { fields: ['entityType'], expand: ['subform'] },
   priority_print_document: { fields: ['form'] },
   priority_close_invoice: { fields: ['form'] },
-  priority_resolve_entity: { fields: ['identity.form'] },
+  priority_resolve_entity: { fields: [] },
   priority_get_product: { fields: [], expand: ['expand'] },
   priority_get_customer: { fields: [], expand: ['expand'] },
   priority_get_order: { fields: [], expand: ['expand'] },
@@ -249,6 +255,19 @@ export function entitiesForCall(
       fields: prepared.fields,
     };
   }
+  if (name === 'priority_resolve_entity' && !listOnly) {
+    const kind = valueAt(args, 'kind');
+    const form =
+      kind === 'customer'
+        ? 'CUSTOMERS'
+        : kind === 'supplier'
+          ? 'SUPPLIERS'
+          : kind === 'product'
+            ? 'LOGPART'
+            : '';
+    if (!form) return { ...empty, needsArgument: true };
+    return { entities: [form], unmapped: false, needsArgument: false, fields: [] };
+  }
   if (name === 'priority_get_capabilities') {
     const refresh = Boolean(valueAt(args, 'refresh') || valueAt(args, 'forceRefresh'));
     if (!refresh || listOnly) return empty;
@@ -290,12 +309,21 @@ export function entitiesForCall(
     ...writtenSubforms.names,
     ...attachment,
   ]);
+  const primary = entities.find((form) => form !== '*' && !form.endsWith('_SUBFORM')) ?? '';
+  const clauses = describeCallClauses(args, primary);
+  if (!clauses) return { ...empty, rejected: 'clause' };
+  for (const form of clauses.forms) entities.push(form);
   const unmapped =
     touch.forms.length === 0 &&
     touch.argumentFields.length === 0 &&
     touch.defaultForms.length === 0 &&
     entities.length === 0;
-  return { entities, unmapped, needsArgument: false, fields: expands.fields };
+  return {
+    entities: unique(entities),
+    unmapped,
+    needsArgument: false,
+    fields: [...expands.fields, ...clauses.fields],
+  };
 }
 
 export function knownForms(): string[] {

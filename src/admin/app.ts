@@ -437,15 +437,52 @@ function sameOriginSubmission(c: {
   }
 }
 
+function ipv4ToInt(ip: string): number | null {
+  const match = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!match) return null;
+  const parts = match.slice(1).map((part) => Number(part));
+  if (parts.some((part) => part > 255)) return null;
+  return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+}
+
+function trustedPeer(ip: string, trusted: readonly string[]): boolean {
+  return trusted.some((rule) => {
+    if (!rule.includes('/')) return ip === rule;
+    const [base, bitsText] = rule.split('/');
+    const bits = Number(bitsText);
+    const ipInt = ipv4ToInt(ip);
+    const baseInt = base ? ipv4ToInt(base) : null;
+    if (ipInt == null || baseInt == null || !Number.isInteger(bits) || bits < 0 || bits > 32) {
+      return false;
+    }
+    if (bits === 0) return true;
+    const mask = bits === 32 ? 0xffffffff : (~0 << (32 - bits)) >>> 0;
+    return (ipInt & mask) === (baseInt & mask);
+  });
+}
+
+/**
+ * The socket peer is the client unless it is a trusted proxy. Then the client is
+ * the rightmost X-Forwarded-For hop that is not itself a trusted proxy. nginx's
+ * `proxy_add_x_forwarded_for` appends, so the left side is the original client
+ * and the proxies sit on the right.
+ */
 export function clientAddress(
   peer: string | undefined,
   forwarded: string | undefined,
   trusted: readonly string[],
 ): string {
   const normalized = (peer || 'unknown').replace(/^::ffff:/, '');
-  const hop = forwarded?.split(',')[0]?.trim();
-  if (hop && trusted.includes(normalized)) return hop;
-  return normalized;
+  if (!forwarded || !trustedPeer(normalized, trusted)) return normalized || 'unknown';
+  const hops = forwarded
+    .split(',')
+    .map((hop) => hop.trim().replace(/^::ffff:/, ''))
+    .filter(Boolean);
+  for (let index = hops.length - 1; index >= 0; index--) {
+    const hop = hops[index];
+    if (hop && !trustedPeer(hop, trusted)) return hop;
+  }
+  return hops[0] || normalized;
 }
 
 function required(c: { get: (key: 'session') => AdminSession | undefined }): AdminSession {

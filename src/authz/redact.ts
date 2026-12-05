@@ -39,9 +39,11 @@ export function redactValue(
   rules: FieldRule[],
   entity: string | undefined,
   depth = 0,
+  tool?: string,
 ): unknown {
   if (rules.length === 0 || depth > 12) return value;
-  if (Array.isArray(value)) return value.map((item) => redactValue(item, rules, entity, depth + 1));
+  if (Array.isArray(value))
+    return value.map((item) => redactValue(item, rules, entity, depth + 1, tool));
   if (!value || typeof value !== 'object') return value;
   const record = value as Record<string, unknown>;
   if (
@@ -54,11 +56,13 @@ export function redactValue(
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(record)) {
     const upper = key.toUpperCase();
-    const next = upper.endsWith('_SUBFORM') ? upper : entity;
+    const navigation =
+      key === upper && upper.length > 2 && (upper.endsWith('_SUBFORM') || Array.isArray(item));
+    const next = navigation ? upper : entity;
     out[key] =
-      fieldHidden(key, entity, rules) || outputKeyHidden(key, entity, rules)
+      fieldHidden(key, entity, rules) || outputKeyHidden(key, entity, rules, tool)
         ? '[hidden]'
-        : redactValue(item, rules, next, depth + 1);
+        : redactValue(item, rules, next, depth + 1, tool);
   }
   return out;
 }
@@ -101,7 +105,7 @@ export function redactToolResult(
   const copy = JSON.parse(JSON.stringify(result)) as CallToolResult;
   const apply = (payload: unknown) => {
     const filtered = filter ? filterCatalog(payload, principal, tool) : payload;
-    return redactValue(filtered, rules, entity);
+    return redactValue(filtered, rules, entity, 0, tool);
   };
   if (copy.structuredContent !== undefined) {
     copy.structuredContent = apply(copy.structuredContent) as Record<string, unknown>;

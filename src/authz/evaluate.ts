@@ -14,8 +14,8 @@ import type { Decision, Grant, Principal } from './types.js';
  * Merged grants: a user grant replaces every role grant with the same scope and value.
  * Then, in order:
  *  1. An explicit tool deny wins.
- *  2. A missing access level denies, unless this tool is explicitly allowed.
- *  3. An access-level deny does not override an explicit tool allow (the exception).
+ *  2. The access level is required. A tool grant does not replace it.
+ *  3. An access-level deny applies even when the tool is explicitly allowed.
  *  4. Every tool that reads or writes Priority must name its screens. Each declared form
  *     and expanded subform has to be allowed, including dedicated tools such as
  *     priority_list_customers. A tool with no mapping is denied. A tool allow does not
@@ -64,11 +64,7 @@ export function decide(
       (grant) => grant.effect === 'deny' && grant.scope === 'access' && grant.value === level,
     ),
   );
-  const toolAllow = grants.some(
-    (grant) => grant.effect === 'allow' && grant.scope === 'tool' && grant.value === tool,
-  );
-  if (levelDenied && !toolAllow)
-    return { allow: false, reason: 'access_denied', detail: levelDenied };
+  if (levelDenied) return { allow: false, reason: 'access_denied', detail: levelDenied };
 
   const accessAllow =
     meta.known &&
@@ -77,7 +73,7 @@ export function decide(
         (grant) => grant.effect === 'allow' && grant.scope === 'access' && grant.value === level,
       ),
     );
-  if (!toolAllow && !accessAllow) return { allow: false, reason: 'default_deny' };
+  if (!accessAllow) return { allow: false, reason: 'default_deny' };
 
   const touch = toolTouch(tool);
   const resolved = entitiesForCall(tool, args, listOnly);

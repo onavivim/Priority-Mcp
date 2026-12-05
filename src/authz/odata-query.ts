@@ -170,6 +170,45 @@ export function describeExpand(raw: string): { forms: string[]; fields: FieldRef
   return { forms, fields };
 }
 
+const CLAUSE_KEYS = new Set(['FILTER', 'SELECT', 'ORDERBY']);
+
+/** Filter, select, and orderby arguments on any tool, including navigation paths. */
+export function describeCallClauses(
+  args: unknown,
+  entity: string,
+): { forms: string[]; fields: FieldRef[] } | null {
+  const forms: string[] = [];
+  const fields: FieldRef[] = [];
+  const walk = (value: unknown, depth: number): boolean => {
+    if (depth > 8 || value == null || typeof value !== 'object') return true;
+    if (Array.isArray(value)) return value.every((item) => walk(item, depth + 1));
+    for (const [key, item] of Object.entries(value)) {
+      const upper = key.toUpperCase();
+      if (!CLAUSE_KEYS.has(upper)) {
+        if (!walk(item, depth + 1)) return false;
+        continue;
+      }
+      const texts =
+        typeof item === 'string'
+          ? [item]
+          : Array.isArray(item)
+            ? item.filter((entry): entry is string => typeof entry === 'string')
+            : [];
+      for (const text of texts) {
+        if (!text.trim()) continue;
+        if (upper === 'FILTER') {
+          if (!parseExpression(text, entity, forms, fields)) return false;
+        } else if (upper === 'SELECT') {
+          if (!parseSelect(text, entity, forms, fields)) return false;
+        } else if (!parseOrderby(text, entity, forms, fields)) return false;
+      }
+    }
+    return true;
+  };
+  if (!walk(args, 0)) return null;
+  return { forms, fields };
+}
+
 export function prepareRawOData(
   entity: string | undefined,
   query: string | undefined,
@@ -259,7 +298,7 @@ function parseQuery(
       if (!parseExpression(value, root, forms, fields)) return null;
       parts.push(`$filter=${encodeURIComponent(value)}`);
     } else if (key === '$orderby') {
-      const clause = parseOrderby(value, root, fields);
+      const clause = parseOrderby(value, root, forms, fields);
       if (!clause) return null;
       parts.push(`$orderby=${encodeURIComponent(clause)}`);
     } else if (key === '$expand') {
@@ -267,6 +306,7 @@ function parseQuery(
       if (!clause) return null;
       parts.push(`$expand=${encodeURIComponent(clause)}`);
     } else if (key === '$apply' || key === '$search') {
+      if (key === '$apply' && !allowedApply(value)) return null;
       if (!parseExpression(value, root, forms, fields)) return null;
       parts.push(`${key}=${encodeURIComponent(value)}`);
     } else if (key === '$top' || key === '$skip') {
@@ -320,21 +360,46 @@ function parseSelect(
   return names;
 }
 
-function parseOrderby(value: string, entity: string, fields: FieldRef[]): string | null {
+function parseOrderby(
+  value: string,
+  entity: string,
+  forms: string[],
+  fields: FieldRef[],
+): string | null {
   const items = splitOutside(value, ',');
   if (!items) return null;
   const clauses: string[] = [];
   for (const item of items) {
     const bits = item.trim().split(/\s+/);
     if (bits.length === 0 || bits.length > 2) return null;
-    const field = bits[0].toUpperCase();
+    const path = bits[0]?.split('/') ?? [];
+    if (path.length === 0 || path.some((segment) => !segment)) return null;
+    let fieldEntity = entity;
+    if (path.length > 1) {
+      for (const segment of path.slice(0, -1)) {
+        const form = canonicalizeFormName(segment);
+        if (!form) return null;
+        forms.push(form);
+        fieldEntity = form;
+      }
+    }
+    const field = path[path.length - 1]?.toUpperCase() ?? '';
     if (!FIELD_NAME.test(field)) return null;
-    fields.push({ entity, name: field });
+    fields.push({ entity: fieldEntity, name: field });
     const dir = bits[1]?.toLowerCase();
     if (dir && dir !== 'asc' && dir !== 'desc') return null;
-    clauses.push(dir ? `${field} ${dir}` : field);
+    const canon = path.length > 1 ? `${path.slice(0, -1).join('/')}/${field}` : field;
+    clauses.push(dir ? `${canon} ${dir}` : canon);
   }
   return clauses.join(',');
+}
+
+const APPLY_TRANSFORMS = new Set(['filter', 'groupby', 'aggregate', 'expand', 'compute']);
+const LAMBDA_NAME = /^[a-z][a-z0-9]{0,5}$/;
+
+function allowedApply(value: string): boolean {
+  const first = tokenize(value).find((token) => /^[A-Za-z]/.test(token));
+  return Boolean(first && APPLY_TRANSFORMS.has(first.toLowerCase()));
 }
 
 function parseExpression(
@@ -347,27 +412,44 @@ function parseExpression(
   if (!pieces || pieces.length !== 1) return false;
   if (nonAsciiOutside(value)) return false;
   const tokens = tokenize(value);
-  const lambdas = new Set<string>();
+  const scopes: Array<{ name: string; depth: number }> = [];
+  let depth = 0;
   let nav = entity;
   let expectForm = false;
+  const inScope = (name: string) =>
+    scopes.some((scope) => scope.name === name && scope.depth <= depth);
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
     if (!token) continue;
-    if (token === '(' || token === ')' || token === '/' || token === ':' || token === ',') {
-      if (token === ')') nav = entity;
+    if (token === '(') {
+      depth++;
       continue;
     }
+    if (token === ')') {
+      depth = Math.max(0, depth - 1);
+      while (scopes.length && scopes[scopes.length - 1].depth > depth) scopes.pop();
+      if (depth === 0) nav = entity;
+      continue;
+    }
+    if (token === '/' || token === ':' || token === ',') continue;
     const word = token.toUpperCase();
     const next = tokens[index + 1];
-    if (word === 'EXPAND' && next === '(') {
-      expectForm = true;
+    if ((word === 'EXPAND' || word === 'AGGREGATE') && next === '(') {
+      expectForm = word === 'EXPAND';
       continue;
     }
     if (next === ':') {
-      lambdas.add(word);
+      if (!LAMBDA_NAME.test(token)) return false;
+      scopes.push({ name: token, depth });
       continue;
     }
-    const navigation = next === '/' && word.length > 1 && !lambdas.has(word);
+    if (inScope(token)) continue;
+    if (next === '(' && FORM_NAME.test(word) && !ODATA_WORDS.has(word)) {
+      forms.push(word);
+      nav = word;
+      continue;
+    }
+    const navigation = next === '/' && word.length > 1;
     if (expectForm || navigation) {
       if (!FORM_NAME.test(word)) return false;
       forms.push(word);
@@ -375,7 +457,7 @@ function parseExpression(
       expectForm = false;
       continue;
     }
-    if (ODATA_WORDS.has(word) || !FIELD_NAME.test(word) || lambdas.has(word)) continue;
+    if (ODATA_WORDS.has(word) || !FIELD_NAME.test(word)) continue;
     fields.push({ entity: nav, name: word });
   }
   return true;
@@ -444,7 +526,7 @@ function parseExpand(value: string, forms: string[], fields: FieldRef[]): string
         if (!parseExpression(raw, name, forms, fields)) return null;
         builtOptions.push(`${key}=${raw}`);
       } else if (key === '$orderby') {
-        const clause = parseOrderby(raw, name, fields);
+        const clause = parseOrderby(raw, name, forms, fields);
         if (!clause) return null;
         builtOptions.push(`$orderby=${clause}`);
       } else if (key === '$expand') {

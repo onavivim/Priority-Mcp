@@ -14,26 +14,6 @@ export class AdminAuth {
   constructor(private store: AuthzStore) {}
 
   async login(username: string, password: string, ip = 'unknown') {
-    const account = this.store.credential(username);
-    const verified = await verifyPassword(password, account?.passwordHash ?? (await this.dummy));
-    if (verified && account && !account.disabled && account.isAdmin) {
-      this.store.clearLoginThrottle(username, ip);
-      const session = this.store.createAdminSession(account.id);
-      this.store.audit({
-        userId: account.id,
-        username: account.username,
-        transport: 'admin',
-        kind: 'admin',
-        name: 'login',
-        arguments: {},
-        decision: 'allow',
-        reason: 'login_succeeded',
-        status: 'ok',
-        durationMs: 0,
-        ip,
-      });
-      return session;
-    }
     const wait = this.store.loginDelay(username, ip);
     if (wait > 0) {
       this.store.audit({
@@ -54,6 +34,26 @@ export class AdminAuth {
         429,
         `Too many sign-in attempts. Retry in ${Math.ceil(wait / 1000)} seconds.`,
       );
+    }
+    const account = this.store.credential(username);
+    const verified = await verifyPassword(password, account?.passwordHash ?? (await this.dummy));
+    if (verified && account && !account.disabled && account.isAdmin) {
+      this.store.clearLoginThrottle(username, ip);
+      const session = this.store.createAdminSession(account.id);
+      this.store.audit({
+        userId: account.id,
+        username: account.username,
+        transport: 'admin',
+        kind: 'admin',
+        name: 'login',
+        arguments: {},
+        decision: 'allow',
+        reason: 'login_succeeded',
+        status: 'ok',
+        durationMs: 0,
+        ip,
+      });
+      return session;
     }
     this.store.recordLoginFailure(username, ip);
     this.store.audit({

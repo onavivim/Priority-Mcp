@@ -102,9 +102,86 @@ describe('nested expand and query smuggling', () => {
   });
 });
 
+describe('resolve entity form', () => {
+  it('authorizes the form for the kind, not a missing identity.form', () => {
+    const customers = person([allow('access', 'read'), allow('entity', 'CUSTOMERS')]);
+    expect(decide(customers, 'priority_resolve_entity', { kind: 'customer' }).allow).toBe(true);
+    expect(decide(customers, 'priority_resolve_entity', { kind: 'product' }).reason).toBe(
+      'entity_denied',
+    );
+  });
+});
+
 describe('client address', () => {
-  it('ignores X-Forwarded-For unless the socket peer is a trusted proxy', () => {
+  it('uses the rightmost forwarded hop that is not a trusted proxy', () => {
     expect(clientAddress('10.0.0.8', '203.0.113.9', [])).toBe('10.0.0.8');
-    expect(clientAddress('127.0.0.1', '203.0.113.9, 10.0.0.8', ['127.0.0.1'])).toBe('203.0.113.9');
+    expect(clientAddress('127.0.0.1', '198.51.100.4, 203.0.113.9, 10.0.0.8', ['127.0.0.1'])).toBe(
+      '10.0.0.8',
+    );
+    expect(clientAddress('127.0.0.1', '198.51.100.4, 10.1.1.1', ['127.0.0.1', '10.0.0.0/8'])).toBe(
+      '198.51.100.4',
+    );
+  });
+});
+
+describe('clauses on regular tools', () => {
+  const limited = person([
+    allow('access', 'read'),
+    allow('entity', 'ORDERS'),
+    deny('entity', 'CUSTPERSONNEL_SUBFORM'),
+  ]);
+
+  it('parses filter, select, and orderby navigation on priority_query and get_record', () => {
+    expect(
+      decide(limited, 'priority_query', {
+        form: 'ORDERS',
+        filter: "CUSTPERSONNEL_SUBFORM/any(d:d/PHONE eq '1')",
+      }).reason,
+    ).toBe('entity_denied');
+    expect(
+      decide(limited, 'priority_query', {
+        form: 'ORDERS',
+        select: ['CUSTPERSONNEL_SUBFORM/PHONE'],
+      }).reason,
+    ).toBe('entity_denied');
+    expect(
+      decide(limited, 'priority_get_record', {
+        form: 'ORDERS',
+        key: 'SO1',
+        select: ['CUSTPERSONNEL_SUBFORM/PHONE'],
+      }).reason,
+    ).toBe('entity_denied');
+    expect(
+      decide(limited, 'priority_query', {
+        form: 'ORDERS',
+        orderby: 'CUSTPERSONNEL_SUBFORM/PHONE desc',
+      }).reason,
+    ).toBe('entity_denied');
+  });
+
+  it('scopes lambda variables to their own body and rejects form-named variables', () => {
+    const prepared = prepareRawOData(
+      'ORDERS',
+      "?$filter=ALLOWED_SUBFORM/any(CUSTPERSONNEL_SUBFORM:CUSTPERSONNEL_SUBFORM/CUSTNAME eq 'x') or CUSTPERSONNEL_SUBFORM/any(d:d/PHONE eq '1')",
+      undefined,
+    );
+    expect(prepared.ok).toBe(false);
+    expect(
+      decide(limited, 'priority_execute_odata_query', {
+        entity: 'ORDERS',
+        query:
+          "?$filter=ALLOWED_SUBFORM/any(d:d/PHONE eq '1') or CUSTPERSONNEL_SUBFORM/any(e:e/NAME eq 'x')",
+      }).reason,
+    ).toBe('entity_denied');
+  });
+
+  it('treats a function call inside aggregate as a navigation and rejects unknown apply', () => {
+    expect(
+      decide(limited, 'priority_execute_odata_query', {
+        entity: 'ORDERS',
+        query: '?$apply=groupby((ORDNAME),aggregate(CUSTPERSONNEL_SUBFORM($count as N)))',
+      }).reason,
+    ).toBe('entity_denied');
+    expect(prepareRawOData('ORDERS', '?$apply=foobar(ORDNAME)', undefined).ok).toBe(false);
   });
 });

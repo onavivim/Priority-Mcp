@@ -91,7 +91,8 @@ function requireLabel(value: string, kind: 'Role name' | 'Display name'): string
     chars.length < 1 ||
     chars.length > 64 ||
     BIDI_OR_INVISIBLE.test(trimmed) ||
-    !LABEL.test(trimmed)
+    !LABEL.test(trimmed) ||
+    (kind === 'Role name' && mixedLookalikeScripts(trimmed))
   ) {
     throw new AuthzError(
       400,
@@ -101,10 +102,28 @@ function requireLabel(value: string, kind: 'Role name' | 'Display name'): string
   return trimmed;
 }
 
+function mixedLookalikeScripts(value: string): boolean {
+  const scripts = new Set<string>();
+  for (const char of value) {
+    if (/\p{Script=Latin}/u.test(char)) scripts.add('latin');
+    else if (/\p{Script=Cyrillic}/u.test(char)) scripts.add('cyrillic');
+    else if (/\p{Script=Greek}/u.test(char)) scripts.add('greek');
+  }
+  return scripts.size > 1;
+}
+
 /**
  * Permissions and audit database for one on-prem server.
  * node:sqlite, WAL, mode 0600. Separate from the demo portal database in src/web.
  */
+function retainMsFromDays(value: string | undefined): number {
+  const day = 24 * 60 * 60 * 1000;
+  if (!value?.trim()) return 90 * day;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  return Math.max(7, parsed) * day;
+}
+
 export function authzLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): {
   callsPerMinute: number;
   auditPerMinute: number;
@@ -122,7 +141,7 @@ export function authzLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): {
     callsPerMinute,
     auditPerMinute: Math.max(num(env.PRIORITY_AUDIT_PER_MINUTE, callsPerMinute), callsPerMinute),
     maxRows: num(env.PRIORITY_AUDIT_MAX_ROWS, 100_000),
-    retainMs: num(env.PRIORITY_AUDIT_RETAIN_DAYS, 90) * 24 * 60 * 60 * 1000,
+    retainMs: retainMsFromDays(env.PRIORITY_AUDIT_RETAIN_DAYS),
     maxArgChars: num(env.PRIORITY_AUDIT_MAX_ARG_CHARS, 4000),
   };
 }
@@ -236,6 +255,11 @@ export class AuthzStore {
         failures INTEGER NOT NULL,
         blocked_until INTEGER NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS login_sources (
+        username TEXT NOT NULL,
+        ip TEXT NOT NULL,
+        PRIMARY KEY (username, ip)
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS audit_windows (
         bucket TEXT PRIMARY KEY,
         count INTEGER NOT NULL,
@@ -250,10 +274,31 @@ export class AuthzStore {
         BEGIN SELECT RAISE(ABORT, 'Audit log is append-only'); END;
       DROP TRIGGER IF EXISTS audit_log_no_delete;
       CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
-        WHEN OLD.at >= (CAST(unixepoch() AS INTEGER) * 1000 - ${Math.floor(this.limits.retainMs ?? 90 * 24 * 60 * 60 * 1000)})
+        WHEN ${(this.limits.retainMs ?? 90 * 24 * 60 * 60 * 1000) <= 0 ? '1' : `OLD.at >= (CAST(unixepoch() AS INTEGER) * 1000 - ${Math.floor(this.limits.retainMs ?? 90 * 24 * 60 * 60 * 1000)})`}
         BEGIN SELECT RAISE(ABORT, 'Audit log is append-only'); END;
     `);
     this.migratePermissionScope();
+    this.migrateRoleNameKey();
+  }
+
+  private migrateRoleNameKey() {
+    const columns = this.db.prepare('PRAGMA table_info(roles)').all() as Array<{ name?: string }>;
+    if (!columns.some((column) => column.name === 'name_key')) {
+      this.db.exec('ALTER TABLE roles ADD COLUMN name_key TEXT');
+    }
+    const rows = this.db.prepare('SELECT id, name, name_key FROM roles').all() as Row[];
+    for (const row of rows) {
+      if (row.name_key) continue;
+      this.db.prepare('UPDATE roles SET name_key=? WHERE id=?').run(
+        String(row.name ?? '')
+          .normalize('NFC')
+          .toLocaleLowerCase(),
+        String(row.id),
+      );
+    }
+    this.db.exec(
+      'CREATE UNIQUE INDEX IF NOT EXISTS roles_name_key ON roles(name_key) WHERE name_key IS NOT NULL',
+    );
   }
 
   /** Older databases reject a print grant because the scope CHECK was created without it. */
@@ -428,8 +473,8 @@ export class AuthzStore {
     const id = randomUUID();
     try {
       this.db
-        .prepare('INSERT INTO roles (id, name, description) VALUES (?, ?, ?)')
-        .run(id, trimmed, description.trim().slice(0, 200));
+        .prepare('INSERT INTO roles (id, name, description, name_key) VALUES (?, ?, ?, ?)')
+        .run(id, trimmed, description.trim().slice(0, 200), folded);
     } catch (error) {
       if (String(error).includes('UNIQUE')) throw new AuthzError(409, 'That role already exists.');
       throw error;
@@ -738,33 +783,72 @@ export class AuthzStore {
    * Per-account and per-IP backoff. A failure slows the next try; it does not
    * lock the account for a fixed window that an attacker can hold shut.
    */
-  /** Backoff is per account-and-address pair. Another address does not inherit it. */
+  /**
+   * Pair backoff blocks only that username and address. A slower account-wide
+   * cap counts distinct attacking addresses so one address cannot lock the admin out.
+   */
   loginDelay(username: string, ip: string): number {
-    const row = this.db
-      .prepare('SELECT blocked_until FROM login_throttle WHERE bucket=?')
-      .get(this.pairBucket(username, ip)) as Row | undefined;
-    if (!row) return 0;
-    return Math.max(0, Number(row.blocked_until) - this.now());
+    return Math.max(
+      this.throttleWait(this.pairBucket(username, ip)),
+      this.throttleWait(this.accountBucket(username)),
+    );
   }
 
   recordLoginFailure(username: string, ip: string) {
-    this.bumpThrottle(this.pairBucket(username, ip), this.limits.ipBackoffMs ?? 15 * 60_000);
+    this.bumpThrottle(this.pairBucket(username, ip), this.limits.ipBackoffMs ?? 15 * 60_000, 3);
+    if (this.noteLoginSource(username, ip)) {
+      this.bumpThrottle(this.accountBucket(username), this.limits.accountBackoffMs ?? 30_000, 8);
+    }
   }
 
   clearLoginThrottle(username: string, ip: string) {
     this.db.prepare('DELETE FROM login_throttle WHERE bucket=?').run(this.pairBucket(username, ip));
   }
 
-  private pairBucket(username: string, ip: string) {
-    return `pair:${hashToken(`${username.toLowerCase()}|${ip || 'unknown'}`)}`;
+  /** Clear every backoff for this username. Used by `npm run admin:unlock`. */
+  unlockLogin(username: string): number {
+    const tag = this.userTag(username);
+    const result = this.db
+      .prepare("DELETE FROM login_throttle WHERE bucket = ? OR bucket LIKE ? ESCAPE '\\'")
+      .run(this.accountBucket(username), `${tag}\\:%`);
+    this.db.prepare('DELETE FROM login_sources WHERE username=?').run(username.toLowerCase());
+    return Number(result.changes);
   }
 
-  private bumpThrottle(bucket: string, capMs: number) {
+  private throttleWait(bucket: string): number {
+    const row = this.db
+      .prepare('SELECT blocked_until FROM login_throttle WHERE bucket=?')
+      .get(bucket) as Row | undefined;
+    if (!row) return 0;
+    return Math.max(0, Number(row.blocked_until) - this.now());
+  }
+
+  private userTag(username: string) {
+    return hashToken(username.toLowerCase());
+  }
+
+  private pairBucket(username: string, ip: string) {
+    return `${this.userTag(username)}:${hashToken(ip || 'unknown')}`;
+  }
+
+  private accountBucket(username: string) {
+    return `acct:${this.userTag(username)}`;
+  }
+
+  private noteLoginSource(username: string, ip: string): boolean {
+    const result = this.db
+      .prepare('INSERT OR IGNORE INTO login_sources (username, ip) VALUES (?, ?)')
+      .run(username.toLowerCase(), ip || 'unknown');
+    return Number(result.changes) === 1;
+  }
+
+  private bumpThrottle(bucket: string, capMs: number, startAt: number) {
     const row = this.db.prepare('SELECT failures FROM login_throttle WHERE bucket=?').get(bucket) as
       | Row
       | undefined;
     const failures = Number(row?.failures ?? 0) + 1;
-    const backoff = failures < 3 ? 0 : Math.min(capMs, 1000 * 2 ** Math.min(failures - 3, 16));
+    const backoff =
+      failures < startAt ? 0 : Math.min(capMs, 1000 * 2 ** Math.min(failures - startAt, 16));
     this.db
       .prepare(
         `INSERT INTO login_throttle (bucket, failures, blocked_until) VALUES (?, ?, ?)
@@ -847,6 +931,7 @@ export class AuthzStore {
   /** Age purge only. The delete trigger rejects any newer row, including a full-table delete. */
   private purgeAgedAudit() {
     const retainMs = this.limits.retainMs ?? 90 * 24 * 60 * 60_000;
+    if (retainMs <= 0) return;
     this.db.prepare('DELETE FROM audit_log WHERE at < ?').run(this.now() - retainMs);
   }
 

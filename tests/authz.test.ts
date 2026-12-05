@@ -44,6 +44,7 @@ describe('names', () => {
     ).toBe('עדה לוי');
     expect(() => store.createRole('sales!', '')).toThrow(/letters \(any language\)/);
     expect(() => store.createRole('sales\u202E', '')).toThrow(/letters \(any language\)/);
+    expect(() => store.createRole('аdmin', '')).toThrow(/letters \(any language\)/);
     store.createRole('Sales', '');
     expect(() => store.createRole('sales', '')).toThrow(/already exists/i);
     store.close();
@@ -67,7 +68,13 @@ describe('permission decisions', () => {
 
   it('does not let priority_query bypass a tool the user was not given', () => {
     const sales = person([allow('tool', 'priority_get_customer'), allow('entity', 'CUSTOMERS')]);
-    expect(decide(sales, 'priority_get_customer', {}).allow).toBe(true);
+    expect(decide(sales, 'priority_get_customer', {}).reason).toBe('default_deny');
+    const reader = person([
+      allow('access', 'read'),
+      allow('tool', 'priority_create_order'),
+      allow('entity', '*'),
+    ]);
+    expect(decide(reader, 'priority_create_order', {}).reason).toBe('default_deny');
     expect(decide(sales, 'priority_query', { form: 'CUSTOMERS' }).reason).toBe('default_deny');
   });
 

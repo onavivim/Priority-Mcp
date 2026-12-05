@@ -183,6 +183,11 @@ describe('admin login backoff', () => {
     await expect(auth.login('admin', 'wrong', '203.0.113.8')).rejects.toThrow(/password/i);
     await expect(auth.login('admin', 'wrong', '203.0.113.8')).rejects.toThrow(/password/i);
     await expect(auth.login('admin', 'wrong', '203.0.113.8')).rejects.toThrow(/Retry/);
+    await expect(auth.login('admin', password, '203.0.113.8')).rejects.toThrow(/Retry/);
+    await expect(auth.login('admin', password, '203.0.113.9')).resolves.toMatchObject({
+      token: expect.any(String),
+    });
+    expect(store.unlockLogin('admin')).toBeGreaterThan(0);
     await expect(auth.login('admin', password, '203.0.113.8')).resolves.toMatchObject({
       token: expect.any(String),
     });

@@ -1,3 +1,4 @@
+import { guardSdkRecord } from '../../authz/field-guard.js';
 import { withTimeout } from '../../client/web-sdk.js';
 import { parseDecimalToCents, parseSdkAmount } from '../accounting/money.js';
 import { SdkContractError } from './errors.js';
@@ -8,10 +9,11 @@ export const DEFAULT_MAX_SDK_PAGES = 50;
 /** Extract numeric row indices sorted ascending from a Priority Web SDK `getRows` bag. */
 export function numericRows(
   bag: Record<string, WebSdkRow> | undefined,
+  entity?: string,
 ): Array<[number, WebSdkRow]> {
   return Object.entries(bag ?? {})
     .filter(([k]) => /^\d+$/.test(k))
-    .map(([k, v]) => [Number(k), v] as [number, WebSdkRow])
+    .map(([k, v]) => [Number(k), guardSdkRecord(v, entity)] as [number, WebSdkRow])
     .sort((a, b) => a[0] - b[0]);
 }
 
@@ -44,7 +46,7 @@ export async function readAllFormRows(
     const err = options.failure?.();
     if (err) throw err;
 
-    const batch = numericRows(res?.[formName]);
+    const batch = numericRows(res?.[formName], formName);
     if (batch.length === 0) {
       return [...collected.entries()].sort((a, b) => a[0] - b[0]);
     }
@@ -85,7 +87,7 @@ export async function readAllFormRows(
   );
   const err = options.failure?.();
   if (err) throw err;
-  const extra = numericRows(probe?.[formName]).filter(([idx]) => !collected.has(idx));
+  const extra = numericRows(probe?.[formName], formName).filter(([idx]) => !collected.has(idx));
   if (extra.length > 0) {
     throw new SdkContractError(
       'SEARCH_INCOMPLETE',

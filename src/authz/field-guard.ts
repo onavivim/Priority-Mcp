@@ -25,3 +25,8 @@ export function guardOutbound<T>(data: T, entity: string | undefined): T {
   if (!rules?.length || data == null || typeof data !== 'object') return data;
   return redactValue(data, rules, entity?.toUpperCase()) as T;
 }
+
+/** One choke point for Web SDK / WCF row bags before a tool renames columns. */
+export function guardSdkRecord<T>(row: T, entity?: string): T {
+  return guardOutbound(row, entity);
+}

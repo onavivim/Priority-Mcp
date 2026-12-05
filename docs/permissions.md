@@ -41,7 +41,7 @@ MCP tool calls are limited per user (default 120 per minute, `PRIORITY_AUTHZ_CAL
 
 The log is append-only. A row cannot be updated. A row cannot be deleted unless it is older than `PRIORITY_AUDIT_RETAIN_DAYS` (default 90). The database trigger enforces that age using its own clock, so emptying the table, or deleting a recent admin change, is rejected. Retention does not drop the newest rows just because the table is large.
 
-Admin sign-in backs off each username and client-address pair (up to 15 minutes). The address is the socket peer. `X-Forwarded-For` is used only when that peer is listed in `PRIORITY_ADMIN_TRUSTED_PROXY`. A correct password is accepted even during backoff. A wrong password from a new address does not keep the account shut.
+Admin sign-in checks the backoff before it verifies the password. A username and address pair that is inside its window is rejected with the same response whether or not the password is correct, so a guess cannot skip the wait. One address does not block a different address. A slower account-wide cap starts only after failed attempts from several addresses. `npm run admin:unlock -- <username>` clears that user's backoff from the server. The address is the socket peer. `X-Forwarded-For` is read only when that peer is a trusted proxy (`PRIORITY_ADMIN_TRUSTED_PROXY`, exact addresses or IPv4 CIDR). nginx `proxy_add_x_forwarded_for` appends, so the client is the rightmost hop that is not itself a trusted proxy.
 
 ## Audit log
 
@@ -159,7 +159,7 @@ https://192.168.1.10:8443 {
 }
 ```
 
-The admin UI always requires its own login. MCP calls always require a per-user token. The proxy does not replace either check. Open the admin UI at `https://192.168.1.10:8443/login`. If the proxy adds `X-Forwarded-For`, set `PRIORITY_ADMIN_TRUSTED_PROXY` to the proxy's address (the socket peer the admin process sees, often `127.0.0.1`). Otherwise the header is ignored.
+The admin UI always requires its own login. MCP calls always require a per-user token. The proxy does not replace either check. Open the admin UI at `https://192.168.1.10:8443/login`. If the proxy adds `X-Forwarded-For` (nginx `proxy_add_x_forwarded_for` appends the previous hop), set `PRIORITY_ADMIN_TRUSTED_PROXY` to the proxy addresses the admin process sees as the socket peer, for example `127.0.0.1` or `10.0.0.0/8`. The client is the rightmost hop that is not in that list. Otherwise the header is ignored. `PRIORITY_AUDIT_RETAIN_DAYS=0` keeps the audit log forever; a positive value below 7 is raised to 7 days.
 
 stdio on a workstation (Cursor, Claude Desktop) uses the same database only if that process can read the file. Otherwise run stdio **without** `PRIORITY_AUTHZ` for a single local operator, or set `PRIORITY_AUTHZ_STDIO_USER` to a user that already exists in a database the workstation can open.
 

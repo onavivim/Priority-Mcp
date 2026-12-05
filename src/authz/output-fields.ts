@@ -12,7 +12,19 @@ export const OUTPUT_SOURCES: Record<string, readonly string[]> = {
   amount: ['TOTPRICE'],
   amountCents: ['QPRICE'],
   availableCredit: ['CREDIT_REST'],
-  balance: ['BALANCE', 'BALANCE1', 'CREDIT', 'CUSTBALANCE', 'SUM', 'SUM1'],
+  balance: [
+    'BAL',
+    'BALANCE',
+    'BALANCE1',
+    'CREDIT',
+    'CREDIT1',
+    'CUSTBALANCE',
+    'DEBIT',
+    'DEBIT1',
+    'SUM',
+    'SUM1',
+    'TBALANCE',
+  ],
   balanceAccountCurrency: ['BALANCE3'],
   balanceForeign: ['BALANCE2'],
   balanceLocal: ['BALANCE1'],
@@ -41,7 +53,7 @@ export const OUTPUT_SOURCES: Record<string, readonly string[]> = {
   daysOverdue: ['ACC_DEBIT', 'BALDATE', 'FNCDATE', 'SUM1'],
   debit: ['CREDIT', 'CREDIT1', 'DEBIT', 'DEBIT1'],
   debitCents: ['DEBIT'],
-  description: ['ACCDES', 'CASHDES', 'PARTDES', 'PDES'],
+  description: ['ACCDES', 'CASHDES', 'PARTDES', 'PDES', 'WARHSDES'],
   detail: [
     'ACCNAME',
     'BALANCE1',
@@ -52,6 +64,9 @@ export const OUTPUT_SOURCES: Record<string, readonly string[]> = {
     'OPENBAL',
     'SECTION',
     'SUPDES',
+    'STATDES',
+    'TOTPRICE',
+    'IVNUM',
   ],
   details: ['DETAILS', 'SCND_DETAILS'],
   docDebit: ['DOC_DEBIT'],
@@ -71,6 +86,8 @@ export const OUTPUT_SOURCES: Record<string, readonly string[]> = {
   here: ['ACC_DEBIT', 'CHEQUE_DEBIT'],
   importFile: ['IMPFNUM'],
   invoice: ['IVNUM'],
+  journal: ['FNCNUM'],
+  counterAccount: ['ACCNAME', 'ACCDES'],
   invoiceStatus: ['STATDES'],
   itemsSum: ['ACC_DEBIT', 'BALDATE', 'FNCDATE', 'SUM1'],
   ivDebit: ['IV_DEBIT'],
@@ -78,7 +95,7 @@ export const OUTPUT_SOURCES: Record<string, readonly string[]> = {
   line: ['KLINE'],
   lineTotal: ['QPRICE'],
   linkedTo: ['IMPFNUM'],
-  location: ['LOCNAME'],
+  location: ['LOCNAME', 'TOLOCNAME'],
   maxCredit: ['MAX_CREDIT'],
   maxObligo: ['MAX_OBLIGO'],
   name: ['CUSTDES'],
@@ -98,6 +115,7 @@ export const OUTPUT_SOURCES: Record<string, readonly string[]> = {
   quantity: ['TQUANT'],
   reconciliationDiff: ['ACC_DEBIT', 'BALDATE', 'FNCDATE', 'SUM1'],
   ref: ['FNCIREF1', 'FNCREF', 'REF'],
+  reference: ['FNCIREF1', 'FNCNUM', 'FNCREF2', 'IVNUM', 'TODOREF'],
   remark: ['CUSTREMARK'],
   rows: ['CLOSED', 'INACTIVE'],
   salesRep: ['AGENTNAME', 'SNAME'],
@@ -109,18 +127,75 @@ export const OUTPUT_SOURCES: Record<string, readonly string[]> = {
   supplier: ['CDES', 'SUPDES', 'SUPNAME'],
   toDate: ['CURDATE', 'ENDDATE', 'TODATE'],
   total: ['SUMDEBIT', 'TOTPRICE'],
+  type: ['FNCPATNAME'],
   unallocatedCreditsSum: ['ACC_DEBIT', 'BALDATE', 'FNCDATE', 'SUM1'],
   unit: ['UNITNAME'],
   value: ['CLOSED', 'INACTIVE'],
-  warehouse: ['WARHSNAME'],
+  warehouse: ['TOWARHSNAME', 'WARHSNAME'],
   wholesalePrice: ['WSPLPRICE'],
+  accountName: ['ACCDES'],
+  city: ['STATEA'],
+  costingDate: ['COSTDATE'],
+  country: ['COUNTRYNAME'],
+  customsInvoice: ['IVNUM'],
+  declaration: ['DOCREF'],
+  documentStatus: ['STATDES'],
+  inInventoryValue: ['COSTFLAG'],
+  invoiceNumber: ['IVNUM'],
+  invoiceProductLines: ['PARTNAME'],
+  isBonded: ['BONDED'],
+  itemCost: ['COST'],
+  openQuantity: ['TBALANCE'],
+  partsWithoutCustomsItem: ['CUSTOMSITEMNAME'],
+  poLine: ['KLINE'],
+  qty: ['TQUANT'],
+  taxId: ['WTAXNUM'],
+  toLocation: ['TOLOCNAME'],
+  toWarehouse: ['TOWARHSNAME'],
+  uninvoiced: ['IVALL'],
+  updatedAt: ['UDATE'],
+};
+
+/** Names that mean different Priority fields on different tools. They are not global. */
+const PER_TOOL_ONLY = new Set(['rows', 'value', 'name', 'detail', 'note', 'here']);
+
+export const OUTPUT_BY_TOOL: Record<string, Record<string, readonly string[]>> = {
+  priority_customer_ledger: {
+    journal: ['FNCNUM'],
+    type: ['FNCPATNAME'],
+    counterAccount: ['ACCNAME', 'ACCDES'],
+    balance: ['BAL', 'CREDIT', 'CREDIT1', 'DEBIT', 'DEBIT1'],
+    debit: ['DEBIT', 'DEBIT1'],
+    credit: ['CREDIT', 'CREDIT1'],
+    date: ['BALDATE'],
+    details: ['DETAILS'],
+    reference: ['FNCIREF1', 'FNCNUM', 'FNCREF2', 'IVNUM', 'TODOREF'],
+  },
+  priority_list_customers: {
+    salesRep: ['AGENTNAME', 'SNAME'],
+    balance: ['CUSTBALANCE'],
+    creditLimit: ['CREDITLIMIT', 'MAX_CREDIT'],
+    maxCredit: ['MAX_CREDIT'],
+    name: ['CUSTDES'],
+    id: ['CUSTNAME'],
+  },
+  priority_get_customer_balance: {
+    balance: ['CREDIT'],
+    creditLimit: ['MAX_CREDIT'],
+    maxCredit: ['MAX_CREDIT'],
+    availableCredit: ['CREDIT_REST'],
+  },
 };
 
 export function outputKeyHidden(
   key: string,
   entity: string | undefined,
   rules: FieldRule[],
+  tool?: string,
 ): boolean {
+  const specific = tool ? OUTPUT_BY_TOOL[tool]?.[key] : undefined;
+  if (specific) return specific.some((field) => fieldHidden(field, entity, rules));
+  if (!tool || PER_TOOL_ONLY.has(key)) return false;
   const sources = OUTPUT_SOURCES[key];
   if (!sources) return false;
   return sources.some((field) => fieldHidden(field, entity, rules));
