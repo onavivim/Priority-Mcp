@@ -594,16 +594,73 @@ function sdkFailure(err: unknown): PrintFailure {
   return new PrintFailure('procedure-failed', detail);
 }
 
+/**
+ * Pin a print-file URL to the Priority host. Same rules as downloadNetfile: same host as the
+ * Web SDK login (or the OData service root), HTTPS except loopback, and no redirects.
+ */
+export function assertPinnedPrintUrl(rawUrl: string, allowedOrigin: URL): URL {
+  let resolved: URL;
+  try {
+    resolved = new URL(rawUrl, allowedOrigin);
+  } catch {
+    throw new PrintFailure('download-failed', 'Refusing a print download with an unreadable URL.');
+  }
+  if (resolved.host !== allowedOrigin.host) {
+    throw new PrintFailure(
+      'download-failed',
+      `Refusing print download from foreign host "${resolved.host}".`,
+    );
+  }
+  const loopback =
+    resolved.hostname === 'localhost' ||
+    resolved.hostname === '127.0.0.1' ||
+    resolved.hostname === '::1';
+  if (resolved.protocol !== 'https:' && !(loopback && resolved.protocol === 'http:')) {
+    throw new PrintFailure(
+      'download-failed',
+      `Refusing non-HTTPS print download (${resolved.protocol}).`,
+    );
+  }
+  return resolved;
+}
+
+function pinnedPrintOrigin(
+  session: { loginConfig?: { url?: string } },
+  client: { serviceRootUrl?: () => string },
+): URL {
+  const fromSession = session.loginConfig?.url;
+  if (typeof fromSession === 'string' && fromSession.trim()) return new URL(fromSession);
+  if (typeof client.serviceRootUrl === 'function') return new URL(client.serviceRootUrl());
+  throw new PrintFailure(
+    'download-failed',
+    'Refusing print download because the Priority host is not configured.',
+  );
+}
+
 async function defaultFetch(
   url: string,
   timeoutMs: number,
-  cookie?: string,
+  cookie: string | undefined,
+  origin: URL,
 ): Promise<{ bytes: Buffer; contentType: string }> {
-  const response = await fetch(url, {
-    headers: cookie ? { Cookie: cookie } : undefined,
-    redirect: 'follow',
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+  const resolved = assertPinnedPrintUrl(url, origin);
+  let response: Response;
+  try {
+    response = await fetch(resolved.href, {
+      headers: cookie ? { Cookie: cookie } : undefined,
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    if (/redirect/i.test(detail)) {
+      throw new PrintFailure(
+        'download-failed',
+        'Refusing a redirect while downloading a print file.',
+      );
+    }
+    throw new PrintFailure('download-failed', 'Downloading the print file failed.');
+  }
   if (!response.ok) {
     throw new PrintFailure(
       'download-failed',
@@ -895,10 +952,13 @@ export async function printDocument(
         `Procedure ${spec.procedure} ended without a file URL. Steps: ${steps.join(' > ') || '(none)'}`,
       );
     }
+    const origin = pinnedPrintOrigin(session, client);
+    const pinnedUrl = assertPinnedPrintUrl(fileUrl, origin);
     const fetched = await (
       deps.fetchFile ??
-      ((url: string) => defaultFetch(url, deps.downloadTimeoutMs ?? 60_000, deps.fileCookie?.(url)))
-    )(fileUrl);
+      ((url: string) =>
+        defaultFetch(url, deps.downloadTimeoutMs ?? 60_000, deps.fileCookie?.(url), origin))
+    )(pinnedUrl.href);
     let pdf = fetched.bytes;
     let pdfSource: 'priority' | 'html-converted' = 'priority';
     const kind = sniffPrintFile(fetched.bytes, fetched.contentType);

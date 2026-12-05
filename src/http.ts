@@ -7,6 +7,9 @@ import {
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
+import type { AuthzStore } from './authz/store.js';
+import type { SessionAuth } from './authz/surface.js';
+import { bearerToken } from './authz/tokens.js';
 import { PriorityClient } from './client/priority-client.js';
 import type { Config } from './config.js';
 import { isAuthorized, isLoopbackHost, isOriginAllowed } from './lib/http-auth.js';
@@ -47,7 +50,14 @@ function acquireBackend(config: Config, logger: Logger) {
 export interface HttpOptions {
   client?: PriorityClient;
   now?: () => number;
-  createMcpServer?: (config: Config, logger: Logger, client: PriorityClient) => McpServer;
+  createMcpServer?: (
+    config: Config,
+    logger: Logger,
+    client: PriorityClient,
+    auth?: SessionAuth,
+  ) => McpServer;
+  /** Required when config.priorityAuthz is on. Holds per-user tokens. */
+  authz?: AuthzStore;
 }
 interface Session {
   transport: StreamableHTTPServerTransport;
@@ -55,6 +65,7 @@ interface Session {
   lastUsed: number;
   active: number;
   closing?: Promise<void>;
+  userId?: string;
 }
 function sendJson(
   res: ServerResponse,
@@ -84,8 +95,18 @@ async function readJsonBody(req: IncomingMessage) {
 
 /** Start a closeable, bounded HTTP runtime. No Priority request is made during startup. */
 export async function startHttpServer(config: Config, logger: Logger, options: HttpOptions = {}) {
-  if (!isLoopbackHost(config.mcpHttpHost) && !config.mcpHttpAuthToken) {
-    throw new Error('Non-loopback HTTP binding requires MCP_HTTP_AUTH_TOKEN (bearer token).');
+  if (!isLoopbackHost(config.mcpHttpHost) && !config.mcpHttpAuthToken && !config.priorityAuthz) {
+    throw new Error(
+      'Non-loopback HTTP binding requires MCP_HTTP_AUTH_TOKEN or PRIORITY_AUTHZ=on (per-user tokens).',
+    );
+  }
+  if (config.priorityAuthz && !options.authz) {
+    throw new Error('PRIORITY_AUTHZ=on requires the permissions database to be open.');
+  }
+  if (config.priorityAuthz && config.mcpHttpAuthToken) {
+    logger.warn(
+      'PRIORITY_AUTHZ is on. MCP_HTTP_AUTH_TOKEN is ignored; clients must send a per-user token.',
+    );
   }
   const shared = options.client
     ? { client: options.client, release: () => {} }
@@ -142,7 +163,33 @@ export async function startHttpServer(config: Config, logger: Logger, options: H
       sendJson(res, 403, { error: 'Forbidden origin' });
       return;
     }
-    if (!isAuthorized(req.headers.authorization, config.mcpHttpAuthToken)) {
+    const principal = config.priorityAuthz
+      ? options.authz?.authenticateToken(bearerToken(req.headers.authorization) ?? '')
+      : undefined;
+    if (config.priorityAuthz) {
+      if (!principal) {
+        if (req.headers.authorization) {
+          try {
+            options.authz?.audit({
+              userId: null,
+              username: 'anonymous',
+              transport: 'http',
+              kind: 'auth',
+              name: 'http_auth',
+              arguments: {},
+              decision: 'deny',
+              reason: 'invalid_token',
+              status: 'denied',
+              durationMs: 0,
+            });
+          } catch {
+            logger.error('Audit write failed');
+          }
+        }
+        sendJson(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+        return;
+      }
+    } else if (!isAuthorized(req.headers.authorization, config.mcpHttpAuthToken)) {
       sendJson(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
       return;
     }
@@ -151,6 +198,10 @@ export async function startHttpServer(config: Config, logger: Logger, options: H
     const record = typeof sid === 'string' ? sessions.get(sid) : undefined;
     if (sid && !record) {
       sendJson(res, 404, { error: 'Unknown session id' });
+      return;
+    }
+    if (record && config.priorityAuthz && record.userId !== principal?.id) {
+      sendJson(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
       return;
     }
     if (!['POST', 'GET', 'DELETE'].includes(req.method ?? '')) {
@@ -196,10 +247,20 @@ export async function startHttpServer(config: Config, logger: Logger, options: H
       }),
       lastUsed: now(),
       active: 1,
+      ...(principal ? { userId: principal.id } : {}),
     };
     records.add(fresh);
     try {
-      fresh.server = (options.createMcpServer ?? createServer)(config, logger, shared.client);
+      const sessionAuth: SessionAuth | undefined =
+        config.priorityAuthz && principal && options.authz
+          ? { store: options.authz, userId: principal.id, transport: 'http' }
+          : undefined;
+      fresh.server = (options.createMcpServer ?? createServer)(
+        config,
+        logger,
+        shared.client,
+        sessionAuth,
+      );
       await fresh.server.connect(fresh.transport);
       if (stopping) {
         await dispose(fresh);
@@ -272,7 +333,7 @@ export async function startHttpServer(config: Config, logger: Logger, options: H
     {
       host: config.mcpHttpHost,
       port: address.port,
-      authRequired: Boolean(config.mcpHttpAuthToken),
+      authRequired: Boolean(config.mcpHttpAuthToken) || Boolean(config.priorityAuthz),
     },
     'Priority MCP server running on HTTP',
   );

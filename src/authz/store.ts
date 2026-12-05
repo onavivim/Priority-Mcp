@@ -1,0 +1,793 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { chmodSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { redactArgs } from './redact.js';
+import { hashToken, newApiToken, tokenPrefix } from './tokens.js';
+import { type AuditInput, AuthzError, type Grant, type Principal } from './types.js';
+
+type Row = Record<string, unknown>;
+
+export interface UserRecord {
+  id: string;
+  username: string;
+  displayName: string;
+  isAdmin: boolean;
+  disabled: boolean;
+  hasPassword: boolean;
+  createdAt: number;
+}
+
+export interface TokenRecord {
+  id: string;
+  userId: string;
+  label: string;
+  prefix: string;
+  expiresAt: number | null;
+  revokedAt: number | null;
+  createdAt: number;
+  lastUsedAt: number | null;
+}
+
+export interface IssuedToken extends TokenRecord {
+  token: string;
+}
+
+export interface RoleRecord {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export interface PermissionRecord extends Grant {
+  id: number;
+  subjectType: 'role' | 'user';
+  subjectId: string;
+}
+
+export interface AuditRecord {
+  id: number;
+  at: number;
+  userId: string | null;
+  username: string;
+  transport: string;
+  kind: string;
+  name: string;
+  argumentsJson: string;
+  decision: string;
+  reason: string;
+  status: string;
+  durationMs: number | null;
+  detail: string;
+}
+
+export interface AdminCredential {
+  id: string;
+  username: string;
+  passwordHash: string;
+  isAdmin: boolean;
+  disabled: boolean;
+}
+
+export interface AdminSession {
+  userId: string;
+  username: string;
+  csrf: string;
+  expiresAt: number;
+}
+
+const ACCESS_LEVELS = new Set(['read', 'write', 'irreversible', 'accounting', 'import']);
+const USERNAME = /^[a-zA-Z0-9_.-]{1,64}$/;
+
+/**
+ * Permissions and audit database for one on-prem server.
+ * node:sqlite, WAL, mode 0600. Separate from the demo portal database in src/web.
+ */
+export class AuthzStore {
+  readonly db: DatabaseSync;
+  constructor(
+    path: string,
+    readonly now: () => number = Date.now,
+  ) {
+    if (path !== ':memory:') {
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    }
+    this.db = new DatabaseSync(path);
+    if (path !== ':memory:') {
+      try {
+        chmodSync(path, 0o600);
+      } catch {
+        // Windows does not implement POSIX modes. The directory ACL is the control there.
+      }
+    }
+    this.db.exec(`
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL DEFAULT '',
+        password_hash TEXT,
+        is_admin INTEGER NOT NULL DEFAULT 0,
+        disabled INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS admin_sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id),
+        csrf TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS login_limits (
+        bucket TEXT PRIMARY KEY,
+        count INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS api_tokens (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id),
+        label TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        token_prefix TEXT NOT NULL,
+        expires_at INTEGER,
+        revoked_at INTEGER,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS roles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        description TEXT NOT NULL DEFAULT ''
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS user_roles (
+        user_id TEXT NOT NULL REFERENCES users(id),
+        role_id TEXT NOT NULL REFERENCES roles(id),
+        PRIMARY KEY (user_id, role_id)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS permissions (
+        id INTEGER PRIMARY KEY,
+        subject_type TEXT NOT NULL CHECK (subject_type IN ('role', 'user')),
+        subject_id TEXT NOT NULL,
+        effect TEXT NOT NULL CHECK (effect IN ('allow', 'deny')),
+        scope TEXT NOT NULL CHECK (scope IN ('tool', 'access', 'entity', 'field')),
+        value TEXT NOT NULL,
+        UNIQUE (subject_type, subject_id, effect, scope, value)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS audit_log (
+        id INTEGER PRIMARY KEY,
+        at INTEGER NOT NULL,
+        user_id TEXT,
+        username TEXT NOT NULL,
+        transport TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        arguments_json TEXT NOT NULL,
+        decision TEXT NOT NULL CHECK (decision IN ('allow', 'deny')),
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL,
+        duration_ms INTEGER,
+        detail TEXT NOT NULL DEFAULT ''
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at);
+      CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_log(username);
+      CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log
+        BEGIN SELECT RAISE(ABORT, 'Audit log is append-only'); END;
+      CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log
+        BEGIN SELECT RAISE(ABORT, 'Audit log is append-only'); END;
+    `);
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  transaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  createUser(input: {
+    username: string;
+    displayName: string;
+    isAdmin: boolean;
+    passwordHash: string | null;
+  }): UserRecord {
+    const username = input.username.trim();
+    if (!USERNAME.test(username)) {
+      throw new AuthzError(
+        400,
+        'Username must be 1–64 characters: letters, digits, dot, underscore, hyphen.',
+      );
+    }
+    const displayName = input.displayName.trim().slice(0, 80);
+    if (input.isAdmin && !input.passwordHash) {
+      throw new AuthzError(400, 'An admin user needs a password.');
+    }
+    const id = randomUUID();
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO users (id, username, display_name, password_hash, is_admin, disabled, created_at)
+           VALUES (?, ?, ?, ?, ?, 0, ?)`,
+        )
+        .run(id, username, displayName, input.passwordHash, input.isAdmin ? 1 : 0, this.now());
+    } catch (error) {
+      if (String(error).includes('UNIQUE'))
+        throw new AuthzError(409, 'That username already exists.');
+      throw error;
+    }
+    const user = this.userById(id);
+    if (!user) throw new AuthzError(500, 'User was not stored.');
+    return user;
+  }
+
+  /** Create or rotate the break-glass admin used by `admin:setup`. */
+  upsertAdmin(username: string, passwordHash: string): UserRecord {
+    const name = username.trim();
+    if (!USERNAME.test(name)) throw new AuthzError(400, 'Admin username is not valid.');
+    const existing = this.userByUsername(name);
+    if (!existing) {
+      return this.createUser({
+        username: name,
+        displayName: name,
+        isAdmin: true,
+        passwordHash,
+      });
+    }
+    this.transaction(() => {
+      this.db
+        .prepare(
+          "UPDATE users SET password_hash=?, is_admin=1, disabled=0, display_name=COALESCE(NULLIF(display_name, ''), ?) WHERE id=?",
+        )
+        .run(passwordHash, name, existing.id);
+      this.db.prepare('DELETE FROM admin_sessions WHERE user_id=?').run(existing.id);
+    });
+    const user = this.userById(existing.id);
+    if (!user) throw new AuthzError(500, 'Admin was not stored.');
+    return user;
+  }
+
+  setDisabled(userId: string, disabled: boolean) {
+    const user = this.requireUser(userId);
+    if (user.isAdmin && disabled) this.assertNotLastAdmin(userId);
+    this.transaction(() => {
+      this.db.prepare('UPDATE users SET disabled=? WHERE id=?').run(disabled ? 1 : 0, userId);
+      if (disabled) this.db.prepare('DELETE FROM admin_sessions WHERE user_id=?').run(userId);
+    });
+  }
+
+  setAdmin(userId: string, isAdmin: boolean, passwordHash: string | null) {
+    const user = this.requireUser(userId);
+    if (!isAdmin && user.isAdmin) this.assertNotLastAdmin(userId);
+    if (isAdmin && !passwordHash && !user.hasPassword) {
+      throw new AuthzError(400, 'Set a password before granting admin UI access.');
+    }
+    this.transaction(() => {
+      if (passwordHash) {
+        this.db
+          .prepare('UPDATE users SET is_admin=?, password_hash=? WHERE id=?')
+          .run(isAdmin ? 1 : 0, passwordHash, userId);
+        this.db.prepare('DELETE FROM admin_sessions WHERE user_id=?').run(userId);
+      } else {
+        this.db.prepare('UPDATE users SET is_admin=? WHERE id=?').run(isAdmin ? 1 : 0, userId);
+      }
+    });
+  }
+
+  listUsers(): UserRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM users ORDER BY username COLLATE NOCASE')
+      .all() as Row[];
+    return rows.map((row) => this.userFromRow(row));
+  }
+
+  userById(id: string): UserRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM users WHERE id=?').get(id) as Row | undefined;
+    return row ? this.userFromRow(row) : undefined;
+  }
+
+  userByUsername(username: string): UserRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM users WHERE username=?').get(username) as
+      | Row
+      | undefined;
+    return row ? this.userFromRow(row) : undefined;
+  }
+
+  credential(username: string): AdminCredential | undefined {
+    const row = this.db.prepare('SELECT * FROM users WHERE username=?').get(username) as
+      | Row
+      | undefined;
+    if (!row || !row.password_hash) return undefined;
+    return {
+      id: String(row.id),
+      username: String(row.username),
+      passwordHash: String(row.password_hash),
+      isAdmin: Number(row.is_admin) === 1,
+      disabled: Number(row.disabled) === 1,
+    };
+  }
+
+  createRole(name: string, description: string): RoleRecord {
+    const trimmed = name.trim();
+    if (!/^[a-zA-Z0-9_. -]{1,64}$/.test(trimmed)) {
+      throw new AuthzError(400, 'Role name must be 1–64 characters.');
+    }
+    const id = randomUUID();
+    try {
+      this.db
+        .prepare('INSERT INTO roles (id, name, description) VALUES (?, ?, ?)')
+        .run(id, trimmed, description.trim().slice(0, 200));
+    } catch (error) {
+      if (String(error).includes('UNIQUE')) throw new AuthzError(409, 'That role already exists.');
+      throw error;
+    }
+    const role = this.roleById(id);
+    if (!role) throw new AuthzError(500, 'Role was not stored.');
+    return role;
+  }
+
+  listRoles(): RoleRecord[] {
+    return (this.db.prepare('SELECT * FROM roles ORDER BY name COLLATE NOCASE').all() as Row[]).map(
+      (row) => ({
+        id: String(row.id),
+        name: String(row.name),
+        description: String(row.description),
+      }),
+    );
+  }
+
+  roleById(id: string): RoleRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM roles WHERE id=?').get(id) as Row | undefined;
+    return row
+      ? { id: String(row.id), name: String(row.name), description: String(row.description) }
+      : undefined;
+  }
+
+  setUserRole(userId: string, roleId: string, assigned: boolean) {
+    this.requireUser(userId);
+    if (!this.roleById(roleId)) throw new AuthzError(404, 'Role not found.');
+    if (assigned) {
+      this.db
+        .prepare('INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?, ?)')
+        .run(userId, roleId);
+    } else {
+      this.db.prepare('DELETE FROM user_roles WHERE user_id=? AND role_id=?').run(userId, roleId);
+    }
+  }
+
+  rolesForUser(userId: string): RoleRecord[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT roles.* FROM roles JOIN user_roles ON roles.id = user_roles.role_id
+           WHERE user_roles.user_id=? ORDER BY roles.name`,
+        )
+        .all(userId) as Row[]
+    ).map((row) => ({
+      id: String(row.id),
+      name: String(row.name),
+      description: String(row.description),
+    }));
+  }
+
+  grant(input: {
+    subjectType: 'role' | 'user';
+    subjectId: string;
+    effect: 'allow' | 'deny';
+    scope: Grant['scope'];
+    value: string;
+  }): PermissionRecord {
+    if (input.subjectType === 'user') this.requireUser(input.subjectId);
+    else if (!this.roleById(input.subjectId)) throw new AuthzError(404, 'Role not found.');
+    const grant = normalizeStoredGrant(input.effect, input.scope, input.value);
+    try {
+      const result = this.db
+        .prepare(
+          `INSERT INTO permissions (subject_type, subject_id, effect, scope, value)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(input.subjectType, input.subjectId, grant.effect, grant.scope, grant.value);
+      return {
+        id: Number(result.lastInsertRowid),
+        subjectType: input.subjectType,
+        subjectId: input.subjectId,
+        ...grant,
+      };
+    } catch (error) {
+      if (String(error).includes('UNIQUE')) {
+        throw new AuthzError(409, 'That permission already exists.');
+      }
+      throw error;
+    }
+  }
+
+  permissionById(id: number): PermissionRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM permissions WHERE id=?').get(id) as Row | undefined;
+    return row ? this.permissionFromRow(row) : undefined;
+  }
+
+  revokePermission(id: number) {
+    const result = this.db.prepare('DELETE FROM permissions WHERE id=?').run(id);
+    if (result.changes === 0) throw new AuthzError(404, 'Permission not found.');
+  }
+
+  tokenById(id: string): TokenRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM api_tokens WHERE id=?').get(id) as Row | undefined;
+    return row ? this.tokenFromRow(row) : undefined;
+  }
+
+  permissionsFor(subjectType: 'role' | 'user', subjectId: string): PermissionRecord[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM permissions WHERE subject_type=? AND subject_id=?
+           ORDER BY scope, effect, value`,
+        )
+        .all(subjectType, subjectId) as Row[]
+    ).map((row) => this.permissionFromRow(row));
+  }
+
+  issueToken(userId: string, label: string, expiresAt: number | null): IssuedToken {
+    this.requireUser(userId);
+    const trimmed = label.trim().slice(0, 80);
+    if (!trimmed) throw new AuthzError(400, 'Token label is required.');
+    if (expiresAt !== null && (!Number.isFinite(expiresAt) || expiresAt <= this.now())) {
+      throw new AuthzError(400, 'Token expiry must be in the future.');
+    }
+    const token = newApiToken();
+    const id = randomUUID();
+    const createdAt = this.now();
+    this.db
+      .prepare(
+        `INSERT INTO api_tokens
+         (id, user_id, label, token_hash, token_prefix, expires_at, revoked_at, created_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+      )
+      .run(id, userId, trimmed, hashToken(token), tokenPrefix(token), expiresAt, createdAt);
+    return {
+      id,
+      userId,
+      label: trimmed,
+      prefix: tokenPrefix(token),
+      expiresAt,
+      revokedAt: null,
+      createdAt,
+      lastUsedAt: null,
+      token,
+    };
+  }
+
+  revokeToken(id: string) {
+    const result = this.db
+      .prepare('UPDATE api_tokens SET revoked_at=? WHERE id=? AND revoked_at IS NULL')
+      .run(this.now(), id);
+    if (result.changes === 0) throw new AuthzError(404, 'Token not found or already revoked.');
+  }
+
+  listTokens(userId: string): TokenRecord[] {
+    return (
+      this.db
+        .prepare('SELECT * FROM api_tokens WHERE user_id=? ORDER BY created_at DESC')
+        .all(userId) as Row[]
+    ).map((row) => this.tokenFromRow(row));
+  }
+
+  /** Validate a per-user bearer token. Missing, revoked, expired, and disabled users fail closed. */
+  authenticateToken(raw: string): Principal | undefined {
+    if (!raw || raw.length > 200) return undefined;
+    const row = this.db
+      .prepare(
+        `SELECT api_tokens.id AS token_id, api_tokens.expires_at, api_tokens.revoked_at,
+                api_tokens.last_used_at, users.id AS user_id, users.disabled
+         FROM api_tokens JOIN users ON users.id = api_tokens.user_id
+         WHERE api_tokens.token_hash=?`,
+      )
+      .get(hashToken(raw)) as Row | undefined;
+    if (!row) return undefined;
+    if (row.revoked_at != null) return undefined;
+    if (row.expires_at != null && Number(row.expires_at) <= this.now()) return undefined;
+    if (Number(row.disabled) !== 0) return undefined;
+    const last = row.last_used_at == null ? 0 : Number(row.last_used_at);
+    if (this.now() - last > 60_000) {
+      this.db
+        .prepare('UPDATE api_tokens SET last_used_at=? WHERE id=?')
+        .run(this.now(), String(row.token_id));
+    }
+    return this.principalById(String(row.user_id));
+  }
+
+  principalById(id: string): Principal | undefined {
+    const user = this.userById(id);
+    if (!user || user.disabled) return undefined;
+    return this.principalFor(user);
+  }
+
+  principalByUsername(username: string): Principal | undefined {
+    const user = this.userByUsername(username);
+    if (!user || user.disabled) return undefined;
+    return this.principalFor(user);
+  }
+
+  audit(entry: AuditInput) {
+    const args = JSON.stringify(redactArgs(entry.arguments ?? {})).slice(0, 4000);
+    const detail = (entry.detail ?? '').slice(0, 500);
+    this.db
+      .prepare(
+        `INSERT INTO audit_log
+         (at, user_id, username, transport, kind, name, arguments_json, decision, reason, status, duration_ms, detail)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        this.now(),
+        entry.userId,
+        entry.username.slice(0, 64),
+        entry.transport.slice(0, 16),
+        entry.kind.slice(0, 16),
+        entry.name.slice(0, 80),
+        args,
+        entry.decision,
+        entry.reason.slice(0, 80),
+        entry.status.slice(0, 16),
+        entry.durationMs,
+        detail,
+      );
+  }
+
+  listAudit(filter: {
+    username?: string;
+    name?: string;
+    decision?: string;
+    before?: number;
+    limit?: number;
+  }): AuditRecord[] {
+    const limit = Math.min(200, Math.max(1, filter.limit ?? 50));
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM audit_log
+           WHERE (? = '' OR username = ?)
+             AND (? = '' OR name = ?)
+             AND (? = '' OR decision = ?)
+             AND (? IS NULL OR id < ?)
+           ORDER BY id DESC
+           LIMIT ?`,
+        )
+        .all(
+          filter.username ?? '',
+          filter.username ?? '',
+          filter.name ?? '',
+          filter.name ?? '',
+          filter.decision ?? '',
+          filter.decision ?? '',
+          filter.before ?? null,
+          filter.before ?? null,
+          limit,
+        ) as Row[]
+    ).map((row) => ({
+      id: Number(row.id),
+      at: Number(row.at),
+      userId: row.user_id == null ? null : String(row.user_id),
+      username: String(row.username),
+      transport: String(row.transport),
+      kind: String(row.kind),
+      name: String(row.name),
+      argumentsJson: String(row.arguments_json),
+      decision: String(row.decision),
+      reason: String(row.reason),
+      status: String(row.status),
+      durationMs: row.duration_ms == null ? null : Number(row.duration_ms),
+      detail: String(row.detail),
+    }));
+  }
+
+  counts() {
+    const users = Number(
+      (this.db.prepare('SELECT COUNT(*) AS n FROM users').get() as Row | undefined)?.n ?? 0,
+    );
+    const tokens = Number(
+      (
+        this.db.prepare('SELECT COUNT(*) AS n FROM api_tokens WHERE revoked_at IS NULL').get() as
+          | Row
+          | undefined
+      )?.n ?? 0,
+    );
+    const admins = Number(
+      (
+        this.db.prepare('SELECT COUNT(*) AS n FROM users WHERE is_admin=1 AND disabled=0').get() as
+          | Row
+          | undefined
+      )?.n ?? 0,
+    );
+    return { users, tokens, admins };
+  }
+
+  chargeLogin(username: string): boolean {
+    return this.transaction(() => {
+      this.db.prepare('DELETE FROM login_limits WHERE expires_at <= ?').run(this.now());
+      const buckets = [hashToken(username.toLowerCase()), 'global'] as const;
+      const limits = [10, 100] as const;
+      for (let i = 0; i < buckets.length; i++) {
+        const row = this.db
+          .prepare('SELECT count FROM login_limits WHERE bucket=?')
+          .get(buckets[i]) as Row | undefined;
+        if (Number(row?.count ?? 0) >= limits[i]) return false;
+      }
+      for (const bucket of buckets) {
+        this.db
+          .prepare(
+            `INSERT INTO login_limits (bucket, count, expires_at) VALUES (?, 1, ?)
+             ON CONFLICT(bucket) DO UPDATE SET count = count + 1`,
+          )
+          .run(bucket, this.now() + 15 * 60_000);
+      }
+      return true;
+    });
+  }
+
+  createAdminSession(userId: string): { token: string; csrf: string } {
+    const user = this.requireUser(userId);
+    if (!user.isAdmin || user.disabled || !user.hasPassword) {
+      throw new AuthzError(403, 'This account cannot sign in to the admin UI.');
+    }
+    const token = randomBytes(32).toString('base64url');
+    const csrf = randomBytes(32).toString('base64url');
+    this.db.prepare('DELETE FROM admin_sessions WHERE expires_at <= ?').run(this.now());
+    this.db
+      .prepare(
+        'INSERT INTO admin_sessions (token_hash, user_id, csrf, expires_at) VALUES (?, ?, ?, ?)',
+      )
+      .run(hashToken(token), userId, csrf, this.now() + 8 * 60 * 60_000);
+    return { token, csrf };
+  }
+
+  adminSession(token: string): AdminSession | undefined {
+    if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return undefined;
+    const row = this.db
+      .prepare(
+        `SELECT users.id, users.username, admin_sessions.csrf, admin_sessions.expires_at
+         FROM admin_sessions JOIN users ON users.id = admin_sessions.user_id
+         WHERE token_hash=? AND expires_at>? AND disabled=0 AND is_admin=1`,
+      )
+      .get(hashToken(token), this.now()) as Row | undefined;
+    return row
+      ? {
+          userId: String(row.id),
+          username: String(row.username),
+          csrf: String(row.csrf),
+          expiresAt: Number(row.expires_at),
+        }
+      : undefined;
+  }
+
+  deleteAdminSession(token: string) {
+    if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return;
+    this.db.prepare('DELETE FROM admin_sessions WHERE token_hash=?').run(hashToken(token));
+  }
+
+  private principalFor(user: UserRecord): Principal {
+    const roles = this.rolesForUser(user.id);
+    const roleGrants = roles.flatMap((role) =>
+      this.permissionsFor('role', role.id).map(({ effect, scope, value }) => ({
+        effect,
+        scope,
+        value,
+      })),
+    );
+    const userGrants = this.permissionsFor('user', user.id).map(({ effect, scope, value }) => ({
+      effect,
+      scope,
+      value,
+    }));
+    return {
+      id: user.id,
+      username: user.username,
+      displayName: user.displayName,
+      isAdmin: user.isAdmin,
+      disabled: user.disabled,
+      roleGrants,
+      userGrants,
+    };
+  }
+
+  private requireUser(id: string): UserRecord {
+    const user = this.userById(id);
+    if (!user) throw new AuthzError(404, 'User not found.');
+    return user;
+  }
+
+  private assertNotLastAdmin(userId: string) {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS n FROM users WHERE is_admin=1 AND disabled=0 AND id<>?')
+      .get(userId) as Row | undefined;
+    if (Number(row?.n ?? 0) === 0) {
+      throw new AuthzError(409, 'Refusing to remove the last active admin.');
+    }
+  }
+
+  private userFromRow(row: Row): UserRecord {
+    return {
+      id: String(row.id),
+      username: String(row.username),
+      displayName: String(row.display_name ?? ''),
+      isAdmin: Number(row.is_admin) === 1,
+      disabled: Number(row.disabled) === 1,
+      hasPassword: row.password_hash != null && String(row.password_hash) !== '',
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  private permissionFromRow(row: Row): PermissionRecord {
+    return {
+      id: Number(row.id),
+      subjectType: row.subject_type === 'role' ? 'role' : 'user',
+      subjectId: String(row.subject_id),
+      effect: row.effect === 'deny' ? 'deny' : 'allow',
+      scope: row.scope as Grant['scope'],
+      value: String(row.value),
+    };
+  }
+
+  private tokenFromRow(row: Row): TokenRecord {
+    return {
+      id: String(row.id),
+      userId: String(row.user_id),
+      label: String(row.label),
+      prefix: String(row.token_prefix),
+      expiresAt: row.expires_at == null ? null : Number(row.expires_at),
+      revokedAt: row.revoked_at == null ? null : Number(row.revoked_at),
+      createdAt: Number(row.created_at),
+      lastUsedAt: row.last_used_at == null ? null : Number(row.last_used_at),
+    };
+  }
+}
+
+export function normalizeStoredGrant(
+  effect: 'allow' | 'deny',
+  scope: Grant['scope'],
+  raw: string,
+): Grant {
+  const value = raw.trim();
+  if (scope === 'access') {
+    const level = value.toLowerCase();
+    if (!ACCESS_LEVELS.has(level)) {
+      throw new AuthzError(
+        400,
+        'Access level must be read, write, irreversible, accounting, or import.',
+      );
+    }
+    return { effect, scope, value: level };
+  }
+  if (scope === 'tool') {
+    if (!/^[a-z0-9_]{1,80}$/.test(value)) {
+      throw new AuthzError(
+        400,
+        'Tool name must match the registered tool (lowercase, digits, underscore).',
+      );
+    }
+    return { effect, scope, value };
+  }
+  if (scope === 'entity') {
+    if (value !== '*' && !/^[A-Za-z][A-Za-z0-9_]{0,40}$/.test(value)) {
+      throw new AuthzError(400, 'Entity must be a Priority form name or *.');
+    }
+    return { effect, scope, value: value === '*' ? '*' : value.toUpperCase() };
+  }
+  if (value.toLowerCase() === 'sensitive-cost-price') {
+    return { effect, scope: 'field', value: 'sensitive-cost-price' };
+  }
+  if (!/^[A-Za-z*][A-Za-z0-9_*]{1,40}$/.test(value) || !/[A-Za-z]{2,}/.test(value)) {
+    throw new AuthzError(
+      400,
+      'Field pattern must be a field name, *PRICE / COST* style, or sensitive-cost-price.',
+    );
+  }
+  return { effect, scope: 'field', value: value.toUpperCase() };
+}

@@ -14,6 +14,8 @@ node --env-file=.env dist/index.js
 
 The environment file must supply either `PRIORITY_SERVICE_ROOT`, or `PRIORITY_BASE_URL` (through the `.ini` segment) plus company, or `PRIORITY_API_URL` (through `/odata/Priority`) plus environment and company. Precedence is in that order. Authentication prefers `PRIORITY_PAT`; the documented classic and legacy PAT forms also work. Read-only is on by default.
 
+Per-user tokens, the admin UI, and an office-LAN layout for Linux and Windows are in [permissions.md](permissions.md). Leave `PRIORITY_AUTHZ` unset to keep the single `MCP_HTTP_AUTH_TOKEN` behavior.
+
 ## Hosts that wipe `dist` (self-building start)
 
 `dist` and `node_modules` are git-ignored. On a host that resets ignored files, after a fresh clone,

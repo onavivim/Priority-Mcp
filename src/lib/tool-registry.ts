@@ -1,6 +1,15 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { z } from 'zod';
+import { redactToolResult } from '../authz/redact.js';
+import {
+  type SessionAuth,
+  beginToolCall,
+  deniedToolResult,
+  finishToolCall,
+  safeErrorDetail,
+} from '../authz/surface.js';
+import type { Principal } from '../authz/types.js';
 import type { Config } from '../config.js';
 import type { MetricsCollector } from '../runtime/metrics.js';
 import { createOperation, withOperation } from '../runtime/operation-context.js';
@@ -22,6 +31,7 @@ export function toolRegistry(
   server: McpServer,
   config: Config,
   metrics?: MetricsCollector,
+  auth?: SessionAuth,
 ): McpServer {
   const visible = new Set(effectiveTools(config.priorityToolProfile ?? 'full', config));
   return new Proxy(server, {
@@ -60,6 +70,14 @@ export function toolRegistry(
             },
           },
           async (...args) => {
+            let principal: Principal | undefined;
+            let authStarted = 0;
+            if (auth) {
+              const gate = beginToolCall(auth, name, args[0]);
+              if (!gate.continue) return gate.result;
+              principal = gate.principal;
+              authStarted = gate.started;
+            }
             const extra = args[1] as { signal?: AbortSignal } | undefined;
             const context = createOperation(name, {
               metrics,
@@ -123,9 +141,45 @@ export function toolRegistry(
                   durationMs: performance.now() - serializationStarted,
                   bytes: Buffer.byteLength(JSON.stringify(normalized)),
                 });
+                if (auth && principal) {
+                  try {
+                    const redacted = redactToolResult(normalized, principal, name);
+                    finishToolCall(
+                      auth,
+                      principal,
+                      name,
+                      args[0],
+                      authStarted,
+                      redacted.isError ? 'error' : 'ok',
+                    );
+                    return redacted;
+                  } catch {
+                    finishToolCall(
+                      auth,
+                      principal,
+                      name,
+                      args[0],
+                      authStarted,
+                      'error',
+                      'redaction_failed',
+                    );
+                    return deniedToolResult('redaction_failed', name);
+                  }
+                }
                 return normalized;
               } catch (error) {
                 outcome = context.signal.aborted ? 'cancelled' : 'error';
+                if (auth && principal) {
+                  finishToolCall(
+                    auth,
+                    principal,
+                    name,
+                    args[0],
+                    authStarted,
+                    'error',
+                    safeErrorDetail(error),
+                  );
+                }
                 throw error;
               } finally {
                 metrics?.record({

@@ -1,0 +1,171 @@
+# Multi-user permissions
+
+This server can sit on an office LAN in front of **one** Priority API user (Basic auth or a PAT). That account stays in the server's environment. People and AI clients never see it. Each of them gets their own revocable token, and the server decides what that token may do before any Priority request is sent.
+
+The permissions layer is **off** until `PRIORITY_AUTHZ=on`. Existing single-token HTTP deployments keep working with `MCP_HTTP_AUTH_TOKEN`.
+
+`PRIORITY_READ_ONLY`, tool `dryRun` / `confirm`, and approval codes are unchanged. They run **after** a grant. A user allowed to write still cannot write while the server is read-only, and an irreversible import step still needs its approval code.
+
+## What is enforced
+
+Checked on every tool call, resource read, and prompt fetch:
+
+| Scope | Values | Effect |
+| --- | --- | --- |
+| Access level | `read`, `write`, `irreversible`, `accounting`, `import` | A general reader does not get accounting or import tools. `write` does not include post, approve, close, void, delete-line, VAT export, or company costing. Those need `irreversible` as well. |
+| Tool | registered tool name | Allow one tool, or deny one tool that an access level would otherwise permit. A tool allow does not skip the entity check. |
+| Entity | `CUSTOMERS`, `*` | Required for generic OData tools (`priority_query`, `priority_get_record`, `priority_create_record`, `priority_update_record`, line tools, metadata, `priority_execute_odata_query`, attachments, print, close-invoice, `priority_resolve_entity`). |
+| Field | `*PRICE`, `*COST`, `COSTQUANT`, or `sensitive-cost-price` | Deny hides matching values in results (`[hidden]`). It does not by itself block the call. |
+
+Default is **deny**. A user grant replaces role grants for the same scope and value. An explicit tool deny wins over an access allow. An entity deny wins over a tool allow. `tools/list` is rebuilt from the database on each request, so a revoke hides the tool on the next list. A call is checked again even if the client still has the name.
+
+stdio is one configured person (`PRIORITY_AUTHZ_STDIO_USER`), not a login. Multi-user tokens apply to HTTP.
+
+Invalid, expired, revoked, and disabled-user tokens are rejected. The shared `MCP_HTTP_AUTH_TOKEN` is ignored while permissions are on.
+
+## Audit log
+
+Every tool call, resource read, prompt fetch, rejected HTTP bearer token, and admin change is appended to `audit_log`: who, when, name, arguments (passwords, tokens, app keys, cookies, and `pmcp_…` values removed), allow or deny, and status. Rows cannot be updated or deleted.
+
+## Admin UI
+
+A second process, its own port, its own login. It does not talk to Priority.
+
+```sh
+npm ci --ignore-scripts
+npm run admin:setup
+npm run admin:start
+```
+
+`admin:setup` creates the first admin in `data/authz.sqlite` (mode `0600` on Linux). If `PRIORITY_ADMIN_PASSWORD` is unset it prints a generated password once. The username defaults to `admin` (`PRIORITY_ADMIN_USER`).
+
+The UI listens on `127.0.0.1:8787` unless you set `PRIORITY_ADMIN_HOST` and `PRIORITY_ADMIN_PORT`. Pages are RTL so Hebrew names and notes lay out correctly; labels are English. Sign-in uses a scrypt password, an HttpOnly cookie, CSRF, and a login rate limit. Set `PRIORITY_ADMIN_SECURE=1` when a TLS proxy terminates HTTPS in front of it.
+
+Suggested first role, "sales reader":
+
+1. Create a role and allow access `read`.
+2. Allow entity `CUSTOMERS` (and any other form the generic tools may touch).
+3. Create a user, assign the role, issue a token.
+4. Point the MCP client at HTTP with `Authorization: Bearer pmcp_…`.
+
+A bookkeeping role allows `read`, `accounting`, and, only for the person who posts, `irreversible`. An import clerk allows `read`, `write`, and `import`. Closing a file also needs `irreversible`.
+
+Field hiding: deny field `sensitive-cost-price` on the role. That expands to `*PRICE`, `*COST`, and `COSTQUANT`.
+
+## Run both services
+
+The MCP process and the admin UI share one SQLite file. Keep that file on a local disk, not a network share.
+
+### Linux (office server)
+
+```sh
+sudo useradd --system --create-home --home-dir /var/lib/priority-mcp priority
+sudo -u priority mkdir -p /var/lib/priority-mcp
+# copy the built app to /opt/priority-mcp and put the Priority credentials in
+# /etc/priority-mcp.env (root:priority, mode 0640). Do not commit that file.
+```
+
+`/etc/priority-mcp.env` (names only):
+
+```sh
+PRIORITY_BASE_URL=https://priority.example.invalid/odata/Priority/tabula.ini
+PRIORITY_COMPANY=demo
+PRIORITY_USERNAME=apiuser
+PRIORITY_PASSWORD=replace-me
+PRIORITY_READ_ONLY=true
+MCP_TRANSPORT=http
+MCP_HTTP_HOST=0.0.0.0
+MCP_HTTP_PORT=3000
+PRIORITY_AUTHZ=on
+PRIORITY_AUTHZ_DB=/var/lib/priority-mcp/authz.sqlite
+PRIORITY_AUTHZ_STDIO_USER=local-agent
+PRIORITY_ADMIN_HOST=0.0.0.0
+PRIORITY_ADMIN_PORT=8787
+```
+
+`/etc/systemd/system/priority-mcp.service`:
+
+```ini
+[Unit]
+Description=Priority MCP server
+After=network.target
+
+[Service]
+User=priority
+WorkingDirectory=/opt/priority-mcp
+EnvironmentFile=/etc/priority-mcp.env
+ExecStart=/usr/bin/node dist/index.js
+Restart=on-failure
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`/etc/systemd/system/priority-mcp-admin.service`:
+
+```ini
+[Unit]
+Description=Priority MCP admin UI
+After=network.target
+
+[Service]
+User=priority
+WorkingDirectory=/opt/priority-mcp
+EnvironmentFile=/etc/priority-mcp.env
+ExecStart=/usr/bin/node dist/admin/index.js
+Restart=on-failure
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Open ports 3000 and 8787 only on the LAN interface. Do not publish them to the internet. A TLS reverse proxy is appropriate if clients are not on the same switch.
+
+stdio on a workstation (Cursor, Claude Desktop) uses the same database only if that process can read the file. Otherwise run stdio **without** `PRIORITY_AUTHZ` for a single local operator, or set `PRIORITY_AUTHZ_STDIO_USER` to a user that already exists in a database the workstation can open.
+
+### Windows (office server)
+
+1. Install Node.js 22.13 or newer.
+2. Build: `npm ci --ignore-scripts` then `npm run build`.
+3. Put secrets in a file that is not in git, for example `C:\PriorityMCP\priority-mcp.env`, and load it with `node --env-file=C:\PriorityMCP\priority-mcp.env`.
+4. Create the admin once:
+
+```bat
+set PRIORITY_AUTHZ_DB=C:\PriorityMCP\data\authz.sqlite
+npm run admin:setup
+```
+
+5. Start the two processes (two scheduled tasks, or two services via NSSM / WinSW), both as the same Windows account that can read the env file and the SQLite file:
+
+```bat
+node --env-file=C:\PriorityMCP\priority-mcp.env dist\index.js
+node --env-file=C:\PriorityMCP\priority-mcp.env dist\admin\index.js
+```
+
+6. In Windows Firewall, allow inbound TCP 3000 and 8787 from the office subnet only.
+
+`PRIORITY_ATTACHMENT_DIR`, if you use `localPath` uploads, must be an absolute directory such as `C:\PriorityMCP\inbox`. Paths outside it are rejected. Leave it unset to disable `localPath` (base64 `fileContent` still works, subject to the tool grant).
+
+## Client configuration
+
+```json
+{
+  "mcpServers": {
+    "priority": {
+      "url": "http://192.168.1.20:3000/mcp",
+      "headers": { "Authorization": "Bearer pmcp_paste_the_issued_token" }
+    }
+  }
+}
+```
+
+`/health` stays unauthenticated and returns no business data. `/mcp` does not.
+
+## Later
+
+- TLS is left to a reverse proxy; the admin UI can mark its cookie Secure but does not terminate TLS itself.
+- Field hiding covers result values, not a guarantee that every code path omits a price from a sentence of prose.
+- `tools/list` updates on the next list request. A session created before a grant can call a newly granted tool immediately; a revoked tool fails closed on the next call.
+- The demo request portal under `src/web` is a separate SQLite database and is not the permissions admin.

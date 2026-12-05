@@ -82,18 +82,18 @@ export function registerAllResources(server: McpServer, client: PriorityClient, 
         {
           uri: uri.href,
           mimeType: 'application/json',
-          text: JSON.stringify(connectionInfo(config), null, 2),
+          text: JSON.stringify(publicConnection(config), null, 2),
         },
       ],
     }),
   );
 
-  // User profile resource
+  // User profile resource. The Priority API username stays on the server.
   server.resource(
     'user-profile',
     'priority://user/profile',
     {
-      description: 'Current API user info and connection details.',
+      description: 'Current connection details. The Priority API user is not included.',
       mimeType: 'application/json',
     },
     async (uri) => ({
@@ -101,9 +101,16 @@ export function registerAllResources(server: McpServer, client: PriorityClient, 
         {
           uri: uri.href,
           mimeType: 'application/json',
-          text: JSON.stringify(connectionInfo(config), null, 2),
+          text: JSON.stringify(publicConnection(config), null, 2),
         },
       ],
     }),
   );
+}
+
+function publicConnection(config: Config) {
+  const { username: _username, ...info } = connectionInfo(config) as ReturnType<
+    typeof connectionInfo
+  > & { username?: string };
+  return info;
 }

@@ -42,6 +42,8 @@
     "site:build": "npm run build && node scripts/build-site-data.mjs",
     "web:setup": "npm run build && node dist/web/setup.js",
     "web:start": "node dist/web/index.js",
+    "admin:setup": "npm run build && node dist/admin/setup.js",
+    "admin:start": "node dist/admin/index.js",
     "test:web": "vitest run tests/web",
     "test:mcp": "npm run build && node scripts/smoke.mjs",
     "test": "vitest run",

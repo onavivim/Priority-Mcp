@@ -3,6 +3,8 @@ import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { AuthzStore } from './authz/store.js';
+import { stdioSession } from './authz/surface.js';
 import { isDemoRequested, loadConfig } from './config.js';
 import { startHttpServer } from './http.js';
 import { createLogger } from './logger.js';
@@ -23,17 +25,50 @@ if (config.priorityDemo) {
   );
 }
 const logger = createLogger(config);
+let authzStore: AuthzStore | undefined;
+if (config.priorityAuthz) {
+  try {
+    authzStore = new AuthzStore(config.priorityAuthzDb ?? 'data/authz.sqlite');
+  } catch (error) {
+    logger.error(
+      { message: error instanceof Error ? error.message : 'open failed' },
+      'Could not open the permissions database',
+    );
+    process.exit(1);
+  }
+}
 let close: () => Promise<void>;
 if (config.mcpTransport === 'stdio') {
-  const server = createServer(config, logger);
+  let sessionAuth: ReturnType<typeof stdioSession> | undefined;
+  if (authzStore) {
+    try {
+      sessionAuth = stdioSession(authzStore, config.priorityAuthzStdioUser);
+    } catch (error) {
+      logger.error(error instanceof Error ? error.message : 'stdio identity rejected');
+      authzStore.close();
+      process.exit(1);
+    }
+  }
+  const server = createServer(config, logger, undefined, sessionAuth);
   await server.connect(new StdioServerTransport());
-  close = () => server.close();
-  logger.info('Priority MCP server running on stdio');
+  close = async () => {
+    await server.close();
+    authzStore?.close();
+  };
+  logger.info(
+    config.priorityAuthz
+      ? 'Priority MCP server running on stdio with permissions enabled'
+      : 'Priority MCP server running on stdio',
+  );
 } else {
   try {
-    const runtime = await startHttpServer(config, logger);
-    close = runtime.close;
+    const runtime = await startHttpServer(config, logger, { authz: authzStore });
+    close = async () => {
+      await runtime.close();
+      authzStore?.close();
+    };
   } catch {
+    authzStore?.close();
     logger.error('HTTP startup failed. Check bind address, port and bearer token configuration.');
     process.exit(1);
   }

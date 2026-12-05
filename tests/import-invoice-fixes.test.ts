@@ -23,6 +23,7 @@ const base = {
   priorityCompany: 'demo',
   priorityPat: 'x',
   priorityReadOnly: false,
+  priorityAttachmentDir: tmpdir(),
   cacheTtlSeconds: 60,
   rateLimitPerMinute: 10000,
   requestTimeoutMs: 500,

@@ -29,6 +29,7 @@
   <a href="#setup-recipes">Setup Recipes</a> &bull;
   <a href="#configuration">Configuration</a> &bull;
   <a href="#tools">Tools</a> &bull;
+  <a href="#permissions">Permissions</a> &bull;
   <a href="#deployment">Deployment</a> &bull;
   <a href="#priority-setup">Priority Setup</a>
 </p>
@@ -412,6 +413,10 @@ All configuration is via environment variables. Validated on startup — the ser
 | `LOG_LEVEL` | No | `info` | `trace` / `debug` / `info` / `warn` / `error` |
 | `MCP_TRANSPORT` | No | `stdio` | `stdio` (local) or `http` (remote) |
 | `MCP_HTTP_PORT` | No | `3000` | HTTP port when transport is `http` |
+| `PRIORITY_AUTHZ` | No | off | `on` enables per-user HTTP tokens and server-side permissions. See [Permissions](#permissions) |
+| `PRIORITY_AUTHZ_DB` | No | `data/authz.sqlite` | SQLite file shared with the admin UI (only read when authz is on) |
+| `PRIORITY_AUTHZ_STDIO_USER` | When authz + stdio | — | Enabled username the local stdio process acts as |
+| `PRIORITY_ATTACHMENT_DIR` | No | unset | Absolute directory `localPath` may read. Unset disables `localPath` |
 
 ¹ Provide **either** `PRIORITY_SERVICE_ROOT` **or** (`PRIORITY_API_URL` + `PRIORITY_COMPANY`).
 
@@ -430,7 +435,9 @@ sent as `X-App-Id` / `X-App-Key` headers when present.
 > ⚠️ **Security:** REST API requests are **not** subject to the in-app data-privilege
 > restrictions a user has in the Priority UI. The API user is as powerful as its license +
 > the forms exposed under *Limited Access/API Forms* allow. Scope the API user tightly and
-> use `PRIORITY_READ_ONLY` / the allow/block lists.
+> use `PRIORITY_READ_ONLY` / the allow/block lists. For more than one person on HTTP,
+> turn on [permissions](#permissions) so each caller has their own token. The Priority
+> API user stays in this environment and is not given to clients.
 
 ---
 
@@ -840,7 +847,34 @@ Independent safety layers protect every write:
 - **Approval codes for what cannot be undone** — the four irreversible import-file steps need the
   single-use code of their own preview; see [Import files, end to end](#import-files-end-to-end).
 - **Tool allowlist/blocklist** — `PRIORITY_ALLOWED_TOOLS` / `PRIORITY_BLOCKED_TOOLS` control which
-  tools are registered at all.
+  tools are registered at all. That ceiling is process-wide. Per-user grants, when enabled, are
+  checked after it and default to deny.
+
+---
+
+## Permissions
+
+Optional, for an on-prem server used by more than one person. Set `PRIORITY_AUTHZ=on`. HTTP
+clients send `Authorization: Bearer` with a per-user token (hashed at rest, revocable, optional
+expiry). The Priority username and password stay in the server environment. Each tool call is
+allowed or denied before Priority is contacted: by tool, by access level (`read`, `write`,
+`irreversible`, `accounting`, `import`), and by entity for the generic OData tools so
+`priority_query` cannot bypass a tool the user was not given. Field patterns such as
+`sensitive-cost-price` hide price and cost values. `tools/list` shows only the tools that user
+can call. An append-only audit log records who called what.
+
+stdio keeps working as one configured user (`PRIORITY_AUTHZ_STDIO_USER`). `PRIORITY_READ_ONLY`,
+dry-run, and approval codes still apply after a grant.
+
+The admin UI is a separate process:
+
+```bash
+npm run admin:setup   # first admin; prints a generated password once
+npm run admin:start   # http://127.0.0.1:8787
+```
+
+Setup for a Linux systemd pair and a Windows office server, plus the permission rules, is in
+[docs/permissions.md](docs/permissions.md).
 
 ---
 

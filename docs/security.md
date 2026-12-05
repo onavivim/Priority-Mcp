@@ -6,6 +6,12 @@ Use `PRIORITY_PAT` for token authentication, or a classic username/password pair
 
 Tool allowlists and blocklists can be combined; **block wins**. An unmatched allowlist produces an empty, functioning `tools/list`. This is tool routing policy, not form-level authorization: if `priority_query`, generic writes or schema resources remain available, they still permit their documented form access. Use Priority permissions for ERP access boundaries.
 
+## Multi-user permissions
+
+`PRIORITY_AUTHZ=on` rejects HTTP calls that do not carry a valid per-user token. Tokens are stored as SHA-256, can expire, and can be revoked. Grants default to deny and are checked again on every tool, resource, and prompt, including generic OData tools that take a form name. The Priority API credential is not returned on `priority://user/profile` or `priority://company/info`. The admin UI on port 8787 has its own scrypt login, session cookie, and CSRF check. Details and the office-LAN setup are in [permissions.md](permissions.md). `MCP_HTTP_AUTH_TOKEN` remains the single shared bearer when permissions are off.
+
+`priority_upload_attachment` `localPath` reads a file only from `PRIORITY_ATTACHMENT_DIR` (absolute, realpath must stay inside). Unset means `localPath` is disabled. Print downloads use the same host pin as Web SDK netfiles: Priority host, HTTPS (loopback HTTP only), `redirect: 'error'`. Logs redact `priorityAppKey` / `X-App-Key` as well as the PAT and password. `npm ci` in the release workflow passes `--ignore-scripts`.
+
 ## HTTP
 
 The default host is `127.0.0.1`. A non-loopback bind requires `MCP_HTTP_AUTH_TOKEN`; every `/mcp` call checks the bearer token and browser Origin allowlist. Host binding inside a container stays loopback unless explicitly configured. Use TLS/authenticated ingress for remote use. `/health` is local process liveness, not tenant connectivity or financial correctness.

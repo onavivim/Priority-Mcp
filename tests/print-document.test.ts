@@ -88,7 +88,7 @@ function sessionFrom(fake: ReturnType<typeof scripted>): WebSdkSession {
     reset: vi.fn(),
     describe: () => ({ company: 'demo' }),
     sdk: { procStart: fake.procStart, login: vi.fn(), formStart: vi.fn() },
-    loginConfig: { password: 'PAT' },
+    loginConfig: { password: 'PAT', url: 'https://files.example/wcf/service.svc' },
   } as unknown as WebSdkSession;
 }
 
@@ -553,11 +553,33 @@ describe('printDocument procedure', () => {
       expect(fileCookie).toHaveBeenCalledWith('https://files.example/netfiles/order.pdf');
       expect(fetchMock).toHaveBeenCalledWith(
         'https://files.example/netfiles/order.pdf',
-        expect.objectContaining({ headers: { Cookie: 'PriUserV2=abc' } }),
+        expect.objectContaining({
+          headers: { Cookie: 'PriUserV2=abc' },
+          redirect: 'error',
+        }),
       );
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('refuses a print file on a different host before downloading it', async () => {
+    const fetchFile = vi.fn(async () => ({ bytes: PDF, contentType: 'application/pdf' }));
+    const steps = orderSteps().map((step) =>
+      step.type === 'displayUrl'
+        ? { type: 'displayUrl', Urls: [{ url: 'https://evil.example/netfiles/order.pdf' }] }
+        : step,
+    );
+    const fake = scripted(steps);
+    const { client } = clientReturning([[{ ORDNAME: 'SO99322382' }], [{ ORDNAME: 'SO99322382' }]]);
+    const outcome = await printDocument(
+      client,
+      { form: 'ORDERS', key: 'SO99322382' },
+      { session: () => sessionFrom(fake), fetchFile },
+    );
+    expect(fetchFile).not.toHaveBeenCalled();
+    expect(outcome).toMatchObject({ status: 'failed', reason: 'download-failed' });
+    expect((outcome as { detail?: string }).detail).toContain('evil.example');
   });
 
   it('says how to install Chrome when HTML comes back and conversion is unavailable', async () => {
