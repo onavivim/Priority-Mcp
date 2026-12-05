@@ -88,6 +88,8 @@ const ROLE_NAME = /^[\p{Script=Hebrew}A-Za-z0-9][\p{Script=Hebrew}A-Za-z0-9 _-]{
 const BIDI_OR_INVISIBLE = /[\u202A-\u202E\u2066-\u2069\u200B-\u200F\uFEFF]/u;
 const LOGIN_WINDOW_MS = 15 * 60_000;
 const ACCOUNT_SLOW_MS = 1000;
+/** Positive audit retention cannot be shorter than this. Matches PRIORITY_AUDIT_RETAIN_DAYS. */
+const MIN_AUDIT_RETAIN_MS = 7 * 24 * 60 * 60 * 1000;
 
 function requireLabel(value: string, kind: 'Role name' | 'Display name'): string {
   const trimmed = value.normalize('NFC').trim();
@@ -307,13 +309,15 @@ export class AuthzStore {
       DROP TRIGGER IF EXISTS audit_retention_cutoff;
       CREATE TRIGGER audit_retention_cutoff BEFORE UPDATE ON audit_retention
         WHEN NOT (
-          (NEW.retain_ms <= 0 AND NEW.cutoff_ms = 0)
+          (OLD.retain_ms <= 0 AND NEW.retain_ms <= 0 AND NEW.cutoff_ms = 0)
           OR (
-            NEW.retain_ms >= OLD.retain_ms
-            AND NEW.retain_ms > 0
+            NEW.retain_ms >= CASE
+              WHEN OLD.retain_ms > 0 THEN OLD.retain_ms
+              ELSE ${MIN_AUDIT_RETAIN_MS}
+            END
             AND NEW.cutoff_ms >= OLD.cutoff_ms
             AND NEW.cutoff_ms <= (
-              CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) - OLD.retain_ms + 2000
+              CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) - NEW.retain_ms + 2000
             )
           )
         )

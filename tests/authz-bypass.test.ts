@@ -275,7 +275,10 @@ describe('admin login backoff', () => {
 
   it('forgets failing sources and failure counts after the window', async () => {
     let now = 1_700_000_000_000;
-    const store = new AuthzStore(':memory:', () => now, { ipBackoffMs: 60_000 });
+    const store = new AuthzStore(':memory:', () => now, {
+      ipBackoffMs: 60_000,
+      accountBackoffMs: 5,
+    });
     const password = 'correct-horse-battery';
     store.upsertAdmin('admin', await hashPassword(password));
     const auth = new AdminAuth(store);
@@ -315,7 +318,7 @@ describe('audit retention clock', () => {
 
   it('keeps the new event when a row is on the retention line', () => {
     const now = 1_700_000_000_000;
-    const retainMs = 60_000;
+    const retainMs = 7 * 24 * 60 * 60 * 1000;
     const store = new AuthzStore(':memory:', () => now, { retainMs, auditPerMinute: 100 });
     const plant = store.db.prepare(
       `INSERT INTO audit_log
@@ -358,7 +361,7 @@ describe('audit retention clock', () => {
 
   it('refuses a retention cutoff that moves backward or into the future', () => {
     const store = new AuthzStore(':memory:', () => Date.now(), {
-      retainMs: 60_000,
+      retainMs: 7 * 24 * 60 * 60 * 1000,
       auditPerMinute: 100,
     });
     store.audit(entry);
@@ -371,6 +374,32 @@ describe('audit retention clock', () => {
       store.db.prepare('UPDATE audit_retention SET cutoff_ms=? WHERE id=1').run(1),
     ).toThrow(/cutoff/);
     expect(() => store.db.exec('DELETE FROM audit_log')).toThrow(/append-only/);
+    store.close();
+  });
+
+  it('rejects zeroing retention and then raising the cutoff to wipe the log', () => {
+    const store = new AuthzStore(':memory:', () => Date.now(), {
+      retainMs: 7 * 24 * 60 * 60 * 1000,
+      auditPerMinute: 100,
+    });
+    store.audit(entry);
+    expect(() =>
+      store.db.exec('UPDATE audit_retention SET retain_ms=0, cutoff_ms=0 WHERE id=1'),
+    ).toThrow(/cutoff/);
+    expect(() =>
+      store.db
+        .prepare('UPDATE audit_retention SET retain_ms=1, cutoff_ms=? WHERE id=1')
+        .run(Date.now() + 1500),
+    ).toThrow(/cutoff/);
+    expect(() => store.db.exec('DELETE FROM audit_log')).toThrow(/append-only/);
+    expect(store.listAudit({ name: 'priority_healthcheck' })).toHaveLength(1);
+    const policy = store.db
+      .prepare('SELECT retain_ms, cutoff_ms FROM audit_retention WHERE id=1')
+      .get() as { retain_ms: number; cutoff_ms: number };
+    expect(Number(policy.retain_ms)).toBe(7 * 24 * 60 * 60 * 1000);
+    expect(Number(policy.cutoff_ms)).toBeLessThanOrEqual(
+      Date.now() - 7 * 24 * 60 * 60 * 1000 + 2000,
+    );
     store.close();
   });
 });
