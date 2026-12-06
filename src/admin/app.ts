@@ -5,9 +5,11 @@ import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { knownFields, knownForms } from '../authz/entities.js';
 import { ipInNetwork, isIpAddress } from '../authz/ip.js';
 import { hashPassword } from '../authz/password.js';
-import type { AdminSession, AuthzStore } from '../authz/store.js';
+import type { AdminSession, AuthzStore, UserRecord } from '../authz/store.js';
 import { AuthzError } from '../authz/types.js';
 import { AdminAuth, equalSecret } from './auth.js';
+import { clientScript } from './client.js';
+import { describeOutcome, starterById } from './copy.js';
 import { fetchFieldNames } from './metadata.js';
 import { styles } from './styles.js';
 import * as views from './views.js';
@@ -33,22 +35,9 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
   app.onError((error, c) => {
     if (error instanceof AuthzError) {
       const session = c.get('session');
-      if (session && c.req.path.startsWith('/users/')) {
-        return c.html(
-          views.page(
-            'Error',
-            `<main class="login"><p class="error">${views.esc(error.message)}</p><p><a href="${views.esc(c.req.path)}">Back</a></p></main>`,
-          ),
-          error.status,
-        );
-      }
-      return c.html(
-        views.page(
-          'Error',
-          `<main class="login"><p class="error">${views.esc(error.message)}</p><p><a href="/">Back</a></p></main>`,
-        ),
-        error.status,
-      );
+      const back =
+        session && c.req.path.startsWith('/users/') ? c.req.path.split('?')[0] || '/users' : '/';
+      return c.html(views.errorPage(error.message, back), error.status);
     }
     console.error('Admin request failed');
     return c.text('Internal error', 500);
@@ -57,7 +46,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
   app.use('*', async (c, next) => {
     c.header(
       'Content-Security-Policy',
-      "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+      "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     );
     c.header('X-Content-Type-Options', 'nosniff');
     c.header('X-Frame-Options', 'DENY');
@@ -106,6 +95,9 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
   app.get('/assets/app.css', (c) =>
     c.body(styles, 200, { 'Content-Type': 'text/css; charset=utf-8' }),
   );
+  app.get('/assets/app.js', (c) =>
+    c.body(clientScript, 200, { 'Content-Type': 'application/javascript; charset=utf-8' }),
+  );
   app.get('/favicon.ico', (c) => c.body(null, 204));
   app.get('/health', (c) => c.json({ status: 'ok', service: 'priority-mcp-admin' }));
 
@@ -143,7 +135,12 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
   });
 
   app.use('*', async (c, next) => {
-    if (c.req.path === '/login' || c.req.path === '/health' || c.req.path === '/assets/app.css') {
+    if (
+      c.req.path === '/login' ||
+      c.req.path === '/health' ||
+      c.req.path === '/assets/app.css' ||
+      c.req.path === '/assets/app.js'
+    ) {
       await next();
       return;
     }
@@ -171,40 +168,44 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
 
   app.get('/users', (c) => {
     const session = required(c);
-    return c.html(views.usersPage(session, store.listUsers(), c.req.query('notice')));
+    return c.html(
+      views.usersPage(session, store.listUsers(), roleNamesByUser(store), c.req.query('notice')),
+    );
   });
   app.post('/users', async (c) => {
     const session = required(c);
     const form = c.get('form');
     const isAdmin = form.isAdmin === '1';
-    const passwordHash = form.password ? await hashPassword(form.password) : null;
-    const user = store.createUser({
-      username: form.username ?? '',
-      displayName: form.displayName ?? '',
-      isAdmin,
-      passwordHash,
-    });
-    record(store, session, 'user_created', { username: user.username, isAdmin });
-    return c.redirect(`/users/${user.id}?notice=user-created`, 303);
+    try {
+      const passwordHash = form.password ? await hashPassword(form.password) : null;
+      const user = store.createUser({
+        username: form.username ?? '',
+        displayName: form.displayName ?? '',
+        isAdmin,
+        passwordHash,
+      });
+      record(store, session, 'user_created', { username: user.username, isAdmin });
+      return c.redirect(`/users/${user.id}?notice=user-created`, 303);
+    } catch (error) {
+      if (!(error instanceof AuthzError)) throw error;
+      return c.html(
+        views.usersPage(
+          session,
+          store.listUsers(),
+          roleNamesByUser(store),
+          undefined,
+          error.message,
+        ),
+        error.status,
+      );
+    }
   });
 
   app.get('/users/:id', async (c) => {
     const session = required(c);
     const user = store.userById(c.req.param('id'));
     if (!user) throw new AuthzError(404, 'User not found.');
-    return c.html(
-      views.userPage(
-        session,
-        user,
-        store.rolesForUser(user.id),
-        store.listRoles(),
-        store.permissionsFor('user', user.id),
-        store.listTokens(user.id),
-        await pickerFor(c.req.query('fieldsFor')),
-        undefined,
-        c.req.query('notice'),
-      ),
-    );
+    return c.html(await showUser(store, session, user, c));
   });
   app.post('/users/:id/state', (c) => {
     const session = required(c);
@@ -237,23 +238,21 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     });
     return c.redirect(`/users/${id}?notice=saved`, 303);
   });
-  app.post('/users/:id/permissions', (c) => {
+  app.post('/users/:id/permissions', async (c) => {
     const session = required(c);
     const id = c.req.param('id');
-    const form = c.get('form');
-    store.grant({
-      subjectType: 'user',
-      subjectId: id,
-      effect: form.effect === 'deny' ? 'deny' : 'allow',
-      scope: scopeOf(form.scope),
-      value: form.value ?? '',
-    });
-    record(store, session, 'permission_granted', {
-      subject: id,
-      scope: form.scope,
-      value: form.value,
-    });
-    return c.redirect(`/users/${id}?notice=saved`, 303);
+    const user = store.userById(id);
+    if (!user) throw new AuthzError(404, 'User not found.');
+    try {
+      const noticeName = saveGrant(store, session, 'user', id, c.get('form'));
+      return c.redirect(`/users/${id}?notice=${noticeName}`, 303);
+    } catch (error) {
+      if (!(error instanceof AuthzError)) throw error;
+      return c.html(
+        await showUser(store, session, user, c, undefined, error.message),
+        error.status,
+      );
+    }
   });
   app.post('/users/:id/tokens', async (c) => {
     const session = required(c);
@@ -273,24 +272,22 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
       }
       expiresAt = Date.now() + count * 24 * 60 * 60 * 1000;
     }
-    const issued = store.issueToken(id, form.label ?? '', expiresAt);
+    let issued: ReturnType<AuthzStore['issueToken']>;
+    try {
+      issued = store.issueToken(id, form.label ?? '', expiresAt);
+    } catch (error) {
+      if (!(error instanceof AuthzError)) throw error;
+      return c.html(
+        await showUser(store, session, user, c, undefined, error.message),
+        error.status,
+      );
+    }
     record(store, session, 'token_issued', {
       userId: id,
       tokenId: issued.id,
       prefix: issued.prefix,
     });
-    return c.html(
-      views.userPage(
-        session,
-        user,
-        store.rolesForUser(user.id),
-        store.listRoles(),
-        store.permissionsFor('user', user.id),
-        store.listTokens(user.id),
-        await pickerFor(undefined),
-        issued.token,
-      ),
-    );
+    return c.html(await showUser(store, session, user, c, issued.token));
   });
 
   app.post('/tokens/:id/revoke', (c) => {
@@ -320,46 +317,43 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
 
   app.get('/roles', (c) => {
     const session = required(c);
-    return c.html(views.rolesPage(session, store.listRoles(), c.req.query('notice')));
+    return c.html(
+      views.rolesPage(session, store.listRoles(), roleSummaries(store), c.req.query('notice')),
+    );
   });
   app.post('/roles', (c) => {
     const session = required(c);
     const form = c.get('form');
-    const role = store.createRole(form.name ?? '', form.description ?? '');
-    record(store, session, 'role_created', { roleId: role.id, name: role.name });
-    return c.redirect(`/roles/${role.id}?notice=created`, 303);
+    try {
+      const role = store.createRole(form.name ?? '', form.description ?? '');
+      record(store, session, 'role_created', { roleId: role.id, name: role.name });
+      return c.redirect(`/roles/${role.id}?notice=created`, 303);
+    } catch (error) {
+      if (!(error instanceof AuthzError)) throw error;
+      return c.html(
+        views.rolesPage(session, store.listRoles(), roleSummaries(store), undefined, error.message),
+        error.status,
+      );
+    }
   });
   app.get('/roles/:id', async (c) => {
     const session = required(c);
     const role = store.roleById(c.req.param('id'));
     if (!role) throw new AuthzError(404, 'Role not found.');
-    return c.html(
-      views.rolePage(
-        session,
-        role,
-        store.permissionsFor('role', role.id),
-        await pickerFor(c.req.query('fieldsFor')),
-        c.req.query('notice'),
-      ),
-    );
+    return c.html(await showRole(store, session, role, c));
   });
-  app.post('/roles/:id/permissions', (c) => {
+  app.post('/roles/:id/permissions', async (c) => {
     const session = required(c);
     const id = c.req.param('id');
-    const form = c.get('form');
-    store.grant({
-      subjectType: 'role',
-      subjectId: id,
-      effect: form.effect === 'deny' ? 'deny' : 'allow',
-      scope: scopeOf(form.scope),
-      value: form.value ?? '',
-    });
-    record(store, session, 'permission_granted', {
-      roleId: id,
-      scope: form.scope,
-      value: form.value,
-    });
-    return c.redirect(`/roles/${id}?notice=saved`, 303);
+    const role = store.roleById(id);
+    if (!role) throw new AuthzError(404, 'Role not found.');
+    try {
+      const noticeName = saveGrant(store, session, 'role', id, c.get('form'));
+      return c.redirect(`/roles/${id}?notice=${noticeName}`, 303);
+    } catch (error) {
+      if (!(error instanceof AuthzError)) throw error;
+      return c.html(await showRole(store, session, role, c, error.message), error.status);
+    }
   });
 
   app.get('/audit', (c) => {
@@ -383,38 +377,172 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
   return app;
 }
 
-async function pickerFor(fieldsFor: string | undefined): Promise<views.GrantPicker> {
+async function pickerFor(
+  fieldsFor: string | undefined,
+  kind?: string,
+  query?: string,
+): Promise<views.GrantPicker> {
   const forms = knownForms();
+  const base = {
+    forms,
+    kind: kind ?? '',
+    query: (query ?? '').slice(0, 40),
+  };
   const screen = fieldsFor?.trim().toUpperCase() ?? '';
-  if (!screen) return { forms, fields: knownFields() };
+  if (!screen) return { ...base, fields: knownFields() };
   if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(screen)) {
     return {
-      forms,
+      ...base,
       fields: knownFields(),
       fieldsFor: screen,
-      fieldNote: 'Form name is not valid.',
+      fieldNote:
+        'That form code is not valid. Use letters, digits, and underscores, for example LOGPART.',
     };
   }
   try {
     const live = await fetchFieldNames(screen);
     const fields = [...new Set([...knownFields(screen), ...live])].sort();
     return {
-      forms,
+      ...base,
       fields,
       fieldsFor: screen,
       fieldNote:
         live.length > 0
-          ? `Loaded ${live.length} fields for ${screen} from Priority metadata.`
-          : `No metadata fields for ${screen}. Showing names this server already knows.`,
+          ? `Loaded ${live.length} columns for ${screen} from Priority.`
+          : `No columns came back for ${screen}. Showing names this server already knows.`,
     };
   } catch (error) {
     return {
-      forms,
+      ...base,
       fields: knownFields(screen),
       fieldsFor: screen,
-      fieldNote: error instanceof Error ? error.message : 'Field lookup failed.',
+      fieldNote: error instanceof Error ? error.message : 'Column lookup failed.',
     };
   }
+}
+
+function roleNamesByUser(store: AuthzStore): Record<string, string[]> {
+  return Object.fromEntries(
+    store
+      .listUsers()
+      .map((user) => [user.id, store.rolesForUser(user.id).map((role) => role.name)]),
+  );
+}
+
+function roleSummaries(store: AuthzStore): Record<string, string> {
+  return Object.fromEntries(
+    store
+      .listRoles()
+      .map((role) => [role.id, describeOutcome(store.permissionsFor('role', role.id)).headline]),
+  );
+}
+
+type QueryContext = {
+  req: { query: (name: string) => string | undefined };
+};
+
+async function showUser(
+  store: AuthzStore,
+  session: AdminSession,
+  user: UserRecord,
+  c: QueryContext,
+  issuedToken?: string,
+  error?: string,
+) {
+  const roles = store.rolesForUser(user.id);
+  return views.userPage(
+    session,
+    user,
+    roles,
+    store.listRoles(),
+    store.permissionsFor('user', user.id),
+    store.listTokens(user.id),
+    await pickerFor(c.req.query('fieldsFor'), c.req.query('kind'), c.req.query('q')),
+    roles.flatMap((role) => store.permissionsFor('role', role.id)),
+    issuedToken,
+    issuedToken ? undefined : c.req.query('notice'),
+    error,
+    confirmFrom(c),
+  );
+}
+
+async function showRole(
+  store: AuthzStore,
+  session: AdminSession,
+  role: { id: string; name: string; description: string },
+  c: QueryContext,
+  error?: string,
+) {
+  return views.rolePage(
+    session,
+    role,
+    store.permissionsFor('role', role.id),
+    await pickerFor(c.req.query('fieldsFor'), c.req.query('kind'), c.req.query('q')),
+    error ? undefined : c.req.query('notice'),
+    error,
+    confirmFrom(c),
+  );
+}
+
+function confirmFrom(c: QueryContext): views.ConfirmRequest | undefined {
+  const kind = c.req.query('confirm') ?? '';
+  const id = (c.req.query('id') ?? '').slice(0, 80);
+  if (!/^[a-z-]{1,32}$/.test(kind)) return undefined;
+  if (id && !/^[A-Za-z0-9_-]{1,80}$/.test(id)) return undefined;
+  return { kind, id };
+}
+
+function saveGrant(
+  store: AuthzStore,
+  session: AdminSession,
+  subjectType: 'user' | 'role',
+  subjectId: string,
+  form: Record<string, string>,
+): 'saved' | 'starter' {
+  if (form.starter) {
+    const pack = starterById(form.starter);
+    if (!pack) throw new AuthzError(400, 'That setup is not available.');
+    const added: Array<{ scope: string; value: string }> = [];
+    store.transaction(() => {
+      for (const grant of pack.grants) {
+        try {
+          store.grant({
+            subjectType,
+            subjectId,
+            effect: grant.effect,
+            scope: grant.scope,
+            value: grant.value,
+          });
+          added.push({ scope: grant.scope, value: grant.value });
+        } catch (error) {
+          if (error instanceof AuthzError && error.status === 409) continue;
+          throw error;
+        }
+      }
+    });
+    for (const grant of added) {
+      record(store, session, 'permission_granted', {
+        ...(subjectType === 'role' ? { roleId: subjectId } : { subject: subjectId }),
+        scope: grant.scope,
+        value: grant.value,
+        starter: pack.id,
+      });
+    }
+    return 'starter';
+  }
+  store.grant({
+    subjectType,
+    subjectId,
+    effect: form.effect === 'deny' ? 'deny' : 'allow',
+    scope: scopeOf(form.scope),
+    value: form.value ?? '',
+  });
+  record(store, session, 'permission_granted', {
+    ...(subjectType === 'role' ? { roleId: subjectId } : { subject: subjectId }),
+    scope: form.scope,
+    value: form.value,
+  });
+  return 'saved';
 }
 
 /**
