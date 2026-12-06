@@ -1,4 +1,5 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { type SessionAuth, installAuthzListFilters, withAuthzCallbacks } from './authz/surface.js';
 import { PriorityClient } from './client/priority-client.js';
 import type { Config } from './config.js';
 import { packageVersion } from './lib/connection-info.js';
@@ -11,6 +12,7 @@ export function createServer(
   config: Config,
   logger: Logger,
   sharedClient?: PriorityClient,
+  auth?: SessionAuth,
 ): McpServer {
   const server = new McpServer({
     name: 'priority-mcp-server',
@@ -44,9 +46,11 @@ export function createServer(
     };
   }
 
-  registerAllTools(server, client, config);
-  registerAllResources(server, client, config);
-  registerAllPrompts(server);
+  const surface = auth ? withAuthzCallbacks(server, auth) : server;
+  registerAllTools(server, client, config, auth);
+  registerAllResources(surface, client, config);
+  registerAllPrompts(surface);
+  if (auth) installAuthzListFilters(server, auth);
 
   logger.info(
     config.priorityDemo

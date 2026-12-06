@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Add an optional multi-user permissions layer for on-prem HTTP: per-user bearer tokens (hashed at rest, revocable, optional expiry), default-deny roles and per-user overrides (tool, access level, Priority entity, field hiding), a live tools/list filter, and an append-only audit log. The Priority API user stays server-side. stdio uses `PRIORITY_AUTHZ_STDIO_USER`. A separate admin UI (`npm run admin:setup` / `npm run admin:start`, port 8787) manages users, tokens, roles, and the audit log in SQLite. See [docs/permissions.md](docs/permissions.md). `PRIORITY_READ_ONLY`, dry-run, and approval codes still apply after a grant.
+- `priority_upload_attachment` `localPath` is disabled unless `PRIORITY_ATTACHMENT_DIR` is set, and the file must stay inside that directory.
+- `priority_print_document` downloads are pinned to the Priority host, require HTTPS (loopback HTTP only), and do not follow redirects.
+- Logs redact `priorityAppKey` / `PRIORITY_APP_KEY` / `X-App-Key` along with the PAT and password.
+- The release workflow installs with `npm ci --ignore-scripts`.
+- Override `cross-spawn` to 7.1.2. The MCP SDK pulled 7.0.6, which Node 24 `npm audit` rejects.
+- Screen grants apply to every tool that reads or writes Priority, including dedicated tools and the subforms they expand. A tool with no declared screen is denied. Field rules can be global or `FORM.FIELD`. Hidden fields are stripped from nested results and cannot be filtered, sorted, selected, or written.
+- Raw OData is decoded and parsed before authorization. Encoded screen or field names, nested `$expand`, and unparseable queries are denied, and the query sent to Priority is rebuilt. Print and PDF tools need an explicit print grant when a field on that screen is hidden. Admin sign-in uses per-account and per-IP backoff instead of a hard lock. MCP calls and audit writes are rate limited, and the audit log has size and retention caps while staying append-only.
+- Hidden Priority fields are removed from client responses before a curated tool renames them (`AGENTNAME` no longer leaks as `salesRep`). Role and display names may use letters from any language. The admin UI is proxied on its own host or port, not under `/admin`.
+- Nested `$expand`, `expand()`, and navigation inside filters are authorized. Rebuilt OData values are encoded, and a path key is kept. Audit overflow is counted instead of dropped. Retention deletes only aged rows. `X-Forwarded-For` is used only from `PRIORITY_ADMIN_TRUSTED_PROXY`.
+- Admin sign-in checks the backoff before the password. A correct password does not skip the wait. An IPv6 /64 is one sign-in source for that backoff. `npm run admin:unlock -- <username>` runs the built `dist/admin/unlock.js` and clears it; run `npm run build` first. A tool allow no longer overrides the access level: a grant that allowed a tool without the matching access level (`read`, `write`, `irreversible`, `accounting`, or `import`) no longer grants that tool, so those users lose access until the access level is granted too. `PRIORITY_AUDIT_RETAIN_DAYS=0` keeps the log forever. Role names are Hebrew or unaccented Latin; accented letters such as é are rejected.
+
 ## [0.3.0] - 2026-11-29
 
 - Add offline `--demo` / `PRIORITY_DEMO=1` in-memory Priority ERP sandbox (`Horizon Distribution Ltd.`, company `democo`) so anyone can evaluate all 128 tools, AR collections, 12-step bonded import files, dry-run previews, and approval codes with zero Priority credentials (`npm run demo` / `npm run inspect:demo`).

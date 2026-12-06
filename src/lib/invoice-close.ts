@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { guardSdkRecord } from '../authz/field-guard.js';
 import type { PriorityClient } from '../client/priority-client.js';
 import {
   type WebSdkForm,
@@ -521,10 +522,13 @@ async function readJournal(
 
 // ------------------------------------------------------------------ SDK --------
 
-function numericRows(bag: Record<string, WebSdkRow> | undefined): Array<[number, WebSdkRow]> {
+function numericRows(
+  bag: Record<string, WebSdkRow> | undefined,
+  entity?: string,
+): Array<[number, WebSdkRow]> {
   return Object.entries(bag ?? {})
     .filter(([k]) => /^\d+$/.test(k))
-    .map(([k, v]) => [Number(k), v] as [number, WebSdkRow]);
+    .map(([k, v]) => [Number(k), guardSdkRecord(v, entity)] as [number, WebSdkRow]);
 }
 
 /**
@@ -651,7 +655,7 @@ async function locateRow(
   for (let page = 0; page < maxPages; page++) {
     const res = await withTimeout(form.getRows(fromRow), stepTimeoutMs, 'getRows');
     if (failure()) throw failure();
-    const batch = numericRows(res?.[id.form]);
+    const batch = numericRows(res?.[id.form], id.form);
     if (batch.length === 0) {
       reachedEnd = true;
       break;
@@ -683,7 +687,7 @@ async function locateRow(
   if (!reachedEnd) {
     const probe = await withTimeout(form.getRows(fromRow), stepTimeoutMs, 'getRows');
     if (failure()) throw failure();
-    const extra = numericRows(probe?.[id.form]).filter(([idx]) => !collected.has(idx));
+    const extra = numericRows(probe?.[id.form], id.form).filter(([idx]) => !collected.has(idx));
     if (extra.length > 0) {
       throw new Error(
         `SEARCH_INCOMPLETE: SDK pagination exceeded ${maxPages} pages for BOOKNUM ${id.booknum}; refusing to decide on a partial read`,

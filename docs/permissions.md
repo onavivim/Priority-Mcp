@@ -1,0 +1,209 @@
+# Multi-user permissions
+
+This server can sit on an office LAN in front of **one** Priority API user (Basic auth or a PAT). That account stays in the server's environment. People and AI clients never see it. Each of them gets their own revocable token, and the server decides what that token may do before any Priority request is sent.
+
+The permissions layer is **off** until `PRIORITY_AUTHZ=on`. Existing single-token HTTP deployments keep working with `MCP_HTTP_AUTH_TOKEN`.
+
+`PRIORITY_READ_ONLY`, tool `dryRun` / `confirm`, and approval codes are unchanged. They run **after** a grant. A user allowed to write still cannot write while the server is read-only, and an irreversible import step still needs its approval code.
+
+## What is enforced
+
+Checked on every tool call, resource read, and prompt fetch:
+
+| Scope | Values | Effect |
+| --- | --- | --- |
+| Access level | `read`, `write`, `irreversible`, `accounting`, `import` | A general reader does not get accounting or import tools. `write` does not include post, approve, close, void, delete-line, VAT export, or company costing. Those need `irreversible` as well. |
+| Tool | registered tool name | Allow one tool, or deny one tool that an access level would otherwise permit. A tool allow does not skip the entity check. |
+| Screen | `CUSTOMERS`, `PARTBALANCE_SUBFORM`, `*` | Every tool that reads or writes Priority is checked against the forms and expanded subforms it touches. `priority_list_customers` needs `CUSTOMERS`. `priority_get_stock_levels` needs `LOGPART` and `PARTBALANCE_SUBFORM`. A `LOGPART` grant cannot read customers. Generic tools also need the form named in the call, plus any `$expand` or deep-insert subform. A tool with no declared screen is denied. |
+| Field | `*PRICE`, `LOGPART.PRICE`, `sensitive-cost-price` | Hidden on the Priority response before a tool renames the column, and again on the tool result. A hidden field cannot be filtered, sorted, selected, or written, including through a renamed argument such as `salesRep` for `AGENTNAME`. `LOGPART.PRICE` hides that screen only. |
+
+Default is **deny**. A user grant replaces role grants for the same scope and value. An explicit tool deny wins over an access allow. An entity deny wins over a tool allow. `tools/list` is rebuilt from the database on each request, so a revoke hides the tool on the next list. A call is checked again even if the client still has the name.
+
+stdio is one configured person (`PRIORITY_AUTHZ_STDIO_USER`), not a login. Multi-user tokens apply to HTTP.
+
+Invalid, expired, revoked, and disabled-user tokens are rejected. The shared `MCP_HTTP_AUTH_TOKEN` is ignored while permissions are on.
+
+Screen names are decoded and canonicalized before the check. Encoded names (`%43USTOMERS`), mixed case, resource paths (`CUSTOMERS('X')/SUBFORM`), `$ref`/`$value`/`$count`, and comma-joined expands are not treated as a different screen. A name that is not a Priority form (`A`–`Z`, digits, underscore) is rejected. Raw `priority_execute_odata_query` strings are parsed (`$expand`, including nested options, `$select`, `$filter`, `$orderby`, `$apply`, `$search`) and rebuilt. A query that cannot be parsed is denied.
+
+## Shared Priority API user
+
+Every granted call still runs as the one Priority API user configured on the server (`PRIORITY_PAT` or `PRIORITY_USERNAME` / `PRIORITY_PASSWORD`). This layer does not create Priority users and cannot see Priority's own screen permissions. A bug or a missing grant here would let a caller do anything that API user can do.
+
+Give that Priority user only the forms, fields, and actions the most privileged MCP role needs. Keep it out of Priority's administrator group. Leave `PRIORITY_READ_ONLY=true` until a role actually needs writes. Treat the API password like a master key: file mode `0600`, not in git, not in the admin UI.
+
+## Print and PDF output
+
+`priority_print_document` and `priority_customer_ledger` (when it builds a PDF) do not pass through field redaction, because the document is a rendered file. If the caller has any hidden field on the forms being printed (or a global field rule), the print is denied unless the role or user has an explicit **print** grant for each of those forms, or `print` `*`. `priority_customer_ledger` with `pdf: false` stays a JSON read and is redacted as usual.
+
+## Rate limits and the audit log
+
+MCP tool calls are limited per user (default 120 per minute, `PRIORITY_AUTHZ_CALLS_PER_MINUTE`). Further calls are denied. Audit writes for a signed-in user are capped at least as high as that call cap (`PRIORITY_AUDIT_PER_MINUTE`). Login rows and rows with no user do not spend that budget; anonymous rows are capped per client address instead. Past the cap, further events become one counted summary row rather than disappearing. Arguments are truncated (`PRIORITY_AUDIT_MAX_ARG_CHARS`, default 4000).
+
+The log is append-only. A row cannot be updated. A row cannot be deleted unless it is older than `PRIORITY_AUDIT_RETAIN_DAYS` (default 90). The retention cutoff only moves forward, and it cannot be set beyond now minus the retention being written. A positive retention cannot shrink or be cleared to zero through SQL, so emptying the table, or deleting a recent admin change, is rejected. Retention does not drop the newest rows just because the table is large.
+
+Admin sign-in checks the backoff before it verifies the password. A username and source that is inside its window is rejected with the same response whether or not the password is correct, so a guess cannot skip the wait. One IPv4 address does not block a different address. Addresses inside one IPv6 /64 share a backoff, so rotating within that prefix does not reset it. Failure counts reset after 15 minutes. Across that window, an account-wide cap counts distinct failing sources (one IPv4 address, or one IPv6 /64). From the eighth source, the next unknown source waits one second and then the password is checked on that same attempt. It does not answer 429 for that pause, it does not lock the account, and an address that signed in during the window is not slowed. `npm run admin:unlock -- <username>` runs `dist/admin/unlock.js` and clears that user's backoff. Build first with `npm run build`; the unlock command does not compile the project. The address is the socket peer. `X-Forwarded-For` is read only when that peer is a trusted proxy. `PRIORITY_ADMIN_TRUSTED_PROXY` is a comma-separated list of IPv4 or IPv6 addresses or CIDR prefixes. IPv4 prefixes must be /8 or longer and IPv6 prefixes /16 or longer. `::ffff:10.0.0.1` is the same address as `10.0.0.1`. A malformed or overly broad rule stops the admin process at startup. Each forwarded hop must be an IP; anything else is ignored. nginx `proxy_add_x_forwarded_for` appends, so the client is the rightmost valid hop that is not itself a trusted proxy.
+
+## Audit log
+
+Every tool call, resource read, prompt fetch, rejected HTTP bearer token, and admin change is appended to `audit_log`: who, when, name, arguments (passwords, tokens, app keys, cookies, and `pmcp_…` values removed), allow or deny, and status. Updates are rejected. Deletes are rejected unless the row is already older than the retention window above. That age check is the only exception to the append-only rule.
+
+## Admin UI
+
+A second process, its own port, its own login. Grants are stored locally. Field lookup can read Priority metadata when this process has the same Priority env vars; it never shows the API password.
+
+```sh
+npm ci --ignore-scripts
+npm run admin:setup
+npm run admin:start
+```
+
+`admin:setup` creates the first admin in `data/authz.sqlite` (mode `0600` on Linux). If `PRIORITY_ADMIN_PASSWORD` is unset it prints a generated password once. The username defaults to `admin` (`PRIORITY_ADMIN_USER`).
+
+The UI listens on `127.0.0.1:8787` unless you set `PRIORITY_ADMIN_HOST` and `PRIORITY_ADMIN_PORT`. Pages are RTL so Hebrew names and notes lay out correctly; labels are English. Sign-in uses a scrypt password, an HttpOnly cookie, CSRF, and a login rate limit. Set `PRIORITY_ADMIN_SECURE=1` when a TLS proxy terminates HTTPS in front of it.
+
+Suggested first role, "sales reader":
+
+1. Create a role and allow access `read`.
+2. Allow screen `CUSTOMERS` (and each other form or subform that role may open).
+3. Create a user, assign the role, issue a token.
+4. Point the MCP client at HTTP with `Authorization: Bearer pmcp_…`.
+
+A bookkeeping role allows `read`, `accounting`, and, only for the person who posts, `irreversible`. An import clerk allows `read`, `write`, and `import`. Closing a file also needs `irreversible`.
+
+Field hiding applies to every tool result, including nested subform rows. The Priority value is replaced before a curated tool copies it to another name, so `AGENTNAME` does not come back as `salesRep`. Deny `sensitive-cost-price` (global `*PRICE`, `*COST`, `COSTQUANT`) or one screen, such as `LOGPART.PRICE`. A hidden field cannot be filtered, sorted, selected, or written. The admin UI lists known screens and can load field names from Priority metadata when the admin process has the same Priority env vars. Display names may use letters from any language. Role names are Hebrew or unaccented Latin letters (A–Z), digits, spaces, hyphens, or underscores. Accented Latin letters, such as é, are rejected.
+
+## Run both services
+
+The MCP process and the admin UI share one SQLite file. Keep that file on a local disk, not a network share.
+
+### Linux (office server)
+
+```sh
+sudo useradd --system --create-home --home-dir /var/lib/priority-mcp priority
+sudo -u priority mkdir -p /var/lib/priority-mcp
+# copy the built app to /opt/priority-mcp and put the Priority credentials in
+# /etc/priority-mcp.env (root:priority, mode 0640). Do not commit that file.
+```
+
+`/etc/priority-mcp.env` (names only):
+
+```sh
+PRIORITY_BASE_URL=https://priority.example.invalid/odata/Priority/tabula.ini
+PRIORITY_COMPANY=demo
+PRIORITY_USERNAME=apiuser
+PRIORITY_PASSWORD=replace-me
+PRIORITY_READ_ONLY=true
+MCP_TRANSPORT=http
+# Bind to this server's LAN address. 192.168.1.10 is an example; use the address
+# of the office app server. Do not use 0.0.0.0 if the machine also has a public NIC.
+MCP_HTTP_HOST=192.168.1.10
+MCP_HTTP_PORT=3000
+PRIORITY_AUTHZ=on
+PRIORITY_AUTHZ_DB=/var/lib/priority-mcp/authz.sqlite
+PRIORITY_AUTHZ_STDIO_USER=local-agent
+PRIORITY_ADMIN_HOST=192.168.1.10
+PRIORITY_ADMIN_PORT=8787
+# Set when a TLS proxy terminates HTTPS in front of the admin UI.
+PRIORITY_ADMIN_SECURE=1
+```
+
+`/etc/systemd/system/priority-mcp.service`:
+
+```ini
+[Unit]
+Description=Priority MCP server
+After=network.target
+
+[Service]
+User=priority
+WorkingDirectory=/opt/priority-mcp
+EnvironmentFile=/etc/priority-mcp.env
+ExecStart=/usr/bin/node dist/index.js
+Restart=on-failure
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`/etc/systemd/system/priority-mcp-admin.service`:
+
+```ini
+[Unit]
+Description=Priority MCP admin UI
+After=network.target
+
+[Service]
+User=priority
+WorkingDirectory=/opt/priority-mcp
+EnvironmentFile=/etc/priority-mcp.env
+ExecStart=/usr/bin/node dist/admin/index.js
+Restart=on-failure
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Bind both processes to the server's LAN address (the example above uses `192.168.1.10`). Open TCP 3000 and 8787 only from the office subnet in the host firewall. Do not publish either port to the internet.
+
+Put TLS in front if browsers or MCP clients should use HTTPS. A reverse proxy on the same machine can listen on `192.168.1.10:443` for MCP and on `192.168.1.10:8443` for the admin UI, and forward to `127.0.0.1:3000` and `127.0.0.1:8787`. In that setup bind the two Node processes to `127.0.0.1` and set `PRIORITY_ADMIN_SECURE=1` so the admin cookie is marked Secure. The admin app serves its own site from `/` (`/login`, `/users`, `/roles`, `/audit`). It does not live under an `/admin` prefix, so the proxy must forward the whole admin host or port, not a path on the MCP site. Example Caddy snippet, still using the example LAN address:
+
+```caddy
+https://192.168.1.10 {
+  reverse_proxy 127.0.0.1:3000
+}
+
+https://192.168.1.10:8443 {
+  reverse_proxy 127.0.0.1:8787
+}
+```
+
+The admin UI always requires its own login. MCP calls always require a per-user token. The proxy does not replace either check. Open the admin UI at `https://192.168.1.10:8443/login`. If the proxy adds `X-Forwarded-For` (nginx `proxy_add_x_forwarded_for` appends the previous hop), set `PRIORITY_ADMIN_TRUSTED_PROXY` to the proxy addresses the admin process sees as the socket peer, for example `127.0.0.1` or `10.0.0.0/8`. The client is the rightmost hop that is not in that list. Otherwise the header is ignored. `PRIORITY_AUDIT_RETAIN_DAYS=0` keeps the audit log forever; a positive value below 7 is raised to 7 days.
+
+stdio on a workstation (Cursor, Claude Desktop) uses the same database only if that process can read the file. Otherwise run stdio **without** `PRIORITY_AUTHZ` for a single local operator, or set `PRIORITY_AUTHZ_STDIO_USER` to a user that already exists in a database the workstation can open.
+
+### Windows (office server)
+
+1. Install Node.js 22.13 or newer.
+2. Build: `npm ci --ignore-scripts` then `npm run build`.
+3. Put secrets in a file that is not in git, for example `C:\PriorityMCP\priority-mcp.env`, and load it with `node --env-file=C:\PriorityMCP\priority-mcp.env`.
+4. Create the admin once:
+
+```bat
+set PRIORITY_AUTHZ_DB=C:\PriorityMCP\data\authz.sqlite
+npm run admin:setup
+```
+
+5. Start the two processes (two scheduled tasks, or two services via NSSM / WinSW), both as the same Windows account that can read the env file and the SQLite file:
+
+```bat
+node --env-file=C:\PriorityMCP\priority-mcp.env dist\index.js
+node --env-file=C:\PriorityMCP\priority-mcp.env dist\admin\index.js
+```
+
+6. Bind `MCP_HTTP_HOST` and `PRIORITY_ADMIN_HOST` to the server's LAN address (example `192.168.1.10`), not to every interface. In Windows Firewall, allow inbound TCP 3000 and 8787 from the office subnet only. Prefer a TLS reverse proxy and `PRIORITY_ADMIN_SECURE=1`, as in the Linux section.
+
+`PRIORITY_ATTACHMENT_DIR`, if you use `localPath` uploads, must be an absolute directory such as `C:\PriorityMCP\inbox`. Paths outside it are rejected. Leave it unset to disable `localPath` (base64 `fileContent` still works, subject to the tool grant).
+
+## Client configuration
+
+```json
+{
+  "mcpServers": {
+    "priority": {
+      "url": "https://192.168.1.10/mcp",
+      "headers": { "Authorization": "Bearer pmcp_paste_the_issued_token" }
+    }
+  }
+}
+```
+
+`/health` stays unauthenticated and returns no business data. `/mcp` does not.
+
+## Later
+
+- TLS is left to a reverse proxy; the admin UI can mark its cookie Secure but does not terminate TLS itself.
+- Field hiding covers result values, not a guarantee that every code path omits a price from a sentence of prose.
+- `tools/list` updates on the next list request. A session created before a grant can call a newly granted tool immediately; a revoked tool fails closed on the next call.
+- The demo request portal under `src/web` is a separate SQLite database and is not the permissions admin.

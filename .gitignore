@@ -17,6 +17,13 @@ output/import-step-claims/
 output/locks/
 output/import-approvals/
 
+# Permissions database for the on-prem admin UI (never commit tokens or users).
+data/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
 # Runtime accounting state and private exports (must stay out of git).
 output/accounting/
 output/accounting-approvals/

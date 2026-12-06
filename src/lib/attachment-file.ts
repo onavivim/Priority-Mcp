@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
-import { basename, extname, isAbsolute } from 'node:path';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { basename, extname, isAbsolute, relative, sep } from 'node:path';
 
 /**
  * A local file prepared for a Priority attachment row.
@@ -80,16 +80,45 @@ function prepare(bytes: Buffer, fileName: string, suffixOverride?: string): Atta
   };
 }
 
-/** Read a file from the machine this server runs on. */
-export async function attachmentFromPath(path: string, suffix?: string): Promise<AttachmentFile> {
+/**
+ * Read a file from the machine this server runs on.
+ * Disabled unless `root` (PRIORITY_ATTACHMENT_DIR) is set. The resolved path must stay inside it.
+ */
+export async function attachmentFromPath(
+  path: string,
+  suffix?: string,
+  root?: string,
+): Promise<AttachmentFile> {
+  if (!root) {
+    throw new Error(
+      'localPath is disabled. Set PRIORITY_ATTACHMENT_DIR to an absolute directory this server may read.',
+    );
+  }
   if (!isAbsolute(path)) throw new Error('localPath must be an absolute path.');
-  const info = await stat(path).catch(() => null);
+  if (!isAbsolute(root)) throw new Error('PRIORITY_ATTACHMENT_DIR must be an absolute path.');
+  const rootReal = await realpath(root).catch(() => {
+    throw new Error('PRIORITY_ATTACHMENT_DIR is not a readable directory.');
+  });
+  const fileReal = await realpath(path).catch(() => {
+    throw new Error(`No readable file at ${path}.`);
+  });
+  if (!isInsideDirectory(rootReal, fileReal)) {
+    throw new Error('localPath is outside PRIORITY_ATTACHMENT_DIR.');
+  }
+  const info = await stat(fileReal).catch(() => null);
   if (!info?.isFile()) throw new Error(`No readable file at ${path}.`);
   if (info.size > MAX_ATTACHMENT_BYTES)
     throw new Error(
       `The file is ${info.size} bytes; the limit is ${MAX_ATTACHMENT_BYTES} (10 MB).`,
     );
-  return prepare(await readFile(path), path, suffix);
+  return prepare(await readFile(fileReal), path, suffix);
+}
+
+function isInsideDirectory(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  if (!rel || rel === '') return false;
+  if (rel.split(sep).includes('..') || isAbsolute(rel)) return false;
+  return true;
 }
 
 /** Decode base64 file content handed over in the tool call (also accepts a whole data URI). */

@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import { prepareRawOData } from '../authz/odata-query.js';
 import { toMcpError } from '../client/errors.js';
 import type { PriorityClient } from '../client/priority-client.js';
 import type { Config } from '../config.js';
@@ -228,7 +229,7 @@ Priority permission.`,
 
 ⚠️ POWER USER TOOL — use with caution. Allows running arbitrary OData queries.
 Only use this when the pre-built tools don't cover your use case.
-The entity and query string are passed directly to the Priority OData API.
+The query is parsed and rebuilt before it is sent. Encoded names, nested expands, and unknown options are rejected.
 
 Example: entity="CUSTOMERS", query="?$filter=CUSTBALANCE gt 5000&$select=CUSTNAME,CUSTDES&$top=10"`,
     {
@@ -238,11 +239,20 @@ Example: entity="CUSTOMERS", query="?$filter=CUSTBALANCE gt 5000&$select=CUSTNAM
     },
     async (params) => {
       try {
-        if (params.key) {
-          const result = await client.get(params.entity, params.key, params.query);
+        // Rebuild from the parsed query. The raw string is never forwarded.
+        const prepared = prepareRawOData(params.entity, params.query, params.key);
+        if (!prepared.ok) {
+          return textResult({
+            error: 'Query rejected',
+            reason: 'query_rejected',
+            detail: prepared.detail,
+          });
+        }
+        if (prepared.key) {
+          const result = await client.get(prepared.entity, prepared.key, prepared.query);
           return textResult(result);
         }
-        const result = await client.list(params.entity, params.query);
+        const result = await client.list(prepared.entity, prepared.query);
         return textResult({ value: result.value, count: result.value.length });
       } catch (err) {
         throw toMcpError(err);

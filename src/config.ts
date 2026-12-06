@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import {
   DEMO_BONDED_WAREHOUSE,
@@ -151,6 +152,33 @@ const configSchema = z
     mcpHttpHost: z.string().min(1).default('127.0.0.1'),
     mcpHttpAuthToken: z.string().min(1).optional(),
     mcpHttpAllowedOrigins: z.string().optional().transform(parseToolList),
+    // Multi-user permissions (HTTP). Off by default so existing single-token deployments keep working.
+    priorityAuthz: z
+      .string()
+      .optional()
+      .transform((v) => DEMO_TRUTHY.has((v ?? '').trim().toLowerCase())),
+    priorityAuthzDb: z
+      .string()
+      .optional()
+      .transform((v) => {
+        const trimmed = v?.trim();
+        return trimmed ? trimmed : undefined;
+      }),
+    priorityAuthzStdioUser: z
+      .string()
+      .optional()
+      .transform((v) => {
+        const trimmed = v?.trim();
+        return trimmed ? trimmed : undefined;
+      }),
+    // localPath uploads are refused unless this absolute directory is set.
+    priorityAttachmentDir: z
+      .string()
+      .optional()
+      .transform((v) => {
+        const trimmed = v?.trim();
+        return trimmed ? trimmed : undefined;
+      }),
   })
   .superRefine((cfg, ctx) => {
     // Need a way to build the service root.
@@ -176,6 +204,13 @@ const configSchema = z
         code: z.ZodIssueCode.custom,
         path: ['priorityPat'],
         message: 'Provide PRIORITY_PAT, or PRIORITY_USERNAME + PRIORITY_PASSWORD',
+      });
+    }
+    if (cfg.priorityAttachmentDir && !isAbsolute(cfg.priorityAttachmentDir)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['priorityAttachmentDir'],
+        message: 'PRIORITY_ATTACHMENT_DIR must be an absolute path',
       });
     }
   });
@@ -231,6 +266,10 @@ export function loadConfig(
     mcpHttpHost: env.MCP_HTTP_HOST,
     mcpHttpAuthToken: env.MCP_HTTP_AUTH_TOKEN,
     mcpHttpAllowedOrigins: env.MCP_HTTP_ALLOWED_ORIGINS,
+    priorityAuthz: env.PRIORITY_AUTHZ,
+    priorityAuthzDb: env.PRIORITY_AUTHZ_DB,
+    priorityAuthzStdioUser: env.PRIORITY_AUTHZ_STDIO_USER,
+    priorityAttachmentDir: env.PRIORITY_ATTACHMENT_DIR,
   });
 
   if (!result.success) {
@@ -261,5 +300,11 @@ export function loadConfig(
     process.exit(1);
   }
 
-  return { ...result.data, accounting };
+  return {
+    ...result.data,
+    priorityAuthzDb: result.data.priorityAuthz
+      ? (result.data.priorityAuthzDb ?? 'data/authz.sqlite')
+      : result.data.priorityAuthzDb,
+    accounting,
+  };
 }

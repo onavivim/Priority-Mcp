@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { guardSdkRecord } from '../authz/field-guard.js';
 import { ODataBuilder } from '../client/odata-builder.js';
 import type { PriorityClient } from '../client/priority-client.js';
 import { type WebSdkForm, type WebSdkSession, withTimeout } from '../client/web-sdk.js';
@@ -163,10 +164,13 @@ export function assertRange(dateFrom: string, dateTo: string): void {
   }
 }
 
-function rowsOf(page: Record<string, Record<string, Record<string, unknown>>> | undefined) {
+function rowsOf(
+  page: Record<string, Record<string, Record<string, unknown>>> | undefined,
+  entity: string,
+) {
   const byIndex = page ? (Object.values(page)[0] ?? {}) : {};
   return Object.entries(byIndex)
-    .map(([index, row]) => ({ index: Number(index), row }))
+    .map(([index, row]) => ({ index: Number(index), row: guardSdkRecord(row, entity) }))
     .filter((entry) => Number.isFinite(entry.index))
     .sort((a, b) => a.index - b.index);
 }
@@ -201,7 +205,7 @@ export async function readLedgerLines(
       timeoutMs,
       'setSearchFilter',
     );
-    const parents = rowsOf(await withTimeout(parent.getRows(1), timeoutMs, 'getRows'));
+    const parents = rowsOf(await withTimeout(parent.getRows(1), timeoutMs, 'getRows'), LEDGER_FORM);
     const matches = parents.filter((entry) => str(entry.row.ACCNAME) === account);
     if (matches.length !== 1) {
       throw new LedgerFailure(
@@ -223,7 +227,10 @@ export async function readLedgerLines(
     const lines: LedgerLine[] = [];
     let from = 1;
     for (let page = 0; page < MAX_PAGES; page++) {
-      const rows = rowsOf(await withTimeout(sub.getRows(from), timeoutMs, 'getRows'));
+      const rows = rowsOf(
+        await withTimeout(sub.getRows(from), timeoutMs, 'getRows'),
+        LEDGER_SUBFORM,
+      );
       const fresh = rows.filter((entry) => entry.index >= from);
       if (fresh.length === 0) break;
       for (const entry of fresh) lines.push(toLedgerLine(entry.row));

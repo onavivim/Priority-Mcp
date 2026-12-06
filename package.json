@@ -42,6 +42,9 @@
     "site:build": "npm run build && node scripts/build-site-data.mjs",
     "web:setup": "npm run build && node dist/web/setup.js",
     "web:start": "node dist/web/index.js",
+    "admin:setup": "npm run build && node dist/admin/setup.js",
+    "admin:start": "node dist/admin/index.js",
+    "admin:unlock": "node dist/admin/unlock.js",
     "test:web": "vitest run tests/web",
     "test:mcp": "npm run build && node scripts/smoke.mjs",
     "test": "vitest run",
@@ -71,5 +74,8 @@
     "@types/node": "^22.20.5",
     "typescript": "^5.7.0",
     "vitest": "^4.1.12"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2"
   }
 }

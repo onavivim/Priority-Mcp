@@ -1,3 +1,4 @@
+import { guardSdkRecord } from '../authz/field-guard.js';
 import {
   type WebSdkForm,
   type WebSdkProcStep,
@@ -70,10 +71,13 @@ interface OpenedForm {
   failure: () => Error | undefined;
 }
 
-function numericRows(bag: Record<string, WebSdkRow> | undefined): Array<[number, WebSdkRow]> {
+function numericRows(
+  bag: Record<string, WebSdkRow> | undefined,
+  entity?: string,
+): Array<[number, WebSdkRow]> {
   return Object.entries(bag ?? {})
     .filter(([k]) => /^\d+$/.test(k))
-    .map(([k, v]) => [Number(k), v] as [number, WebSdkRow]);
+    .map(([k, v]) => [Number(k), guardSdkRecord(v, entity)] as [number, WebSdkRow]);
 }
 
 async function openForm(
@@ -129,7 +133,7 @@ async function findRows(
   if (failure()) throw failure();
   const res = await withTimeout(form.getRows(1), stepTimeoutMs, 'getRows');
   if (failure()) throw failure();
-  return numericRows(res?.[spec.form]);
+  return numericRows(res?.[spec.form], spec.form);
 }
 
 async function closeForm(

@@ -214,8 +214,9 @@ so you can locate the file; download it from the Priority UI.`,
     `צירוף מסמך לרשומה. Attach a file to a Priority document (supplier invoice, import file, order…).
 
 THREE WAYS to give the file — exactly one:
-  • localPath — absolute path of a file ON THE MACHINE THIS SERVER RUNS ON (where a bot saved the
-    PDF). The server reads it and sends the bytes to Priority. Preferred: nothing large passes
+  • localPath — absolute path of a file ON THE MACHINE THIS SERVER RUNS ON, inside
+    PRIORITY_ATTACHMENT_DIR. Disabled until that directory is set. The server reads it and sends
+    the bytes to Priority. Preferred when the file is already on the server: nothing large passes
     through the tool call.
   • fileContent — the file as base64 (or a data URI) plus 'fileName'. For small files only; long
     base64 is easily cut off in transit, and a cut-off file is rejected.
@@ -246,7 +247,9 @@ echoed in previews or results — only its size and hash.
       localPath: z
         .string()
         .optional()
-        .describe('Absolute path of the file on the machine running this server (preferred)'),
+        .describe(
+          'Absolute path inside PRIORITY_ATTACHMENT_DIR (disabled when that directory is unset)',
+        ),
       fileContent: z
         .string()
         .optional()
@@ -294,7 +297,12 @@ echoed in previews or results — only its size and hash.
         }
         let file: AttachmentFile | undefined;
         try {
-          if (params.localPath) file = await attachmentFromPath(params.localPath, params.suffix);
+          if (params.localPath)
+            file = await attachmentFromPath(
+              params.localPath,
+              params.suffix,
+              config.priorityAttachmentDir,
+            );
           else if (params.fileContent) {
             if (!params.fileName)
               return textResult({ error: 'fileContent requires fileName (with its extension).' });

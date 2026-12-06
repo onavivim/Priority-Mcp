@@ -1,4 +1,5 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { SessionAuth } from '../authz/surface.js';
 import type { PriorityClient } from '../client/priority-client.js';
 import type { Config } from '../config.js';
 import { toolRegistry } from '../lib/tool-registry.js';
@@ -31,8 +32,13 @@ import { registerSupplierTools } from './suppliers.js';
 import { registerWarehouseTools } from './warehouses.js';
 import { registerReadWorkflowTools } from './workflows.js';
 
-export function registerAllTools(server: McpServer, client: PriorityClient, config: Config) {
-  const gated = toolRegistry(server, config, client.metrics);
+export function registerAllTools(
+  server: McpServer,
+  client: PriorityClient,
+  config: Config,
+  auth?: SessionAuth,
+) {
+  const gated = toolRegistry(server, config, client.metrics, auth);
 
   registerCapabilityTools(gated, client, config);
   registerQueryPlanningTools(gated, client);
