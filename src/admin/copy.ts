@@ -1,4 +1,7 @@
-import type { Grant } from '../authz/types.js';
+import { catalogSummary, classify, requiredLevels } from '../authz/catalog.js';
+import { toolTouch } from '../authz/entities.js';
+import { decide, entityVisible } from '../authz/evaluate.js';
+import type { Grant, Principal } from '../authz/types.js';
 
 /**
  * Presentation only. Grant checks stay in src/authz. This module turns stored
@@ -10,6 +13,8 @@ export interface Outcome {
   can: string[];
   cannot: string[];
   notes: string[];
+  /** Non-print tools `decide()` allows for this grant set (`listOnly`). */
+  allowedTools: string[];
 }
 
 export interface AccessLevelCopy {
@@ -37,21 +42,21 @@ export const ACCESS_LEVELS: readonly AccessLevelCopy[] = [
     value: 'irreversible',
     title: 'Actions that cannot be undone',
     detail:
-      'Post, approve, close, void, delete a line, export VAT, or run company-wide costing. Grant this only to people who should do those things.',
+      'Extra level for tools that post, approve, close, void, delete a line, export VAT, or run company-wide costing. Those tools also need their own operation level and every form they use. This level alone does not run them.',
     risk: true,
   },
   {
     value: 'accounting',
     title: 'Accounting tools',
     detail:
-      'Journals, bank, receipts, and VAT. Also needs Look up records. Posting still needs Actions that cannot be undone.',
+      'Extra level for accounting tools. Each tool also needs its own operation (look up, change, or actions that cannot be undone) and the forms it uses. A change tool does not also need Look up records.',
     risk: true,
   },
   {
     value: 'import',
     title: 'Import-file tools',
     detail:
-      'Bonded import files and landed cost. Also needs Look up records and Create and change records. Closing a file needs Actions that cannot be undone.',
+      'Extra level for import-file tools. Each tool also needs its own operation and the forms it uses. Closing a file also needs Actions that cannot be undone.',
     risk: true,
   },
 ];
@@ -160,7 +165,7 @@ export const STARTERS: readonly StarterPack[] = [
     id: 'warehouse-reader',
     title: 'Warehouse, look up only',
     detail:
-      'Can look up parts, stock by warehouse, and warehouses. Cannot change anything. Price and cost columns are hidden, so those forms cannot be printed.',
+      'Can look up parts, stock by warehouse, and warehouses. Cannot change anything. Price and cost columns are hidden on every form, so printing is blocked until print is allowed.',
     grants: [
       { effect: 'allow', scope: 'access', value: 'read' },
       { effect: 'allow', scope: 'entity', value: 'LOGPART' },
@@ -173,7 +178,7 @@ export const STARTERS: readonly StarterPack[] = [
     id: 'accounting-reader',
     title: 'Accounting, look up only',
     detail:
-      'Can look up customers, sales invoices, invoice lines, and balances, and can open accounting tools. Cannot post or change records. Amounts stay visible.',
+      'Looks up customers, invoices, the ledger, journals, and the accounting period. Cannot change or post. Amounts stay visible. The accounting level is paired with the forms those read tools actually use, so it is not a spare grant.',
     grants: [
       { effect: 'allow', scope: 'access', value: 'read' },
       { effect: 'allow', scope: 'access', value: 'accounting' },
@@ -181,6 +186,14 @@ export const STARTERS: readonly StarterPack[] = [
       { effect: 'allow', scope: 'entity', value: 'AINVOICES' },
       { effect: 'allow', scope: 'entity', value: 'AINVOICEITEMS_SUBFORM' },
       { effect: 'allow', scope: 'entity', value: 'OBLIGO' },
+      { effect: 'allow', scope: 'entity', value: 'ACCOUNTS' },
+      { effect: 'allow', scope: 'entity', value: 'ACCFNCITEMS2_SUBFORM' },
+      { effect: 'allow', scope: 'entity', value: 'ARFNCITEMS3_SUBFORM' },
+      { effect: 'allow', scope: 'entity', value: 'ARFNCITEMS4_SUBFORM' },
+      { effect: 'allow', scope: 'entity', value: 'FNCBAL_SUBFORM' },
+      { effect: 'allow', scope: 'entity', value: 'FNCBAL2_SUBFORM' },
+      { effect: 'allow', scope: 'entity', value: 'FNCTRANS' },
+      { effect: 'allow', scope: 'entity', value: 'ACCDATES' },
     ],
   },
   {
@@ -297,6 +310,19 @@ export function auditResult(decision: string, reason: string): string {
   return `Blocked — ${auditReason(reason)}`;
 }
 
+const PRINT_TOOLS = new Set(['priority_print_document', 'priority_customer_ledger']);
+const CATEGORY_LABEL: Record<string, string> = {
+  general: 'General tools',
+  accounting: 'Accounting tools',
+  import: 'Import-file tools',
+};
+
+/** Same call the summary uses when it says a tool can run. Print tools are checked separately. */
+export function summaryAllowsTool(grants: Grant[], name: string): boolean {
+  if (PRINT_TOOLS.has(name)) return false;
+  return decide(summaryPrincipal(grants), name, undefined, { listOnly: true }).allow;
+}
+
 export function describeOutcome(grants: Grant[]): Outcome {
   if (grants.length === 0) {
     return {
@@ -304,108 +330,114 @@ export function describeOutcome(grants: Grant[]): Outcome {
       can: [],
       cannot: ['Cannot use any tool.'],
       notes: [
-        'Add Look up records, then the forms this job needs, such as Customers or Parts / Items. Until then every tool call is refused.',
+        'Add a kind of work, then the forms that job needs, such as Customers or Parts / Items. Until then every tool call is refused.',
       ],
+      allowedTools: [],
     };
   }
 
-  const accessAllow = new Set(
-    grants
-      .filter((grant) => grant.scope === 'access' && grant.effect === 'allow')
-      .map((g) => g.value),
-  );
-  const accessDeny = new Set(
-    grants
-      .filter((grant) => grant.scope === 'access' && grant.effect === 'deny')
-      .map((g) => g.value),
-  );
-  const on = (level: string) => accessAllow.has(level) && !accessDeny.has(level);
-
-  const entityAllows = unique(
-    grants
-      .filter((grant) => grant.scope === 'entity' && grant.effect === 'allow')
-      .map((grant) => grant.value.toUpperCase()),
-  );
-  const entityDenies = unique(
-    grants
-      .filter((grant) => grant.scope === 'entity' && grant.effect === 'deny')
-      .map((grant) => grant.value.toUpperCase()),
-  );
-  const starDenied = entityDenies.includes('*');
-  const starAllowed = entityAllows.includes('*') && !starDenied;
-  const open = starAllowed
-    ? []
-    : entityAllows.filter((value) => value !== '*' && !entityDenies.includes(value) && !starDenied);
-  const closed = entityDenies.filter((value) => value !== '*');
-
-  const hides = grants.filter((grant) => grant.scope === 'field' && grant.effect === 'deny');
-  const fieldAllows = grants.filter((grant) => grant.scope === 'field' && grant.effect === 'allow');
-  const printAllows = unique(
-    grants
-      .filter((grant) => grant.scope === 'print' && grant.effect === 'allow')
-      .map((grant) => grant.value.toUpperCase()),
-  );
-  const printStar = printAllows.includes('*');
-  const toolDenies = grants.filter((grant) => grant.scope === 'tool' && grant.effect === 'deny');
-  const toolAllows = grants.filter((grant) => grant.scope === 'tool' && grant.effect === 'allow');
+  const principal = summaryPrincipal(grants);
+  const catalog = catalogSummary();
+  const allowedTools = catalog
+    .map((tool) => tool.name)
+    .filter((name) => summaryAllowsTool(grants, name))
+    .sort();
+  const allowed = new Set(allowedTools);
 
   const can: string[] = [];
   const cannot: string[] = [];
   const notes: string[] = [];
 
-  if (on('read') && on('write')) can.push('Look up, create, and change records.');
-  else if (on('read')) can.push('Look up records.');
-  else if (on('write')) can.push('Create and change records.');
-  if (!on('read') && !on('write') && !on('accounting') && !on('import') && !on('irreversible')) {
-    cannot.push('Cannot use tools yet. No kind of work is allowed.');
-  } else if (!on('read')) cannot.push('Cannot look up records.');
-  if (on('read') && !on('write')) cannot.push('Cannot create or change records.');
-  if (on('write') && !on('irreversible')) {
-    cannot.push('Cannot post, close, void, or delete a line.');
-  }
-  if (on('irreversible')) {
+  const forms = formGrants(grants);
+  if (forms.starDenied) cannot.push('Cannot open any Priority form. Every form is blocked.');
+  else if (forms.starAllowed) {
     can.push(
-      'Do actions that cannot be undone (post, approve, close, void, delete a line, export VAT, company-wide costing).',
+      forms.closed.length > 0
+        ? `Forms allowed: every form except ${sentence(forms.closed.map(formChoice))}.`
+        : 'Forms allowed: every form (*).',
     );
+  } else if (forms.open.length > 0) {
+    can.push(`Forms allowed: ${sentence(forms.open.map(formChoice))}.`);
+  }
+  const levelOpen = ACCESS_LEVELS.some((level) => accessOpen(grants, level.value));
+  if (!forms.starDenied && !forms.starAllowed && forms.open.length === 0 && levelOpen) {
+    cannot.push(
+      'Cannot open a Priority form yet, so tools that read or change Priority are refused.',
+    );
+  }
+  if (!forms.starDenied && forms.closed.length > 0) {
+    cannot.push(`Cannot open ${sentence(forms.closed.map(formChoice))}.`);
+  }
+
+  if (allowedTools.length > 0) can.push(`Can run ${allowedTools.length} tools.`);
+  for (const category of ['general', 'accounting', 'import'] as const) {
+    const label = CATEGORY_LABEL[category];
+    const inCategory = catalog.filter((tool) => tool.category === category);
+    const matched = inCategory.filter((tool) =>
+      levelsOpen(grants, requiredLevels(classify(tool.name))),
+    );
+    const running = matched.filter((tool) => allowed.has(tool.name));
+    const stalled = matched.filter((tool) => {
+      if (allowed.has(tool.name) || PRINT_TOOLS.has(tool.name)) return false;
+      return decide(principal, tool.name, undefined, { listOnly: true }).reason !== 'tool_denied';
+    });
+    if (running.length > 0) {
+      can.push(`Can run ${label}: ${sentence(running.map((tool) => tool.name))}.`);
+    }
+    if (matched.length === 0) cannot.push(`${label} are refused.`);
+    else if (running.length === 0 && stalled.length > 0) {
+      cannot.push(
+        `None of these ${label} can run yet: ${sentence(stalled.map((tool) => tool.name))}.`,
+      );
+    }
+  }
+
+  const blockedTools = catalog
+    .filter(
+      (tool) =>
+        decide(principal, tool.name, undefined, { listOnly: true }).reason === 'tool_denied',
+    )
+    .map((tool) => tool.name);
+  if (blockedTools.length > 0) {
+    cannot.push(`Blocked tools: ${sentence(blockedTools)}.`);
+  }
+
+  const missingLines = new Set<string>();
+  for (const tool of catalog) {
+    if (!levelsOpen(grants, requiredLevels(classify(tool.name)))) continue;
+    const decision = decide(principal, tool.name, undefined, { listOnly: true });
+    if (decision.reason !== 'entity_denied' || !decision.detail?.endsWith('_SUBFORM')) continue;
+    const touch = toolTouch(tool.name);
+    const siblingOpen = touch.forms.some(
+      (form) => form !== decision.detail && entityVisible(principal, form),
+    );
+    if (siblingOpen && decision.detail) missingLines.add(decision.detail);
+  }
+  if (missingLines.has('ORDERITEMS_SUBFORM')) {
+    notes.push('Order lines need ORDERITEMS_SUBFORM before a sales order can be opened.');
+  }
+  const otherLines = [...missingLines].filter((form) => form !== 'ORDERITEMS_SUBFORM').sort();
+  if (otherLines.length > 0) {
     notes.push(
-      'Actions that cannot be undone are on. Grant this only to people who should do them.',
+      `Line forms still needed before the related tools can run: ${sentence(otherLines.map(formChoice))}.`,
     );
   }
-  if (on('accounting')) can.push('Use accounting tools.');
-  if (on('import')) can.push('Use import-file tools.');
-  if ((on('accounting') || on('import')) && !on('read')) {
-    notes.push(
-      'Accounting and import tools also need Look up records, or those calls are refused.',
-    );
-  }
-  if (on('read') && !on('accounting') && !on('import')) {
-    notes.push('Accounting tools and import-file tools are not included.');
-  }
+
   for (const level of ACCESS_LEVELS) {
-    if (accessAllow.has(level.value) && accessDeny.has(level.value)) {
+    const allowedLevel = grants.some(
+      (grant) =>
+        grant.effect === 'allow' && grant.scope === 'access' && grant.value === level.value,
+    );
+    const deniedLevel = grants.some(
+      (grant) => grant.effect === 'deny' && grant.scope === 'access' && grant.value === level.value,
+    );
+    if (allowedLevel && deniedLevel) {
       notes.push(`${level.title} is blocked. A block wins over an allow of the same item.`);
     }
   }
 
-  if (starDenied) cannot.push('Cannot open any Priority form. Every form is blocked.');
-  else if (starAllowed) {
-    can.push(
-      closed.length > 0
-        ? `Open every form except ${sentence(closed.map(formChoice))}.`
-        : 'Open every form.',
-    );
-  } else if (open.length > 0) {
-    can.push(`Open ${sentence(open.map(formChoice))}.`);
-  } else if (on('read') || on('write') || on('accounting') || on('import')) {
-    cannot.push('Cannot open a Priority form yet, so tools that read Priority are refused.');
-  }
-  if (!starDenied && closed.length > 0 && !starAllowed) {
-    cannot.push(`Cannot open ${sentence(closed.map(formChoice))}.`);
-  }
-  if (starAllowed && closed.length > 0) {
-    cannot.push(`Cannot open ${sentence(closed.map(formChoice))}.`);
-  }
-
+  const hides = grants.filter((grant) => grant.scope === 'field' && grant.effect === 'deny');
+  const fieldAllows = grants.filter((grant) => grant.scope === 'field' && grant.effect === 'allow');
   if (hides.length > 0) {
     cannot.push(`Cannot see ${sentence(hides.map((grant) => fieldChoice(grant.value)))}.`);
     notes.push(
@@ -425,42 +457,92 @@ export function describeOutcome(grants: Grant[]): Outcome {
     }
   }
 
-  if (hides.length > 0 && printStar) {
-    can.push(
-      'Print every form. The printed file is not filtered, so hidden columns can appear on paper.',
-    );
-  } else if (hides.length > 0 && printAllows.length > 0) {
-    can.push(
-      `Print ${sentence(printAllows.filter((value) => value !== '*').map(formChoice))}. The printed file is not filtered.`,
-    );
-    cannot.push('Cannot print other forms that include a hidden field.');
-  } else if (hides.length > 0) {
-    cannot.push('Cannot print a form that includes a hidden field.');
-  } else if (printStar || printAllows.length > 0) {
-    notes.push(
-      'A print permission is stored. Nothing is hidden, so printing was not blocked by a field rule. A printout still shows every column.',
-    );
-  } else {
-    notes.push(
-      'Nothing is hidden, so printing is not blocked by a field rule. A printout still shows every column on the form.',
-    );
-  }
-
-  if (toolDenies.length > 0) {
+  const globalHide = hides.some((grant) => !grant.value.includes('.'));
+  const probed = printProbeForms(forms);
+  const printResults = probed.map((form) => ({
+    form,
+    decision: decide(principal, 'priority_print_document', { form }),
+  }));
+  const printable = printResults.filter((row) => row.decision.allow).map((row) => row.form);
+  const printBlocked = printResults
+    .filter((row) => row.decision.reason === 'print_blocked')
+    .map((row) => row.form);
+  if (globalHide && printBlocked.length > 0 && printable.length === 0) {
     cannot.push(
-      `Blocked ${toolDenies.length === 1 ? 'tool' : 'tools'}: ${sentence(toolDenies.map((grant) => `${humanizeTool(grant.value)} (${grant.value})`))}.`,
+      'Cannot print any form. A hidden column applies to every form, and the printed file is not filtered.',
     );
-  }
-  if (toolAllows.length > 0) {
+  } else if (printBlocked.length > 0 && printable.length > 0) {
+    can.push(`Can print ${sentence(printable.map(formChoice))}. The printed file is not filtered.`);
+    cannot.push(`Cannot print ${sentence(printBlocked.map(formChoice))}.`);
+  } else if (printBlocked.length > 0) {
+    cannot.push(`Cannot print ${sentence(printBlocked.map(formChoice))}.`);
+  } else if (printable.length > 0 && hides.length > 0) {
     can.push(
-      `Named ${toolAllows.length === 1 ? 'tool' : 'tools'}: ${sentence(toolAllows.map((grant) => `${humanizeTool(grant.value)} (${grant.value})`))}.`,
+      `Can print ${sentence(printable.map(formChoice))}. The printed file is not filtered, so a hidden column can appear on paper.`,
     );
+  } else if (hides.length === 0 && printable.length > 0) {
     notes.push(
-      'Naming a tool does not skip the kind of work or the forms it uses. A block on a tool stops it even when the kind of work would allow it.',
+      'Nothing is hidden, so printing is not blocked by a field rule. A printout still shows every column.',
     );
   }
 
-  return { headline: headlineFrom(can, cannot), can, cannot, notes };
+  return { headline: headlineFrom(can, cannot), can, cannot, notes, allowedTools };
+}
+
+function summaryPrincipal(grants: Grant[]): Principal {
+  return {
+    id: 'summary',
+    username: 'summary',
+    displayName: '',
+    isAdmin: false,
+    disabled: false,
+    roleGrants: grants,
+    userGrants: [],
+  };
+}
+
+function accessOpen(grants: Grant[], level: string): boolean {
+  const allowed = grants.some(
+    (grant) => grant.effect === 'allow' && grant.scope === 'access' && grant.value === level,
+  );
+  const denied = grants.some(
+    (grant) => grant.effect === 'deny' && grant.scope === 'access' && grant.value === level,
+  );
+  return allowed && !denied;
+}
+
+function levelsOpen(grants: Grant[], levels: string[]): boolean {
+  return levels.every((level) => accessOpen(grants, level));
+}
+
+function formGrants(grants: Grant[]): {
+  starAllowed: boolean;
+  starDenied: boolean;
+  open: string[];
+  closed: string[];
+} {
+  const entityAllows = unique(
+    grants
+      .filter((grant) => grant.scope === 'entity' && grant.effect === 'allow')
+      .map((grant) => grant.value.toUpperCase()),
+  );
+  const entityDenies = unique(
+    grants
+      .filter((grant) => grant.scope === 'entity' && grant.effect === 'deny')
+      .map((grant) => grant.value.toUpperCase()),
+  );
+  const starDenied = entityDenies.includes('*');
+  const starAllowed = entityAllows.includes('*') && !starDenied;
+  const open = starAllowed
+    ? []
+    : entityAllows.filter((value) => value !== '*' && !entityDenies.includes(value) && !starDenied);
+  return { starAllowed, starDenied, open, closed: entityDenies.filter((value) => value !== '*') };
+}
+
+function printProbeForms(forms: ReturnType<typeof formGrants>): string[] {
+  if (forms.starDenied) return [];
+  if (forms.starAllowed) return ['CUSTOMERS', 'LOGPART', 'ORDERS', 'AINVOICES', 'SUPPLIERS'];
+  return forms.open.filter((form) => !form.endsWith('_SUBFORM')).slice(0, 20);
 }
 
 function headlineFrom(can: string[], cannot: string[]): string {

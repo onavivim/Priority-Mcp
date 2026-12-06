@@ -500,6 +500,9 @@ function saveGrant(
   form: Record<string, string>,
 ): 'saved' | 'starter' {
   if (form.starter) {
+    if (subjectType !== 'role') {
+      throw new AuthzError(400, 'A suggested setup can only be added to a role.');
+    }
     const pack = starterById(form.starter);
     if (!pack) throw new AuthzError(400, 'That setup is not available.');
     const added: Array<{ scope: string; value: string }> = [];

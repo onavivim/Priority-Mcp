@@ -402,6 +402,49 @@ describe('audit retention clock', () => {
     );
     store.close();
   });
+
+  it('keeps the stricter stored retention when startup would shorten it', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'priority-retain-'));
+    const dbPath = join(dir, 'authz.sqlite');
+    const day = 24 * 60 * 60 * 1000;
+    const wide = new AuthzStore(dbPath, () => Date.now(), { retainMs: 90 * day });
+    wide.close();
+    const errors: string[] = [];
+    const original = console.error;
+    console.error = (message?: unknown) => {
+      errors.push(String(message ?? ''));
+    };
+    try {
+      const zero = new AuthzStore(dbPath, () => Date.now(), { retainMs: 0 });
+      const zeroed = zero.db.prepare('SELECT retain_ms FROM audit_retention WHERE id=1').get() as {
+        retain_ms: number;
+      };
+      expect(Number(zeroed.retain_ms)).toBe(90 * day);
+      zero.close();
+      const shorter = new AuthzStore(dbPath, () => Date.now(), { retainMs: 7 * day });
+      const kept = shorter.db.prepare('SELECT retain_ms FROM audit_retention WHERE id=1').get() as {
+        retain_ms: number;
+      };
+      expect(Number(kept.retain_ms)).toBe(90 * day);
+      shorter.audit({
+        userId: 'ada',
+        username: 'ada',
+        transport: 'http',
+        kind: 'tool',
+        name: 'priority_healthcheck',
+        arguments: {},
+        decision: 'allow',
+        reason: 'allow',
+        status: 'ok',
+        durationMs: 1,
+      });
+      expect(shorter.listAudit({ name: 'priority_healthcheck' })).toHaveLength(1);
+      shorter.close();
+    } finally {
+      console.error = original;
+    }
+    expect(errors.join('\n')).toMatch(/Keeping the stored audit retention \(90 days\)/);
+  });
 });
 
 describe('admin unlock command', () => {

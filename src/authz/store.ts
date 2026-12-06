@@ -110,6 +110,17 @@ function requireLabel(value: string, kind: 'Role name' | 'Display name'): string
   return trimmed;
 }
 
+function requireDescription(value: string): string {
+  const trimmed = value.normalize('NFC').trim().slice(0, 200);
+  if (BIDI_OR_INVISIBLE.test(trimmed)) {
+    throw new AuthzError(
+      400,
+      'Role description cannot contain hidden or bidirectional characters.',
+    );
+  }
+  return trimmed;
+}
+
 /**
  * Permissions and audit database for one on-prem server.
  * node:sqlite, WAL, mode 0600. Separate from the demo portal database in src/web.
@@ -291,10 +302,23 @@ export class AuthzStore {
     this.migrateRoleNameKey();
     this.migrateLoginTables();
     const retainMs = this.limits.retainMs ?? 90 * 24 * 60 * 60 * 1000;
-    if (retainMs <= 0) {
-      this.db.prepare('UPDATE audit_retention SET cutoff_ms=0, retain_ms=0 WHERE id=1').run();
-    } else {
-      this.db.prepare('UPDATE audit_retention SET retain_ms=? WHERE id=1').run(retainMs);
+    try {
+      if (retainMs <= 0) {
+        this.db.prepare('UPDATE audit_retention SET cutoff_ms=0, retain_ms=0 WHERE id=1').run();
+      } else {
+        this.db.prepare('UPDATE audit_retention SET retain_ms=? WHERE id=1').run(retainMs);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/retention|cutoff/i.test(message)) throw error;
+      const stored = this.db.prepare('SELECT retain_ms FROM audit_retention WHERE id=1').get() as
+        | { retain_ms?: number }
+        | undefined;
+      const storedMs = Number(stored?.retain_ms ?? 0);
+      const storedDays = storedMs / (24 * 60 * 60 * 1000);
+      console.error(
+        `Keeping the stored audit retention (${storedDays} days). The configured PRIORITY_AUDIT_RETAIN_DAYS would shorten it, and the audit log refuses a shorter retention.`,
+      );
     }
   }
 
@@ -540,10 +564,11 @@ export class AuthzStore {
     );
     if (existing) throw new AuthzError(409, 'That role already exists.');
     const id = randomUUID();
+    const note = requireDescription(description);
     try {
       this.db
         .prepare('INSERT INTO roles (id, name, description, name_key) VALUES (?, ?, ?, ?)')
-        .run(id, trimmed, description.trim().slice(0, 200), folded);
+        .run(id, trimmed, note, folded);
     } catch (error) {
       if (String(error).includes('UNIQUE')) throw new AuthzError(409, 'That role already exists.');
       throw error;
