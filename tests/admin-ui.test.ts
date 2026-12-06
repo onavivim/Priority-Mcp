@@ -468,6 +468,20 @@ describe('admin UI', () => {
       passwordHash: null,
     });
     expect(otherScripts.displayName).toBe('José محمد');
+    const rejectQuickly = (username: string, displayName: string) => {
+      const started = performance.now();
+      expect(() =>
+        store.createUser({
+          username,
+          displayName,
+          isAdmin: false,
+          passwordHash: null,
+        }),
+      ).toThrow(/1–64|Hebrew points/);
+      expect(performance.now() - started).toBeLessThan(50);
+    };
+    rejectQuickly('slow-40', `${'ש'.repeat(40)}!`);
+    rejectQuickly('slow-200', `${'ש'.repeat(200)}!`);
     const spaced = store.createUser({
       username: 'spaced',
       displayName: 'דנה\u00A0כהן',

@@ -95,36 +95,46 @@ const BLANK_LOOKALIKES = /[\uFFFC\u17B4\u3164\u2800]/u;
  * A Hebrew letter, then at most four Hebrew points. Other letters and digits
  * stay allowed and cannot carry those points. Maqaf, geresh, gershayim, and
  * apostrophes stay allowed on their own.
+ * The letter alternatives are exclusive: a Hebrew letter matches only the first,
+ * so a late failure cannot backtrack across both.
  */
-const DISPLAY_NAME =
-  /^(?:(?=\p{L})\p{Script=Hebrew}[\u0591-\u05AF\u05B0-\u05BD\u05BF\u05C1\u05C2\u05C4\u05C5\u05C7]{0,4}|[\p{L}\p{N}])(?:(?=\p{L})\p{Script=Hebrew}[\u0591-\u05AF\u05B0-\u05BD\u05BF\u05C1\u05C2\u05C4\u05C5\u05C7]{0,4}|[\p{L}\p{N}]|[ ._'’\-]|[\u05BE\u05F3\u05F4]){0,63}$/u;
+const DISPLAY_UNIT =
+  /(?:(?=\p{L})\p{Script=Hebrew}[\u0591-\u05AF\u05B0-\u05BD\u05BF\u05C1\u05C2\u05C4\u05C5\u05C7]{0,4}|(?!\p{Script=Hebrew})[\p{L}\p{N}])/u;
+const DISPLAY_NAME = new RegExp(
+  `^${DISPLAY_UNIT.source}(?:${DISPLAY_UNIT.source}|[ ._'’\\-]|[\\u05BE\\u05F3\\u05F4]){0,63}$`,
+  'u',
+);
 const LOGIN_WINDOW_MS = 15 * 60_000;
 const ACCOUNT_SLOW_MS = 1000;
 /** Positive audit retention cannot be shorter than this. Matches PRIORITY_AUDIT_RETAIN_DAYS. */
 const MIN_AUDIT_RETAIN_MS = 7 * 24 * 60 * 60 * 1000;
 /** A row cap below this would let a setting wipe the audit log. */
 const MIN_AUDIT_MAX_ROWS = 10_000;
+/** Used when the setting is missing or not a positive finite number. */
+const DEFAULT_AUDIT_MAX_ROWS = 100_000;
 const AUDIT_CAP_BATCH = 500;
 
 function normalizeText(value: string): string {
   return value.normalize('NFC').replaceAll('\u00A0', ' ');
 }
 
+function labelShapeMessage(kind: 'Role name' | 'Display name'): string {
+  return kind === 'Role name'
+    ? 'Role name must be 1–64 characters: Hebrew or unaccented Latin letters (A–Z), digits, spaces, hyphens, or underscores. Accented letters such as é are not accepted.'
+    : `${kind} must be 1–64 characters: letters (any language), digits, spaces, dots, hyphens, underscores, or apostrophes. A Hebrew letter may have at most four Hebrew points. Maqaf, geresh, and gershayim are allowed.`;
+}
+
 function requireLabel(value: string, kind: 'Role name' | 'Display name'): string {
   const trimmed = normalizeText(value).trim();
   const chars = [...trimmed];
-  const hidden = FORBIDDEN_TEXT.test(trimmed) || BLANK_LOOKALIKES.test(trimmed);
-  const shape = kind === 'Role name' ? ROLE_NAME.test(trimmed) : DISPLAY_NAME.test(trimmed);
-  if (chars.length < 1 || chars.length > 64 || hidden || !shape) {
-    throw new AuthzError(
-      400,
-      hidden
-        ? `${kind} cannot contain control, format, or hidden characters.`
-        : kind === 'Role name'
-          ? 'Role name must be 1–64 characters: Hebrew or unaccented Latin letters (A–Z), digits, spaces, hyphens, or underscores. Accented letters such as é are not accepted.'
-          : `${kind} must be 1–64 characters: letters (any language), digits, spaces, dots, hyphens, underscores, or apostrophes. A Hebrew letter may have at most four Hebrew points. Maqaf, geresh, and gershayim are allowed.`,
-    );
+  if (chars.length < 1 || chars.length > 64) {
+    throw new AuthzError(400, labelShapeMessage(kind));
   }
+  if (FORBIDDEN_TEXT.test(trimmed) || BLANK_LOOKALIKES.test(trimmed)) {
+    throw new AuthzError(400, `${kind} cannot contain control, format, or hidden characters.`);
+  }
+  const shape = kind === 'Role name' ? ROLE_NAME.test(trimmed) : DISPLAY_NAME.test(trimmed);
+  if (!shape) throw new AuthzError(400, labelShapeMessage(kind));
   return trimmed;
 }
 
@@ -143,9 +153,28 @@ function requireDescription(value: string): string {
  * Permissions and audit database for one on-prem server.
  * node:sqlite, WAL, mode 0600. Separate from the demo portal database in src/web.
  */
-function clampMaxRows(value: number): number {
-  if (!Number.isFinite(value) || value < MIN_AUDIT_MAX_ROWS) return MIN_AUDIT_MAX_ROWS;
+/**
+ * Missing, blank, non-numeric, NaN, Infinity, zero, and negative values stay at
+ * the default. A positive finite value below the floor is raised to the floor.
+ * A finite value above the safe integer range is stored as that integer.
+ */
+function resolveMaxRows(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return DEFAULT_AUDIT_MAX_ROWS;
+  if (value < MIN_AUDIT_MAX_ROWS) return MIN_AUDIT_MAX_ROWS;
   return Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER);
+}
+
+function maxRowsAdjustment(shown: string, value: number, resolved: number): string | undefined {
+  if (!Number.isFinite(value) || value <= 0) {
+    return `PRIORITY_AUDIT_MAX_ROWS=${shown} is not a positive finite number. Using the default ${DEFAULT_AUDIT_MAX_ROWS}.`;
+  }
+  if (value > Number.MAX_SAFE_INTEGER) {
+    return `PRIORITY_AUDIT_MAX_ROWS=${shown} is above the safe integer range and was clamped to ${resolved}.`;
+  }
+  if (value < MIN_AUDIT_MAX_ROWS) {
+    return `PRIORITY_AUDIT_MAX_ROWS=${shown} is below 10000 and was raised to ${resolved}.`;
+  }
+  return undefined;
 }
 
 function configuredIsLonger(configuredMs: number, storedMs: number): boolean {
@@ -166,6 +195,8 @@ export function authzLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): {
   callsPerMinute: number;
   auditPerMinute: number;
   maxRows: number;
+  /** Raw PRIORITY_AUDIT_MAX_ROWS text, when the variable was set. */
+  configuredMaxRows?: string;
   retainMs: number;
   maxArgChars: number;
 } {
@@ -175,10 +206,12 @@ export function authzLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): {
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
   };
   const callsPerMinute = num(env.PRIORITY_AUTHZ_CALLS_PER_MINUTE, 120);
+  const configuredMaxRows = env.PRIORITY_AUDIT_MAX_ROWS?.trim() ?? '';
   return {
     callsPerMinute,
     auditPerMinute: Math.max(num(env.PRIORITY_AUDIT_PER_MINUTE, callsPerMinute), callsPerMinute),
-    maxRows: clampMaxRows(num(env.PRIORITY_AUDIT_MAX_ROWS, 100_000)),
+    maxRows: configuredMaxRows ? resolveMaxRows(Number(configuredMaxRows)) : DEFAULT_AUDIT_MAX_ROWS,
+    ...(configuredMaxRows ? { configuredMaxRows } : {}),
     retainMs: retainMsFromDays(env.PRIORITY_AUDIT_RETAIN_DAYS),
     maxArgChars: num(env.PRIORITY_AUDIT_MAX_ARG_CHARS, 4000),
   };
@@ -195,6 +228,7 @@ export class AuthzStore {
       callsPerMinute?: number;
       auditPerMinute?: number;
       maxRows?: number;
+      configuredMaxRows?: string;
       retainMs?: number;
       maxArgChars?: number;
       accountBackoffMs?: number;
@@ -407,13 +441,13 @@ export class AuthzStore {
   }
 
   private syncMaxRows() {
-    const requested = this.limits.maxRows ?? 100_000;
-    const maxRows = clampMaxRows(requested);
-    if (Number.isFinite(requested) && requested > Number.MAX_SAFE_INTEGER) {
-      console.error(
-        `PRIORITY_AUDIT_MAX_ROWS=${requested} is above the safe integer range and was clamped to ${maxRows}.`,
-      );
-    }
+    const raw = this.limits.configuredMaxRows?.trim() ?? '';
+    const explicit = raw.length > 0 || this.limits.maxRows !== undefined;
+    const value = raw ? Number(raw) : (this.limits.maxRows ?? DEFAULT_AUDIT_MAX_ROWS);
+    const shown = raw || String(value);
+    const maxRows = resolveMaxRows(value);
+    const adjustment = explicit ? maxRowsAdjustment(shown, value, maxRows) : undefined;
+    if (adjustment) console.error(adjustment);
     try {
       this.db.prepare('UPDATE audit_retention SET max_rows=? WHERE id=1').run(maxRows);
     } catch (error) {
@@ -424,10 +458,10 @@ export class AuthzStore {
         | undefined;
       const storedMax = Number(stored?.max_rows ?? 0);
       console.error(
-        `Keeping the stored audit row cap (${storedMax}). PRIORITY_AUDIT_MAX_ROWS=${requested} was ignored because the cap can only be raised.`,
+        `Keeping the stored audit row cap (${storedMax}). PRIORITY_AUDIT_MAX_ROWS=${shown} was ignored because the cap can only be raised.`,
       );
       const arguments_ = {
-        configuredMaxRows: requested,
+        configuredMaxRows: Number.isFinite(value) ? value : shown,
         storedMaxRows: storedMax,
       };
       if (!this.sameAsLastNamedIgnore('audit_cap_ignored', arguments_)) {
