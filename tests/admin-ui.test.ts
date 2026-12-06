@@ -428,6 +428,46 @@ describe('admin UI', () => {
     expect(hebrew.displayName).toContain('\u05F3');
     expect(hebrew.displayName).toContain('\u05F4');
     expect([...hebrew.displayName].some((char) => /\p{M}/u.test(char))).toBe(true);
+    const pointed = `ד${'\u05B0'.repeat(4)}`;
+    expect(
+      store.createUser({
+        username: 'points',
+        displayName: pointed,
+        isAdmin: false,
+        passwordHash: null,
+      }).displayName,
+    ).toBe(pointed);
+    expect(() =>
+      store.createUser({
+        username: 'too-many-points',
+        displayName: `ד${'\u05B0'.repeat(5)}`,
+        isAdmin: false,
+        passwordHash: null,
+      }),
+    ).toThrow(/Hebrew points|1–64/);
+    expect(() =>
+      store.createUser({
+        username: 'latin-point',
+        displayName: 'A\u05B8',
+        isAdmin: false,
+        passwordHash: null,
+      }),
+    ).toThrow(/Hebrew points|1–64/);
+    expect(() =>
+      store.createUser({
+        username: 'digit-point',
+        displayName: '1\u05B8',
+        isAdmin: false,
+        passwordHash: null,
+      }),
+    ).toThrow(/Hebrew points|1–64/);
+    const otherScripts = store.createUser({
+      username: 'other-scripts',
+      displayName: 'José محمد',
+      isAdmin: false,
+      passwordHash: null,
+    });
+    expect(otherScripts.displayName).toBe('José محمد');
     const spaced = store.createUser({
       username: 'spaced',
       displayName: 'דנה\u00A0כהן',

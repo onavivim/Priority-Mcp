@@ -91,8 +91,13 @@ const ROLE_NAME = /^[\p{Script=Hebrew}A-Za-z0-9][\p{Script=Hebrew}A-Za-z0-9 _-]{
 const FORBIDDEN_TEXT = /[\p{Cc}\p{Cf}\u2028\u2029\u{E0000}-\u{E007F}]|\u034F/u;
 /** Blank lookalikes that are not control or format characters. */
 const BLANK_LOOKALIKES = /[\uFFFC\u17B4\u3164\u2800]/u;
+/**
+ * A Hebrew letter, then at most four Hebrew points. Other letters and digits
+ * stay allowed and cannot carry those points. Maqaf, geresh, gershayim, and
+ * apostrophes stay allowed on their own.
+ */
 const DISPLAY_NAME =
-  /^[\p{L}\p{N}](?:[\p{L}\p{N} ._'’-]|[\u0591-\u05AF\u05B0-\u05BD\u05BF\u05C1\u05C2\u05C4\u05C5\u05C7]|[\u05BE\u05F3\u05F4]){0,63}$/u;
+  /^(?:(?=\p{L})\p{Script=Hebrew}[\u0591-\u05AF\u05B0-\u05BD\u05BF\u05C1\u05C2\u05C4\u05C5\u05C7]{0,4}|[\p{L}\p{N}])(?:(?=\p{L})\p{Script=Hebrew}[\u0591-\u05AF\u05B0-\u05BD\u05BF\u05C1\u05C2\u05C4\u05C5\u05C7]{0,4}|[\p{L}\p{N}]|[ ._'’\-]|[\u05BE\u05F3\u05F4]){0,63}$/u;
 const LOGIN_WINDOW_MS = 15 * 60_000;
 const ACCOUNT_SLOW_MS = 1000;
 /** Positive audit retention cannot be shorter than this. Matches PRIORITY_AUDIT_RETAIN_DAYS. */
@@ -117,7 +122,7 @@ function requireLabel(value: string, kind: 'Role name' | 'Display name'): string
         ? `${kind} cannot contain control, format, or hidden characters.`
         : kind === 'Role name'
           ? 'Role name must be 1–64 characters: Hebrew or unaccented Latin letters (A–Z), digits, spaces, hyphens, or underscores. Accented letters such as é are not accepted.'
-          : `${kind} must be 1–64 characters: letters (any language), Hebrew points, maqaf, geresh, digits, spaces, dots, hyphens, underscores, or apostrophes.`,
+          : `${kind} must be 1–64 characters: letters (any language), digits, spaces, dots, hyphens, underscores, or apostrophes. A Hebrew letter may have at most four Hebrew points. Maqaf, geresh, and gershayim are allowed.`,
     );
   }
   return trimmed;
@@ -140,7 +145,7 @@ function requireDescription(value: string): string {
  */
 function clampMaxRows(value: number): number {
   if (!Number.isFinite(value) || value < MIN_AUDIT_MAX_ROWS) return MIN_AUDIT_MAX_ROWS;
-  return Math.floor(value);
+  return Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER);
 }
 
 function configuredIsLonger(configuredMs: number, storedMs: number): boolean {
@@ -304,7 +309,7 @@ export class AuthzStore {
         cutoff_ms INTEGER NOT NULL,
         retain_ms INTEGER NOT NULL DEFAULT 0
       ) STRICT;
-      INSERT OR IGNORE INTO audit_retention (id, cutoff_ms) VALUES (1, 0);
+      -- The settings row is seeded in migrateAuditRetention, before insert/delete are blocked.
       CREATE TABLE IF NOT EXISTS audit_windows (
         bucket TEXT PRIMARY KEY,
         count INTEGER NOT NULL,
@@ -390,25 +395,56 @@ export class AuthzStore {
   }
 
   private sameAsLastRetentionIgnore(arguments_: Record<string, unknown>): boolean {
+    return this.sameAsLastNamedIgnore('audit_retention_ignored', arguments_);
+  }
+
+  private sameAsLastNamedIgnore(name: string, arguments_: Record<string, unknown>): boolean {
     const last = this.db
-      .prepare(
-        `SELECT arguments_json FROM audit_log WHERE name='audit_retention_ignored' ORDER BY id DESC LIMIT 1`,
-      )
-      .get() as { arguments_json?: string } | undefined;
+      .prepare('SELECT arguments_json FROM audit_log WHERE name=? ORDER BY id DESC LIMIT 1')
+      .get(name) as { arguments_json?: string } | undefined;
     if (!last?.arguments_json) return false;
     return last.arguments_json === JSON.stringify(redactArgs(arguments_));
   }
 
   private syncMaxRows() {
-    const maxRows = clampMaxRows(this.limits.maxRows ?? 100_000);
+    const requested = this.limits.maxRows ?? 100_000;
+    const maxRows = clampMaxRows(requested);
+    if (Number.isFinite(requested) && requested > Number.MAX_SAFE_INTEGER) {
+      console.error(
+        `PRIORITY_AUDIT_MAX_ROWS=${requested} is above the safe integer range and was clamped to ${maxRows}.`,
+      );
+    }
     try {
       this.db.prepare('UPDATE audit_retention SET max_rows=? WHERE id=1').run(maxRows);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (!/retention|cutoff/i.test(message)) throw error;
+      const stored = this.db.prepare('SELECT max_rows FROM audit_retention WHERE id=1').get() as
+        | { max_rows?: number }
+        | undefined;
+      const storedMax = Number(stored?.max_rows ?? 0);
       console.error(
-        `Keeping the stored audit row cap. PRIORITY_AUDIT_MAX_ROWS=${maxRows} was not applied because the cap cannot move below its floor or a higher stored cap.`,
+        `Keeping the stored audit row cap (${storedMax}). PRIORITY_AUDIT_MAX_ROWS=${requested} was ignored because the cap can only be raised.`,
       );
+      const arguments_ = {
+        configuredMaxRows: requested,
+        storedMaxRows: storedMax,
+      };
+      if (!this.sameAsLastNamedIgnore('audit_cap_ignored', arguments_)) {
+        this.insertAudit({
+          userId: null,
+          username: 'system',
+          transport: 'system',
+          kind: 'admin',
+          name: 'audit_cap_ignored',
+          arguments: arguments_,
+          decision: 'deny',
+          reason: 'cap_kept',
+          status: 'ok',
+          durationMs: 0,
+          detail: 'configured row cap was ignored because the cap can only be raised',
+        });
+      }
     }
   }
 
@@ -423,6 +459,17 @@ export class AuthzStore {
       this.db.exec('ALTER TABLE audit_retention ADD COLUMN max_rows INTEGER NOT NULL DEFAULT 0');
     }
     this.db.exec(`
+      DROP TRIGGER IF EXISTS audit_retention_no_insert;
+      INSERT OR IGNORE INTO audit_retention (id, cutoff_ms) VALUES (1, 0);
+      CREATE TRIGGER audit_retention_no_insert BEFORE INSERT ON audit_retention
+        BEGIN
+          SELECT RAISE(ABORT, 'Audit retention settings cannot be replaced');
+        END;
+      DROP TRIGGER IF EXISTS audit_retention_no_delete;
+      CREATE TRIGGER audit_retention_no_delete BEFORE DELETE ON audit_retention
+        BEGIN
+          SELECT RAISE(ABORT, 'Audit retention settings cannot be replaced');
+        END;
       DROP TRIGGER IF EXISTS audit_retention_cutoff;
       CREATE TRIGGER audit_retention_cutoff BEFORE UPDATE ON audit_retention
         WHEN NOT (
@@ -468,7 +515,14 @@ export class AuthzStore {
             AND OLD.id <= (
               SELECT MAX(id) FROM audit_log
             ) - COALESCE((SELECT max_rows FROM audit_retention WHERE id = 1), 0)
-            AND OLD.at < CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) - ${MIN_AUDIT_RETAIN_MS}
+            AND OLD.at < CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) - CASE
+              WHEN COALESCE((SELECT retain_ms FROM audit_retention WHERE id = 1), 0) > 0
+              THEN MAX(
+                COALESCE((SELECT retain_ms FROM audit_retention WHERE id = 1), 0),
+                ${MIN_AUDIT_RETAIN_MS}
+              )
+              ELSE ${MIN_AUDIT_RETAIN_MS}
+            END
           )
         )
         BEGIN SELECT RAISE(ABORT, 'Audit log is append-only'); END;
@@ -1235,8 +1289,9 @@ export class AuthzStore {
   }
 
   /**
-   * Drop at most one batch of oldest rows past the cap. A row must also be older
-   * than the 7-day minimum, so a low cap cannot wipe recent history.
+   * Drop at most one batch of oldest rows past the cap. With a positive retention
+   * the row must also be older than that window (at least 7 days). With
+   * keep-forever, it must still be older than 7 days.
    */
   private enforceMaxRows() {
     const stored = this.db.prepare('SELECT max_rows FROM audit_retention WHERE id=1').get() as
@@ -1250,7 +1305,9 @@ export class AuthzStore {
     if (bounds?.oldest == null || bounds.newest == null) return;
     const threshold = Number(bounds.newest) - maxRows;
     if (Number(bounds.oldest) > threshold) return;
-    const ageFloor = this.now() - MIN_AUDIT_RETAIN_MS;
+    const retainMs = this.readRetainMs();
+    const windowMs = retainMs > 0 ? Math.max(retainMs, MIN_AUDIT_RETAIN_MS) : MIN_AUDIT_RETAIN_MS;
+    const ageFloor = this.now() - windowMs;
     const victims = this.db
       .prepare(
         `SELECT id FROM audit_log WHERE id <= ? AND at < ? ORDER BY id ASC LIMIT ${AUDIT_CAP_BATCH}`,
