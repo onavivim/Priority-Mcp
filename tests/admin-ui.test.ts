@@ -339,7 +339,7 @@ describe('admin UI', () => {
     expect(userHtml).toContain('דנה כהן');
     expect(userHtml).toContain('&lt;img');
     expect(userHtml).not.toContain('<img src=x');
-    expect(userHtml).toContain('replaces a block');
+    expect(userHtml).toContain('replaces the role&#39;s rule');
     expect(userHtml).not.toContain('Cannot see All price and cost columns');
     expect(userHtml).toContain('confirm=token');
     expect(userHtml).toContain('confirm=disable');
@@ -397,8 +397,48 @@ describe('admin UI', () => {
     const { store, app } = boot();
     open.push(store);
     const role = store.createRole('Warehouse', 'Looks up stock, cannot see prices');
-    expect(() => store.createRole('Hidden', 'left\u202Eright')).toThrow(/bidirectional|hidden/i);
-    expect(() => store.createRole('Zero', 'wide\u200Bname')).toThrow(/bidirectional|hidden/i);
+    expect(() => store.createRole('Hidden', 'left\u202Eright')).toThrow(
+      /control, format, or hidden/i,
+    );
+    expect(() => store.createRole('Zero', 'wide\u200Bname')).toThrow(/control, format, or hidden/i);
+    expect(() => store.createRole('Soft', 'hy\u00ADphen')).toThrow(/control, format, or hidden/i);
+    expect(() => store.createRole('Line', 'line\u2028break')).toThrow(
+      /control, format, or hidden/i,
+    );
+    expect(() => store.createRole('Nul', 'nu\u0000l')).toThrow(/control, format, or hidden/i);
+    expect(() => store.createRole('Join', 'gra\u034Fpheme')).toThrow(/control, format, or hidden/i);
+    expect(() => store.createRole('Tag', 'ta\u{E0001}g')).toThrow(/control, format, or hidden/i);
+    expect(() =>
+      store.createUser({
+        username: 'marked',
+        displayName: 'Dana\u061C',
+        isAdmin: false,
+        passwordHash: null,
+      }),
+    ).toThrow(/control, format, or hidden/i);
+    const hebrewName = 'דָּנָה כהן־לוי ג׳ מנכ״ל O’Brien';
+    const hebrew = store.createUser({
+      username: 'hebrew',
+      displayName: hebrewName,
+      isAdmin: false,
+      passwordHash: null,
+    });
+    expect(hebrew.displayName).toBe(hebrewName.normalize('NFC'));
+    expect(hebrew.displayName).toContain('\u05BE');
+    expect(hebrew.displayName).toContain('\u05F3');
+    expect(hebrew.displayName).toContain('\u05F4');
+    expect([...hebrew.displayName].some((char) => /\p{M}/u.test(char))).toBe(true);
+    const spaced = store.createUser({
+      username: 'spaced',
+      displayName: 'דנה\u00A0כהן',
+      isAdmin: false,
+      passwordHash: null,
+    });
+    expect(spaced.displayName).toBe('דנה כהן');
+    expect(() => store.createRole('Filler', 'a\u3164b')).toThrow(/control, format, or hidden/i);
+    expect(() => store.createRole('Blank', 'a\u2800b')).toThrow(/control, format, or hidden/i);
+    expect(() => store.createRole('Object', 'a\uFFFCb')).toThrow(/control, format, or hidden/i);
+    expect(() => store.createRole('Khmer', 'a\u17B4b')).toThrow(/control, format, or hidden/i);
     const person = store.createUser({
       username: 'dana',
       displayName: 'Dana',
@@ -557,6 +597,69 @@ describe('permission summary', () => {
     );
   });
 
+  it('lists customer ledger data separately from a blocked PDF', () => {
+    const grants: Grant[] = [
+      { effect: 'allow', scope: 'access', value: 'read' },
+      { effect: 'allow', scope: 'entity', value: 'CUSTOMERS' },
+      { effect: 'allow', scope: 'entity', value: 'ACCOUNTS_RECEIVABLE' },
+      { effect: 'deny', scope: 'field', value: 'sensitive-cost-price' },
+    ];
+    const outcome = describeOutcome(grants);
+    expect(outcome.allowedTools).toEqual(toolsDecideAllows(grants));
+    expect(outcome.allowedTools).toContain('priority_customer_ledger');
+    expect(outcome.notes.join(' ')).toContain('pdf: false');
+    expect(outcome.can.join('\n')).toContain('priority_customer_ledger');
+    const person = principalOf(grants);
+    expect(decide(person, 'priority_customer_ledger', { pdf: false }).allow).toBe(true);
+    expect(decide(person, 'priority_customer_ledger', { pdf: true }).reason).toBe('print_blocked');
+  });
+
+  it('notes attachment subforms and checks every form for print', () => {
+    const grants: Grant[] = [
+      { effect: 'allow', scope: 'access', value: 'read' },
+      { effect: 'allow', scope: 'entity', value: 'LOGPART' },
+    ];
+    const outcome = describeOutcome(grants);
+    const text = outcome.notes.join('\n');
+    expect(text).toContain('PARTEXTFILE_SUBFORM');
+    expect(text).toContain('EXTFILES_SUBFORM');
+    expect(
+      decide(principalOf(grants), 'priority_list_attachments', { entityType: 'LOGPART' }).detail,
+    ).toBe('PARTEXTFILE_SUBFORM');
+    const everyForm: Grant[] = [
+      { effect: 'allow', scope: 'access', value: 'read' },
+      { effect: 'allow', scope: 'entity', value: '*' },
+      { effect: 'deny', scope: 'field', value: 'LOGPART.PRICE' },
+    ];
+    const broad = describeOutcome(everyForm);
+    const printText = [...broad.can, ...broad.cannot].join('\n');
+    expect(printText).toContain('LOGPART');
+    expect(printText).toMatch(/Can print \d+ of \d+ forms, except/);
+    expect(broad.notes.join('\n')).not.toContain('Print was checked');
+    const upload: Grant[] = [
+      { effect: 'allow', scope: 'access', value: 'write' },
+      { effect: 'allow', scope: 'entity', value: 'ORDERS' },
+    ];
+    expect(describeOutcome(upload).notes.join('\n')).toContain('EXTFILES_SUBFORM');
+    expect(
+      decide(principalOf(upload), 'priority_upload_attachment', { entityType: 'ORDERS' }).detail,
+    ).toBe('EXTFILES_SUBFORM');
+  });
+
+  it('uses the singular when one tool can run', () => {
+    const grants: Grant[] = [
+      { effect: 'allow', scope: 'access', value: 'read' },
+      { effect: 'deny', scope: 'tool', value: 'priority_get_capabilities' },
+      { effect: 'deny', scope: 'tool', value: 'priority_get_current_user' },
+      { effect: 'deny', scope: 'tool', value: 'priority_list_entities' },
+      { effect: 'deny', scope: 'tool', value: 'priority_list_forms' },
+    ];
+    const outcome = describeOutcome(grants);
+    expect(outcome.allowedTools).toEqual(['priority_healthcheck']);
+    expect(outcome.can.join(' ')).toContain('1 tool');
+    expect(outcome.can.join(' ')).not.toContain('1 tools');
+  });
+
   it('lets the accounting reader preset run the ledger and not posting', () => {
     const pack = STARTERS.find((starter) => starter.id === 'accounting-reader');
     const grants = [...(pack?.grants ?? [])];
@@ -586,13 +689,16 @@ function principalOf(grants: Grant[]): Principal {
 
 function toolsDecideAllows(grants: Grant[]): string[] {
   const person = principalOf(grants);
-  return catalogSummary()
+  const names = catalogSummary()
     .map((tool) => tool.name)
     .filter((name) => {
       if (name === 'priority_print_document' || name === 'priority_customer_ledger') return false;
       return decide(person, name, undefined, { listOnly: true }).allow;
-    })
-    .sort();
+    });
+  const data = decide(person, 'priority_customer_ledger', { pdf: false });
+  const pdf = decide(person, 'priority_customer_ledger', { pdf: true });
+  if (data.allow || pdf.allow) names.push('priority_customer_ledger');
+  return names.sort();
 }
 
 function assertEnglish(html: string) {
