@@ -1,5 +1,5 @@
 import { catalogSummary, classify, requiredLevels } from '../authz/catalog.js';
-import { toolTouch } from '../authz/entities.js';
+import { knownForms, toolTouch } from '../authz/entities.js';
 import { decide, entityVisible } from '../authz/evaluate.js';
 import type { Grant, Principal } from '../authz/types.js';
 
@@ -342,6 +342,12 @@ export function describeOutcome(grants: Grant[]): Outcome {
     .map((tool) => tool.name)
     .filter((name) => summaryAllowsTool(grants, name))
     .sort();
+  const ledgerData = decide(principal, 'priority_customer_ledger', { pdf: false });
+  const ledgerPdf = decide(principal, 'priority_customer_ledger', { pdf: true });
+  if ((ledgerData.allow || ledgerPdf.allow) && !allowedTools.includes('priority_customer_ledger')) {
+    allowedTools.push('priority_customer_ledger');
+    allowedTools.sort();
+  }
   const allowed = new Set(allowedTools);
 
   const can: string[] = [];
@@ -369,7 +375,14 @@ export function describeOutcome(grants: Grant[]): Outcome {
     cannot.push(`Cannot open ${sentence(forms.closed.map(formChoice))}.`);
   }
 
-  if (allowedTools.length > 0) can.push(`Can run ${allowedTools.length} tools.`);
+  if (allowedTools.length > 0) {
+    can.push(`Can run ${allowedTools.length} ${allowedTools.length === 1 ? 'tool' : 'tools'}.`);
+  }
+  if (ledgerData.allow && !ledgerPdf.allow) {
+    notes.push(
+      'priority_customer_ledger can run as data (pdf: false). A PDF of that ledger is a print and follows the print rules.',
+    );
+  }
   for (const category of ['general', 'accounting', 'import'] as const) {
     const label = CATEGORY_LABEL[category];
     const inCategory = catalog.filter((tool) => tool.category === category);
@@ -416,6 +429,8 @@ export function describeOutcome(grants: Grant[]): Outcome {
   if (missingLines.has('ORDERITEMS_SUBFORM')) {
     notes.push('Order lines need ORDERITEMS_SUBFORM before a sales order can be opened.');
   }
+  const attachmentNote = attachmentRequirementNote(principal, forms);
+  if (attachmentNote) notes.push(attachmentNote);
   const otherLines = [...missingLines].filter((form) => form !== 'ORDERITEMS_SUBFORM').sort();
   if (otherLines.length > 0) {
     notes.push(
@@ -452,7 +467,7 @@ export function describeOutcome(grants: Grant[]): Outcome {
       );
     } else {
       notes.push(
-        `${fieldChoice(grant.value)} is allowed here. That replaces a block of this exact field from a role. It does not reveal other columns.`,
+        `${fieldChoice(grant.value)} is allowed. An allow does not hide this column and does not reveal other columns. It also does not cancel a block of this same column when that block is still stored: only a block removes the value.`,
       );
     }
   }
@@ -467,18 +482,23 @@ export function describeOutcome(grants: Grant[]): Outcome {
   const printBlocked = printResults
     .filter((row) => row.decision.reason === 'print_blocked')
     .map((row) => row.form);
+  if (printResults.length > 0) {
+    notes.push(`Print was checked for every relevant form (${printResults.length}), not a sample.`);
+  }
   if (globalHide && printBlocked.length > 0 && printable.length === 0) {
     cannot.push(
       'Cannot print any form. A hidden column applies to every form, and the printed file is not filtered.',
     );
   } else if (printBlocked.length > 0 && printable.length > 0) {
-    can.push(`Can print ${sentence(printable.map(formChoice))}. The printed file is not filtered.`);
+    can.push(
+      `Can print ${printable.length} of ${printResults.length} forms. The printed file is not filtered.`,
+    );
     cannot.push(`Cannot print ${sentence(printBlocked.map(formChoice))}.`);
   } else if (printBlocked.length > 0) {
     cannot.push(`Cannot print ${sentence(printBlocked.map(formChoice))}.`);
   } else if (printable.length > 0 && hides.length > 0) {
     can.push(
-      `Can print ${sentence(printable.map(formChoice))}. The printed file is not filtered, so a hidden column can appear on paper.`,
+      `Can print all ${printable.length} relevant forms. The printed file is not filtered, so a hidden column can appear on paper.`,
     );
   } else if (hides.length === 0 && printable.length > 0) {
     notes.push(
@@ -541,8 +561,31 @@ function formGrants(grants: Grant[]): {
 
 function printProbeForms(forms: ReturnType<typeof formGrants>): string[] {
   if (forms.starDenied) return [];
-  if (forms.starAllowed) return ['CUSTOMERS', 'LOGPART', 'ORDERS', 'AINVOICES', 'SUPPLIERS'];
-  return forms.open.filter((form) => !form.endsWith('_SUBFORM')).slice(0, 20);
+  if (forms.starAllowed) {
+    return knownForms().filter((form) => !form.endsWith('_SUBFORM'));
+  }
+  return forms.open.filter((form) => !form.endsWith('_SUBFORM'));
+}
+
+function attachmentRequirementNote(
+  principal: Principal,
+  forms: ReturnType<typeof formGrants>,
+): string {
+  const parents = forms.starAllowed
+    ? ['LOGPART', 'ORDERS', 'AINVOICES', 'IMPFILES']
+    : forms.open.filter((form) => !form.endsWith('_SUBFORM'));
+  const gaps = new Set<string>();
+  for (const form of parents) {
+    const decision = decide(principal, 'priority_list_attachments', { entityType: form });
+    if (
+      decision.reason === 'entity_denied' &&
+      (decision.detail === 'EXTFILES_SUBFORM' || decision.detail === 'PARTEXTFILE_SUBFORM')
+    ) {
+      gaps.add(`${formChoice(form)} needs ${decision.detail}`);
+    }
+  }
+  if (gaps.size === 0) return '';
+  return `Attachment tools need the attachment lines as well: ${sentence([...gaps])}. Parts / Items use PARTEXTFILE_SUBFORM. Most other forms use EXTFILES_SUBFORM.`;
 }
 
 function headlineFrom(can: string[], cannot: string[]): string {

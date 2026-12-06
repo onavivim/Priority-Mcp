@@ -43,7 +43,7 @@ describe('names', () => {
       }).displayName,
     ).toBe('עדה לוי');
     expect(() => store.createRole('sales!', '')).toThrow(/Hebrew or unaccented Latin/);
-    expect(() => store.createRole('sales\u202E', '')).toThrow(/Hebrew or unaccented Latin/);
+    expect(() => store.createRole('sales\u202E', '')).toThrow(/control, format, or hidden/);
     expect(() => store.createRole('аdmin', '')).toThrow(/Hebrew or unaccented Latin/);
     expect(() => store.createRole('админ', '')).toThrow(/Hebrew or unaccented Latin/);
     expect(() => store.createRole('αδμιν', '')).toThrow(/Hebrew or unaccented Latin/);

@@ -426,6 +426,13 @@ describe('audit retention clock', () => {
         retain_ms: number;
       };
       expect(Number(kept.retain_ms)).toBe(90 * day);
+      shorter.db
+        .prepare(
+          `INSERT INTO audit_log
+           (at, user_id, username, transport, kind, name, arguments_json, decision, reason, status, duration_ms, detail)
+           VALUES (?, 'ada', 'ada', 'http', 'tool', 'ancient', '{}', 'allow', 'allow', 'ok', 0, '')`,
+        )
+        .run(Date.now() - 91 * day);
       shorter.audit({
         userId: 'ada',
         username: 'ada',
@@ -439,11 +446,44 @@ describe('audit retention clock', () => {
         durationMs: 1,
       });
       expect(shorter.listAudit({ name: 'priority_healthcheck' })).toHaveLength(1);
+      expect(shorter.listAudit({ name: 'ancient' })).toHaveLength(0);
+      expect(shorter.listAudit({ name: 'audit_retention_ignored' }).length).toBeGreaterThan(0);
       shorter.close();
     } finally {
       console.error = original;
     }
     expect(errors.join('\n')).toMatch(/Keeping the stored audit retention \(90 days\)/);
+    expect(errors.join('\n')).toMatch(/is longer/);
+    expect(errors.join('\n')).toMatch(/is shorter/);
+  });
+
+  it('deletes the oldest audit rows past PRIORITY_AUDIT_MAX_ROWS and keeps newer ones', () => {
+    const store = new AuthzStore(':memory:', () => Date.now(), {
+      retainMs: 90 * 24 * 60 * 60 * 1000,
+      maxRows: 2,
+      auditPerMinute: 100,
+    });
+    const write = (name: string) =>
+      store.audit({
+        userId: 'ada',
+        username: 'ada',
+        transport: 'http',
+        kind: 'tool',
+        name,
+        arguments: {},
+        decision: 'allow',
+        reason: 'allow',
+        status: 'ok',
+        durationMs: 1,
+      });
+    write('one');
+    write('two');
+    write('three');
+    write('four');
+    const names = store.listAudit({ limit: 10 }).map((row) => row.name);
+    expect(names).toEqual(['four', 'three']);
+    expect(() => store.db.exec("DELETE FROM audit_log WHERE name='four'")).toThrow(/append-only/);
+    store.close();
   });
 });
 

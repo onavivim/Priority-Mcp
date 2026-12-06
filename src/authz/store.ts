@@ -85,7 +85,12 @@ const LABEL = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}$/u;
 /** Role names stay in Hebrew or Latin so a Cyrillic or Greek lookalike cannot impersonate one. */
 const ROLE_NAME = /^[\p{Script=Hebrew}A-Za-z0-9][\p{Script=Hebrew}A-Za-z0-9 _-]{0,63}$/u;
 
-const BIDI_OR_INVISIBLE = /[\u202A-\u202E\u2066-\u2069\u200B-\u200F\uFEFF]/u;
+/**
+ * Hidden, control, and format characters. Hebrew letters stay allowed.
+ * Covers bidi overrides, zero-width and word-joiner characters, soft hyphen,
+ * the combining grapheme joiner, line and paragraph separators, and Unicode tags.
+ */
+const FORBIDDEN_TEXT = /[\p{Cc}\p{Cf}\u2028\u2029\u{E0000}-\u{E007F}]|\u034F/u;
 const LOGIN_WINDOW_MS = 15 * 60_000;
 const ACCOUNT_SLOW_MS = 1000;
 /** Positive audit retention cannot be shorter than this. Matches PRIORITY_AUDIT_RETAIN_DAYS. */
@@ -97,14 +102,16 @@ function requireLabel(value: string, kind: 'Role name' | 'Display name'): string
   if (
     chars.length < 1 ||
     chars.length > 64 ||
-    BIDI_OR_INVISIBLE.test(trimmed) ||
+    FORBIDDEN_TEXT.test(trimmed) ||
     (kind === 'Role name' ? !ROLE_NAME.test(trimmed) : !LABEL.test(trimmed))
   ) {
     throw new AuthzError(
       400,
-      kind === 'Role name'
-        ? 'Role name must be 1–64 characters: Hebrew or unaccented Latin letters (A–Z), digits, spaces, hyphens, or underscores. Accented letters such as é are not accepted.'
-        : `${kind} must be 1–64 characters: letters (any language), digits, spaces, dots, hyphens, or underscores.`,
+      FORBIDDEN_TEXT.test(trimmed)
+        ? `${kind} cannot contain control, format, or hidden characters.`
+        : kind === 'Role name'
+          ? 'Role name must be 1–64 characters: Hebrew or unaccented Latin letters (A–Z), digits, spaces, hyphens, or underscores. Accented letters such as é are not accepted.'
+          : `${kind} must be 1–64 characters: letters (any language), digits, spaces, dots, hyphens, or underscores.`,
     );
   }
   return trimmed;
@@ -112,10 +119,10 @@ function requireLabel(value: string, kind: 'Role name' | 'Display name'): string
 
 function requireDescription(value: string): string {
   const trimmed = value.normalize('NFC').trim().slice(0, 200);
-  if (BIDI_OR_INVISIBLE.test(trimmed)) {
+  if (FORBIDDEN_TEXT.test(trimmed)) {
     throw new AuthzError(
       400,
-      'Role description cannot contain hidden or bidirectional characters.',
+      'Role description cannot contain control, format, or hidden characters.',
     );
   }
   return trimmed;
@@ -125,6 +132,12 @@ function requireDescription(value: string): string {
  * Permissions and audit database for one on-prem server.
  * node:sqlite, WAL, mode 0600. Separate from the demo portal database in src/web.
  */
+function configuredIsLonger(configuredMs: number, storedMs: number): boolean {
+  if (configuredMs <= 0) return storedMs > 0;
+  if (storedMs <= 0) return false;
+  return configuredMs > storedMs;
+}
+
 function retainMsFromDays(value: string | undefined): number {
   const day = 24 * 60 * 60 * 1000;
   if (!value?.trim()) return 90 * day;
@@ -157,6 +170,8 @@ export function authzLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): {
 
 export class AuthzStore {
   readonly db: DatabaseSync;
+  /** Retention actually used for purge. The stored value wins when the config was rejected. */
+  private effectiveRetainMs = 0;
   constructor(
     path: string,
     readonly now: () => number = Date.now,
@@ -301,25 +316,64 @@ export class AuthzStore {
     this.migratePermissionScope();
     this.migrateRoleNameKey();
     this.migrateLoginTables();
-    const retainMs = this.limits.retainMs ?? 90 * 24 * 60 * 60 * 1000;
+    this.applyConfiguredRetention();
+    this.syncMaxRows();
+  }
+
+  private readRetainMs(): number {
+    const stored = this.db.prepare('SELECT retain_ms FROM audit_retention WHERE id=1').get() as
+      | { retain_ms?: number }
+      | undefined;
+    return Number(stored?.retain_ms ?? 0);
+  }
+
+  /**
+   * The trigger refuses a shorter retention and also refuses a longer one once the
+   * cutoff has moved forward. Purge keeps using the stored value either way.
+   */
+  private applyConfiguredRetention() {
+    const configured = this.limits.retainMs ?? 90 * 24 * 60 * 60 * 1000;
     try {
-      if (retainMs <= 0) {
+      if (configured <= 0) {
         this.db.prepare('UPDATE audit_retention SET cutoff_ms=0, retain_ms=0 WHERE id=1').run();
       } else {
-        this.db.prepare('UPDATE audit_retention SET retain_ms=? WHERE id=1').run(retainMs);
+        this.db.prepare('UPDATE audit_retention SET retain_ms=? WHERE id=1').run(configured);
       }
+      this.effectiveRetainMs = configured;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (!/retention|cutoff/i.test(message)) throw error;
-      const stored = this.db.prepare('SELECT retain_ms FROM audit_retention WHERE id=1').get() as
-        | { retain_ms?: number }
-        | undefined;
-      const storedMs = Number(stored?.retain_ms ?? 0);
+      const storedMs = this.readRetainMs();
+      this.effectiveRetainMs = storedMs;
+      if (storedMs === configured) return;
+      const comparison = configuredIsLonger(configured, storedMs) ? 'longer' : 'shorter';
       const storedDays = storedMs / (24 * 60 * 60 * 1000);
       console.error(
-        `Keeping the stored audit retention (${storedDays} days). The configured PRIORITY_AUDIT_RETAIN_DAYS would shorten it, and the audit log refuses a shorter retention.`,
+        `Keeping the stored audit retention (${storedDays} days). The configured PRIORITY_AUDIT_RETAIN_DAYS is ${comparison}, and that value was ignored.`,
       );
+      this.insertAudit({
+        userId: null,
+        username: 'system',
+        transport: 'system',
+        kind: 'admin',
+        name: 'audit_retention_ignored',
+        arguments: {
+          configuredRetainMs: configured,
+          storedRetainMs: storedMs,
+          comparison,
+        },
+        decision: 'deny',
+        reason: 'retention_kept',
+        status: 'ok',
+        durationMs: 0,
+        detail: `configured retention is ${comparison} than the stored value`,
+      });
     }
+  }
+
+  private syncMaxRows() {
+    const maxRows = this.limits.maxRows ?? 100_000;
+    this.db.prepare('UPDATE audit_retention SET max_rows=? WHERE id=1').run(maxRows);
   }
 
   private migrateAuditRetention() {
@@ -329,11 +383,15 @@ export class AuthzStore {
     if (!columns.some((column) => column.name === 'retain_ms')) {
       this.db.exec('ALTER TABLE audit_retention ADD COLUMN retain_ms INTEGER NOT NULL DEFAULT 0');
     }
+    if (!columns.some((column) => column.name === 'max_rows')) {
+      this.db.exec('ALTER TABLE audit_retention ADD COLUMN max_rows INTEGER NOT NULL DEFAULT 0');
+    }
     this.db.exec(`
       DROP TRIGGER IF EXISTS audit_retention_cutoff;
       CREATE TRIGGER audit_retention_cutoff BEFORE UPDATE ON audit_retention
         WHEN NOT (
-          (OLD.retain_ms <= 0 AND NEW.retain_ms <= 0 AND NEW.cutoff_ms = 0)
+          (OLD.retain_ms = NEW.retain_ms AND OLD.cutoff_ms = NEW.cutoff_ms)
+          OR (OLD.retain_ms <= 0 AND NEW.retain_ms <= 0 AND NEW.cutoff_ms = 0)
           OR (
             NEW.retain_ms >= CASE
               WHEN OLD.retain_ms > 0 THEN OLD.retain_ms
@@ -348,6 +406,21 @@ export class AuthzStore {
         BEGIN
           SELECT RAISE(ABORT, 'Audit retention cutoff cannot move backward or past the retention line');
         END;
+      DROP TRIGGER IF EXISTS audit_log_no_delete;
+      CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
+        WHEN NOT (
+          (
+            COALESCE((SELECT cutoff_ms FROM audit_retention WHERE id = 1), 0) > 0
+            AND OLD.at < COALESCE((SELECT cutoff_ms FROM audit_retention WHERE id = 1), 0)
+          )
+          OR (
+            COALESCE((SELECT max_rows FROM audit_retention WHERE id = 1), 0) > 0
+            AND (
+              SELECT COUNT(*) FROM audit_log WHERE id > OLD.id
+            ) >= COALESCE((SELECT max_rows FROM audit_retention WHERE id = 1), 0)
+          )
+        )
+        BEGIN SELECT RAISE(ABORT, 'Audit log is append-only'); END;
     `);
   }
 
@@ -1083,19 +1156,49 @@ export class AuthzStore {
    */
   private purgeAgedAudit() {
     try {
-      const retainMs = this.limits.retainMs ?? 90 * 24 * 60 * 60_000;
+      const retainMs = this.effectiveRetainMs;
       if (retainMs <= 0) {
-        this.db.prepare('UPDATE audit_retention SET cutoff_ms=0, retain_ms=0 WHERE id=1').run();
-        return;
+        try {
+          this.db.prepare('UPDATE audit_retention SET cutoff_ms=0, retain_ms=0 WHERE id=1').run();
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (!/retention|cutoff/i.test(message)) throw error;
+          const stored = this.readRetainMs();
+          if (stored > 0) this.purgeWithRetain(stored);
+        }
+      } else {
+        this.purgeWithRetain(retainMs);
       }
-      const cutoff = this.now() - retainMs;
-      this.db
-        .prepare('UPDATE audit_retention SET cutoff_ms=?, retain_ms=? WHERE id=1')
-        .run(cutoff, retainMs);
-      this.db.prepare('DELETE FROM audit_log WHERE at < ?').run(cutoff - 2000);
+      this.enforceMaxRows();
     } catch {
       // Best effort. The event is already inserted.
     }
+  }
+
+  private purgeWithRetain(retainMs: number) {
+    const cutoff = this.now() - retainMs;
+    this.db
+      .prepare('UPDATE audit_retention SET cutoff_ms=?, retain_ms=? WHERE id=1')
+      .run(cutoff, retainMs);
+    this.db.prepare('DELETE FROM audit_log WHERE at < ?').run(cutoff - 2000);
+  }
+
+  /** Drop the oldest rows past PRIORITY_AUDIT_MAX_ROWS. Newer rows stay. */
+  private enforceMaxRows() {
+    const maxRows = this.limits.maxRows ?? 100_000;
+    if (!Number.isFinite(maxRows) || maxRows < 1) return;
+    const row = this.db.prepare('SELECT COUNT(*) AS n FROM audit_log').get() as
+      | { n?: number }
+      | undefined;
+    const count = Number(row?.n ?? 0);
+    if (count <= maxRows) return;
+    this.db
+      .prepare(
+        `DELETE FROM audit_log WHERE id IN (
+           SELECT id FROM audit_log ORDER BY id ASC LIMIT ?
+         )`,
+      )
+      .run(count - maxRows);
   }
 
   createAdminSession(userId: string): { token: string; csrf: string } {
