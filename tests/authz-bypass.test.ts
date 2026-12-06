@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -9,7 +10,7 @@ import { AdminAuth } from '../src/admin/auth.js';
 import { decide } from '../src/authz/evaluate.js';
 import { prepareRawOData } from '../src/authz/odata-query.js';
 import { hashPassword } from '../src/authz/password.js';
-import { AuthzStore } from '../src/authz/store.js';
+import { AuthzStore, authzLimitsFromEnv } from '../src/authz/store.js';
 import type { Grant, Principal } from '../src/authz/types.js';
 import { PriorityClient } from '../src/client/priority-client.js';
 import { createServer } from '../src/server.js';
@@ -509,16 +510,18 @@ describe('audit retention clock', () => {
     store.close();
 
     const cappedStore = new AuthzStore(':memory:', () => now, {
-      retainMs: 90 * day,
+      retainMs: 7 * day,
       maxRows: 10_000,
       auditPerMinute: 100,
     });
     const plant = cappedStore.db.prepare(
       `INSERT INTO audit_log
        (at, user_id, username, transport, kind, name, arguments_json, decision, reason, status, duration_ms, detail)
-       VALUES (?, 'ada', 'ada', 'http', 'tool', 'old', '{}', 'allow', 'allow', 'ok', 0, '')`,
+       VALUES (?, 'ada', 'ada', 'http', 'tool', ?, '{}', 'allow', 'allow', 'ok', 0, '')`,
     );
-    for (let index = 0; index < 10_500; index += 1) plant.run(now - 8 * day);
+    plant.run(now - 3 * day, 'still-kept');
+    for (let index = 0; index < 10_500; index += 1) plant.run(now - 7 * day - 1000, 'aged');
+    const started = Date.now();
     cappedStore.audit({
       userId: 'ada',
       username: 'ada',
@@ -531,13 +534,203 @@ describe('audit retention clock', () => {
       status: 'ok',
       durationMs: 1,
     });
+    expect(Date.now() - started).toBeLessThan(2_000);
     const capped = cappedStore.listAudit({ name: 'audit_rows_capped' });
     expect(capped).toHaveLength(1);
     expect(capped[0]?.argumentsJson).toContain('"deleted":500');
     expect(capped[0]?.argumentsJson).toMatch(/"fromId":\d+/);
     expect(capped[0]?.argumentsJson).toMatch(/"toId":\d+/);
     expect(cappedStore.listAudit({ name: 'after-cap' })).toHaveLength(1);
+    expect(cappedStore.listAudit({ name: 'still-kept' })).toHaveLength(1);
     cappedStore.close();
+  });
+
+  it('blocks deleting, inserting, replacing, or upserting the audit settings row', () => {
+    const store = new AuthzStore(':memory:', () => Date.now(), { auditPerMinute: 100 });
+    const statements = [
+      'DELETE FROM audit_retention',
+      'INSERT INTO audit_retention (id, cutoff_ms, retain_ms, max_rows) VALUES (1, 0, 0, 0)',
+      'INSERT OR REPLACE INTO audit_retention (id, cutoff_ms, retain_ms, max_rows) VALUES (1, 0, 0, 0)',
+      'INSERT OR IGNORE INTO audit_retention (id, cutoff_ms, retain_ms, max_rows) VALUES (1, 0, 0, 0)',
+      'INSERT OR ABORT INTO audit_retention (id, cutoff_ms, retain_ms, max_rows) VALUES (1, 0, 0, 0)',
+      'INSERT OR FAIL INTO audit_retention (id, cutoff_ms, retain_ms, max_rows) VALUES (1, 0, 0, 0)',
+      'INSERT OR ROLLBACK INTO audit_retention (id, cutoff_ms, retain_ms, max_rows) VALUES (1, 0, 0, 0)',
+      'REPLACE INTO audit_retention (id, cutoff_ms, retain_ms, max_rows) VALUES (1, 0, 0, 0)',
+      `INSERT INTO audit_retention (id, cutoff_ms, retain_ms, max_rows) VALUES (1, 0, 0, 0)
+       ON CONFLICT(id) DO UPDATE SET cutoff_ms=0, retain_ms=0, max_rows=0`,
+      `INSERT INTO audit_retention (id, cutoff_ms, retain_ms, max_rows) VALUES (1, 0, 0, 0)
+       ON CONFLICT(id) DO NOTHING`,
+    ];
+    for (const statement of statements) {
+      expect(() => store.db.exec(statement)).toThrow(/cannot be replaced/);
+    }
+    const count = store.db.prepare('SELECT COUNT(*) AS n FROM audit_retention').get() as {
+      n: number;
+    };
+    expect(Number(count.n)).toBe(1);
+    store.close();
+  });
+
+  it('seeds a missing audit settings row on startup', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'priority-retain-missing-'));
+    const dbPath = join(dir, 'authz.sqlite');
+    const first = new AuthzStore(dbPath, () => Date.now(), { auditPerMinute: 100 });
+    first.close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      DROP TRIGGER IF EXISTS audit_retention_no_delete;
+      DELETE FROM audit_retention;
+    `);
+    raw.close();
+    const again = new AuthzStore(dbPath, () => Date.now(), { auditPerMinute: 100 });
+    const count = again.db.prepare('SELECT COUNT(*) AS n FROM audit_retention').get() as {
+      n: number;
+    };
+    expect(Number(count.n)).toBe(1);
+    expect(() => again.db.exec('DELETE FROM audit_retention')).toThrow(/cannot be replaced/);
+    again.close();
+  });
+
+  it('migrates an older audit database that has no settings-row triggers', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'priority-retain-old-'));
+    const dbPath = join(dir, 'authz.sqlite');
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE audit_retention (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        cutoff_ms INTEGER NOT NULL,
+        retain_ms INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO audit_retention (id, cutoff_ms, retain_ms) VALUES (1, 0, 0);
+    `);
+    raw.close();
+    const store = new AuthzStore(dbPath, () => Date.now(), { auditPerMinute: 100 });
+    const row = store.db.prepare('SELECT COUNT(*) AS n FROM audit_retention').get() as {
+      n: number;
+    };
+    expect(Number(row.n)).toBe(1);
+    const columns = store.db.prepare('PRAGMA table_info(audit_retention)').all() as Array<{
+      name?: string;
+    }>;
+    expect(columns.some((column) => column.name === 'max_rows')).toBe(true);
+    expect(() => store.db.exec('DELETE FROM audit_retention')).toThrow(/cannot be replaced/);
+    expect(() =>
+      store.db.exec(
+        'INSERT OR REPLACE INTO audit_retention (id, cutoff_ms, retain_ms, max_rows) VALUES (1, 1, 0, 0)',
+      ),
+    ).toThrow(/cannot be replaced/);
+    store.close();
+  });
+
+  it('does not let padding past the cap delete rows inside a 90-day retention', () => {
+    const day = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    const store = new AuthzStore(':memory:', () => now, {
+      retainMs: 90 * day,
+      maxRows: 10_000,
+      auditPerMinute: 100,
+    });
+    const plant = store.db.prepare(
+      `INSERT INTO audit_log
+       (at, user_id, username, transport, kind, name, arguments_json, decision, reason, status, duration_ms, detail)
+       VALUES (?, 'ada', 'ada', 'http', 'tool', ?, '{}', 'allow', 'allow', 'ok', 0, '')`,
+    );
+    plant.run(now - 8 * day, 'inside-8');
+    plant.run(now - 30 * day, 'inside-30');
+    plant.run(now - 89 * day, 'inside-89');
+    for (let index = 0; index < 10_000; index += 1) plant.run(now, 'pad');
+    store.audit({
+      userId: 'ada',
+      username: 'ada',
+      transport: 'http',
+      kind: 'tool',
+      name: 'after-pad',
+      arguments: {},
+      decision: 'allow',
+      reason: 'allow',
+      status: 'ok',
+      durationMs: 1,
+    });
+    expect(store.listAudit({ name: 'inside-8' })).toHaveLength(1);
+    expect(store.listAudit({ name: 'inside-30' })).toHaveLength(1);
+    expect(store.listAudit({ name: 'inside-89' })).toHaveLength(1);
+    expect(store.listAudit({ name: 'audit_rows_capped' })).toHaveLength(0);
+    store.close();
+  });
+
+  it('clamps a huge PRIORITY_AUDIT_MAX_ROWS and records a cap that cannot be lowered', () => {
+    expect(authzLimitsFromEnv({}).maxRows).toBe(100_000);
+    expect(authzLimitsFromEnv({ PRIORITY_AUDIT_MAX_ROWS: '' }).maxRows).toBe(100_000);
+    for (const raw of ['Infinity', 'NaN', '0', '-3', 'nope']) {
+      expect(authzLimitsFromEnv({ PRIORITY_AUDIT_MAX_ROWS: raw }).maxRows).toBe(100_000);
+    }
+    expect(authzLimitsFromEnv({ PRIORITY_AUDIT_MAX_ROWS: '50' }).maxRows).toBe(10_000);
+    expect(authzLimitsFromEnv({ PRIORITY_AUDIT_MAX_ROWS: '25000.9' }).maxRows).toBe(25_000);
+    const limits = authzLimitsFromEnv({ PRIORITY_AUDIT_MAX_ROWS: '1e21' });
+    expect(limits.maxRows).toBe(Number.MAX_SAFE_INTEGER);
+    const dir = mkdtempSync(join(tmpdir(), 'priority-cap-'));
+    const dbPath = join(dir, 'authz.sqlite');
+    const notes: string[] = [];
+    const original = console.error;
+    console.error = (message?: unknown) => {
+      notes.push(String(message ?? ''));
+    };
+    try {
+      const raised = new AuthzStore(dbPath, () => Date.now(), limits);
+      const stored = raised.db.prepare('SELECT max_rows FROM audit_retention WHERE id=1').get() as {
+        max_rows: number;
+      };
+      expect(Number(stored.max_rows)).toBe(Number.MAX_SAFE_INTEGER);
+      expect(notes.join('\n')).toContain('1e21');
+      expect(notes.join('\n')).not.toMatch(/below its floor/);
+      raised.close();
+      notes.length = 0;
+      const floored = new AuthzStore(
+        ':memory:',
+        () => Date.now(),
+        authzLimitsFromEnv({
+          PRIORITY_AUDIT_MAX_ROWS: '50',
+        }),
+      );
+      expect(notes.join('\n')).toMatch(/below 10000/);
+      expect(notes.join('\n')).toContain('50');
+      const floorCap = floored.db
+        .prepare('SELECT max_rows FROM audit_retention WHERE id=1')
+        .get() as {
+        max_rows: number;
+      };
+      expect(Number(floorCap.max_rows)).toBe(10_000);
+      floored.close();
+      notes.length = 0;
+      const invalid = new AuthzStore(
+        ':memory:',
+        () => Date.now(),
+        authzLimitsFromEnv({
+          PRIORITY_AUDIT_MAX_ROWS: 'Infinity',
+        }),
+      );
+      expect(notes.join('\n')).toMatch(/not a positive finite number/);
+      expect(notes.join('\n')).toContain('Infinity');
+      expect(notes.join('\n')).toContain('100000');
+      const invalidCap = invalid.db
+        .prepare('SELECT max_rows FROM audit_retention WHERE id=1')
+        .get() as { max_rows: number };
+      expect(Number(invalidCap.max_rows)).toBe(100_000);
+      invalid.close();
+      notes.length = 0;
+      const lower = new AuthzStore(dbPath, () => Date.now(), { maxRows: 10_000 });
+      expect(lower.listAudit({ name: 'audit_cap_ignored' })).toHaveLength(1);
+      const kept = lower.db.prepare('SELECT max_rows FROM audit_retention WHERE id=1').get() as {
+        max_rows: number;
+      };
+      expect(Number(kept.max_rows)).toBe(Number.MAX_SAFE_INTEGER);
+      lower.close();
+      const again = new AuthzStore(dbPath, () => Date.now(), { maxRows: 10_000 });
+      expect(again.listAudit({ name: 'audit_cap_ignored' })).toHaveLength(1);
+      again.close();
+    } finally {
+      console.error = original;
+    }
   });
 
   it('does not repeat an identical audit_retention_ignored row', () => {
