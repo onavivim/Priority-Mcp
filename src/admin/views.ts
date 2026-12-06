@@ -248,11 +248,15 @@ export function userPage(
     ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}
     ${issuedBlock(issuedToken)}
     ${userConfirm(session.csrf, user, roles, permissions, tokens, confirm)}
-    ${outcomeBlock(
-      'What this person can do',
-      'Roles and personal exceptions are combined. A personal exception replaces the role for that exact item. A block wins over an allow of the same item.',
-      outcome,
-    )}
+    ${
+      user.disabled
+        ? '<section class="outcome"><h2>Disabled — cannot use any tool</h2><p>Their token does not work until you enable them. The permissions below are kept and apply again after that.</p></section>'
+        : outcomeBlock(
+            'What this person can do',
+            'Roles and personal exceptions are combined. A personal exception replaces the role for that exact item. A block wins over an allow of the same item.',
+            outcome,
+          )
+    }
     <section class="card"><h2>Roles</h2>
       <p class="muted">A role is a job. This person can have more than one. Removing a role does not delete the role, and it does not delete personal exceptions.</p>
       ${roleAssignment(session.csrf, user, roles, allRoles)}

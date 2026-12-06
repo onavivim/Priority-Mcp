@@ -1,10 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createAdminApp } from '../src/admin/app.js';
-import { describeOutcome } from '../src/admin/copy.js';
+import { STARTERS, describeOutcome } from '../src/admin/copy.js';
 import { fieldNamesInMetadata } from '../src/admin/metadata.js';
+import { catalogSummary } from '../src/authz/catalog.js';
+import { decide } from '../src/authz/evaluate.js';
 import { hashPassword } from '../src/authz/password.js';
 import { AuthzStore } from '../src/authz/store.js';
+import type { Grant, Principal } from '../src/authz/types.js';
 
 const origin = 'http://127.0.0.1:8787';
 const password = `Admin-${randomBytes(18).toString('base64url')}`;
@@ -323,7 +326,8 @@ describe('admin UI', () => {
     expect(roleHtml).toContain('Parts / Items (LOGPART)');
     expect(roleHtml).toContain('Customers (CUSTOMERS)');
     expect(roleHtml).toContain('All price and cost columns');
-    expect(roleHtml).toContain('Cannot print a form that includes a hidden field');
+    expect(roleHtml).toContain('Cannot print any form');
+    expect(roleHtml).not.toContain('includes a hidden field');
     expect(roleHtml).toContain('Use this setup');
 
     const userPage = await app.request(`${origin}/users/${person.id}`, {
@@ -388,6 +392,46 @@ describe('admin UI', () => {
     expect(again.status).toBe(303);
     expect(store.permissionsFor('role', role.id)).toHaveLength(5);
   });
+
+  it('rejects a suggested setup on a person and shows a disabled person as unable to use tools', async () => {
+    const { store, app } = boot();
+    open.push(store);
+    const role = store.createRole('Warehouse', 'Looks up stock, cannot see prices');
+    expect(() => store.createRole('Hidden', 'left\u202Eright')).toThrow(/bidirectional|hidden/i);
+    expect(() => store.createRole('Zero', 'wide\u200Bname')).toThrow(/bidirectional|hidden/i);
+    const person = store.createUser({
+      username: 'dana',
+      displayName: 'Dana',
+      isAdmin: false,
+      passwordHash: null,
+    });
+    const session = await signIn(app);
+    const page = await app.request(`${origin}/users/${person.id}`, {
+      headers: { cookie: session },
+    });
+    const html = await page.text();
+    const posted = await app.request(`${origin}/users/${person.id}/permissions`, {
+      method: 'POST',
+      headers: {
+        origin,
+        cookie: session,
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ csrf: hidden(html, 'csrf'), starter: 'warehouse-reader' }),
+    });
+    expect(posted.status).toBe(400);
+    expect(await posted.text()).toContain('only be added to a role');
+    expect(store.permissionsFor('user', person.id)).toHaveLength(0);
+    expect(store.permissionsFor('role', role.id)).toHaveLength(0);
+
+    store.setDisabled(person.id, true);
+    const disabled = await app.request(`${origin}/users/${person.id}`, {
+      headers: { cookie: session },
+    });
+    const disabledHtml = await disabled.text();
+    expect(disabledHtml).toContain('Disabled — cannot use any tool');
+    expect(disabledHtml).not.toContain('What this person can do');
+  });
 });
 
 describe('permission summary', () => {
@@ -400,16 +444,156 @@ describe('permission summary', () => {
     ]);
     expect(outcome.headline).toContain('Parts / Items');
     expect(outcome.headline).toContain('Customers');
-    expect(outcome.can.join(' ')).toContain('Look up records');
     expect(outcome.cannot.join(' ')).toContain('All price and cost columns');
-    expect(outcome.cannot.join(' ')).toContain('Cannot print');
+    expect(outcome.cannot.join(' ')).toContain('Cannot print any form');
     expect(outcome.can.join(' ')).not.toContain('accounting');
+    expect(outcome.allowedTools).toContain('priority_list_customers');
+    expect(outcome.allowedTools).not.toContain('priority_print_document');
   });
 
   it('says nothing is allowed when a role has no grants', () => {
     expect(describeOutcome([]).headline).toBe('Nothing is allowed yet.');
+    expect(describeOutcome([]).allowedTools).toEqual([]);
+  });
+
+  it('matches decide() for accounting and import without requiring look up', () => {
+    const grants: Grant[] = [
+      { effect: 'allow', scope: 'access', value: 'write' },
+      { effect: 'allow', scope: 'access', value: 'accounting' },
+      { effect: 'allow', scope: 'access', value: 'import' },
+      { effect: 'allow', scope: 'entity', value: '*' },
+    ];
+    const outcome = describeOutcome(grants);
+    expect(outcome.allowedTools).toEqual(toolsDecideAllows(grants));
+    for (const name of [
+      'acct_je_draft',
+      'acct_ap_payment_draft',
+      'pinvoice_create',
+      'impfile_update',
+    ]) {
+      expect(outcome.allowedTools).toContain(name);
+      expect(outcome.can.join('\n')).toContain(name);
+    }
+    const text = [...outcome.can, ...outcome.cannot, ...outcome.notes].join('\n');
+    expect(text).not.toMatch(/need Look up records/i);
+    expect(text).not.toMatch(/Accounting tools are refused/);
+    expect(text).not.toMatch(/Import-file tools are refused/);
+    expect(text).not.toContain('Use accounting tools');
+  });
+
+  it('matches decide() for irreversible accounting tools and does not invent irreversible access', () => {
+    const withForms: Grant[] = [
+      { effect: 'allow', scope: 'access', value: 'irreversible' },
+      { effect: 'allow', scope: 'access', value: 'accounting' },
+      { effect: 'allow', scope: 'entity', value: '*' },
+    ];
+    const posted = describeOutcome(withForms);
+    expect(posted.allowedTools).toEqual(toolsDecideAllows(withForms));
+    for (const name of ['acct_je_post', 'acct_je_reverse', 'acct_vat_export']) {
+      expect(posted.allowedTools).toContain(name);
+      expect(posted.can.join('\n')).toContain(name);
+    }
+    expect(posted.allowedTools).not.toContain('acct_je_draft');
+
+    const alone = describeOutcome([{ effect: 'allow', scope: 'access', value: 'irreversible' }]);
+    expect(alone.allowedTools).toEqual([]);
+    expect(alone.allowedTools).toEqual(toolsDecideAllows(aloneGrants()));
+    const text = [...alone.can, ...alone.cannot, ...alone.notes, alone.headline].join('\n');
+    expect(text).not.toContain('post, approve, close');
+    expect(text).toContain('Cannot open a Priority form yet');
+    expect(decide(principalOf(aloneGrants()), 'acct_je_post', undefined).allow).toBe(false);
+  });
+
+  it('does not say accounting tools can run when decide() denies them for missing forms', () => {
+    const grants: Grant[] = [
+      { effect: 'allow', scope: 'access', value: 'read' },
+      { effect: 'allow', scope: 'access', value: 'accounting' },
+    ];
+    const outcome = describeOutcome(grants);
+    expect(outcome.allowedTools).toEqual(toolsDecideAllows(grants));
+    expect(outcome.allowedTools).not.toContain('acct_ledger');
+    const text = [...outcome.can, ...outcome.cannot].join('\n');
+    expect(text).not.toContain('Use accounting tools');
+    expect(text).toContain('None of these Accounting tools can run yet');
+    expect(text).toContain('acct_ledger');
+    expect(text).not.toMatch(/Accounting tools are refused/);
+    expect(decide(principalOf(grants), 'acct_ledger', undefined, { listOnly: true }).allow).toBe(
+      false,
+    );
+  });
+
+  it('notes that sales orders need order lines when decide() denies priority_get_order', () => {
+    const grants: Grant[] = [
+      { effect: 'allow', scope: 'access', value: 'read' },
+      { effect: 'allow', scope: 'entity', value: 'ORDERS' },
+    ];
+    const outcome = describeOutcome(grants);
+    expect(outcome.allowedTools).toEqual(toolsDecideAllows(grants));
+    expect(outcome.allowedTools).not.toContain('priority_get_order');
+    expect(outcome.notes.join(' ')).toContain('ORDERITEMS_SUBFORM');
+    expect(
+      decide(principalOf(grants), 'priority_get_order', undefined, { listOnly: true }),
+    ).toEqual({ allow: false, reason: 'entity_denied', detail: 'ORDERITEMS_SUBFORM' });
+  });
+
+  it('says a global field hide blocks printing on every form', () => {
+    const grants: Grant[] = [
+      { effect: 'allow', scope: 'access', value: 'read' },
+      { effect: 'allow', scope: 'entity', value: 'LOGPART' },
+      { effect: 'allow', scope: 'entity', value: 'CUSTOMERS' },
+      { effect: 'deny', scope: 'field', value: 'sensitive-cost-price' },
+    ];
+    const outcome = describeOutcome(grants);
+    const text = [...outcome.can, ...outcome.cannot, ...outcome.notes].join('\n');
+    expect(text).toContain('Cannot print any form');
+    expect(text).toContain('every form');
+    expect(text).not.toContain('includes a hidden field');
+    const person = principalOf(grants);
+    expect(decide(person, 'priority_print_document', { form: 'CUSTOMERS' }).reason).toBe(
+      'print_blocked',
+    );
+    expect(decide(person, 'priority_print_document', { form: 'LOGPART' }).reason).toBe(
+      'print_blocked',
+    );
+  });
+
+  it('lets the accounting reader preset run the ledger and not posting', () => {
+    const pack = STARTERS.find((starter) => starter.id === 'accounting-reader');
+    const grants = [...(pack?.grants ?? [])];
+    const outcome = describeOutcome(grants);
+    expect(outcome.allowedTools).toEqual(toolsDecideAllows(grants));
+    expect(outcome.allowedTools).toContain('acct_ledger');
+    expect(outcome.allowedTools).toContain('acct_je_find');
+    expect(outcome.allowedTools).not.toContain('acct_je_post');
   });
 });
+
+function aloneGrants(): Grant[] {
+  return [{ effect: 'allow', scope: 'access', value: 'irreversible' }];
+}
+
+function principalOf(grants: Grant[]): Principal {
+  return {
+    id: 'summary',
+    username: 'summary',
+    displayName: '',
+    isAdmin: false,
+    disabled: false,
+    roleGrants: grants,
+    userGrants: [],
+  };
+}
+
+function toolsDecideAllows(grants: Grant[]): string[] {
+  const person = principalOf(grants);
+  return catalogSummary()
+    .map((tool) => tool.name)
+    .filter((name) => {
+      if (name === 'priority_print_document' || name === 'priority_customer_ledger') return false;
+      return decide(person, name, undefined, { listOnly: true }).allow;
+    })
+    .sort();
+}
 
 function assertEnglish(html: string) {
   expect(html).toContain('lang="en" dir="ltr"');
