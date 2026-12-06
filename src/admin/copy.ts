@@ -429,7 +429,7 @@ export function describeOutcome(grants: Grant[]): Outcome {
   if (missingLines.has('ORDERITEMS_SUBFORM')) {
     notes.push('Order lines need ORDERITEMS_SUBFORM before a sales order can be opened.');
   }
-  const attachmentNote = attachmentRequirementNote(principal, forms);
+  const attachmentNote = attachmentRequirementNote(principal, grants, forms);
   if (attachmentNote) notes.push(attachmentNote);
   const otherLines = [...missingLines].filter((form) => form !== 'ORDERITEMS_SUBFORM').sort();
   if (otherLines.length > 0) {
@@ -467,7 +467,7 @@ export function describeOutcome(grants: Grant[]): Outcome {
       );
     } else {
       notes.push(
-        `${fieldChoice(grant.value)} is allowed. An allow does not hide this column and does not reveal other columns. It also does not cancel a block of this same column when that block is still stored: only a block removes the value.`,
+        `${fieldChoice(grant.value)} is allowed. A personal exception that allows this column replaces the role's rule for this exact column. It does not reveal other columns.`,
       );
     }
   }
@@ -482,16 +482,13 @@ export function describeOutcome(grants: Grant[]): Outcome {
   const printBlocked = printResults
     .filter((row) => row.decision.reason === 'print_blocked')
     .map((row) => row.form);
-  if (printResults.length > 0) {
-    notes.push(`Print was checked for every relevant form (${printResults.length}), not a sample.`);
-  }
   if (globalHide && printBlocked.length > 0 && printable.length === 0) {
     cannot.push(
       'Cannot print any form. A hidden column applies to every form, and the printed file is not filtered.',
     );
   } else if (printBlocked.length > 0 && printable.length > 0) {
     can.push(
-      `Can print ${printable.length} of ${printResults.length} forms. The printed file is not filtered.`,
+      `Can print ${printable.length} of ${printResults.length} forms, except ${sentence(printBlocked.map(formChoice))}. The printed file is not filtered.`,
     );
     cannot.push(`Cannot print ${sentence(printBlocked.map(formChoice))}.`);
   } else if (printBlocked.length > 0) {
@@ -567,21 +564,34 @@ function printProbeForms(forms: ReturnType<typeof formGrants>): string[] {
   return forms.open.filter((form) => !form.endsWith('_SUBFORM'));
 }
 
+const ATTACHMENT_TOOLS = [
+  'priority_list_attachments',
+  'priority_get_attachment_url',
+  'priority_upload_attachment',
+] as const;
+
 function attachmentRequirementNote(
   principal: Principal,
+  grants: Grant[],
   forms: ReturnType<typeof formGrants>,
 ): string {
+  const tools = ATTACHMENT_TOOLS.filter((name) =>
+    levelsOpen(grants, requiredLevels(classify(name))),
+  );
+  if (tools.length === 0) return '';
   const parents = forms.starAllowed
     ? ['LOGPART', 'ORDERS', 'AINVOICES', 'IMPFILES']
     : forms.open.filter((form) => !form.endsWith('_SUBFORM'));
   const gaps = new Set<string>();
-  for (const form of parents) {
-    const decision = decide(principal, 'priority_list_attachments', { entityType: form });
-    if (
-      decision.reason === 'entity_denied' &&
-      (decision.detail === 'EXTFILES_SUBFORM' || decision.detail === 'PARTEXTFILE_SUBFORM')
-    ) {
-      gaps.add(`${formChoice(form)} needs ${decision.detail}`);
+  for (const name of tools) {
+    for (const form of parents) {
+      const decision = decide(principal, name, { entityType: form });
+      if (
+        decision.reason === 'entity_denied' &&
+        (decision.detail === 'EXTFILES_SUBFORM' || decision.detail === 'PARTEXTFILE_SUBFORM')
+      ) {
+        gaps.add(`${formChoice(form)} needs ${decision.detail}`);
+      }
     }
   }
   if (gaps.size === 0) return '';

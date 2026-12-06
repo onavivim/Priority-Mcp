@@ -457,12 +457,28 @@ describe('audit retention clock', () => {
     expect(errors.join('\n')).toMatch(/is shorter/);
   });
 
-  it('deletes the oldest audit rows past PRIORITY_AUDIT_MAX_ROWS and keeps newer ones', () => {
-    const store = new AuthzStore(':memory:', () => Date.now(), {
-      retainMs: 90 * 24 * 60 * 60 * 1000,
-      maxRows: 2,
+  it('does not let PRIORITY_AUDIT_MAX_ROWS wipe recent rows', () => {
+    const day = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    const store = new AuthzStore(':memory:', () => now, {
+      retainMs: 90 * day,
+      maxRows: 1,
       auditPerMinute: 100,
     });
+    const cap = store.db.prepare('SELECT max_rows FROM audit_retention WHERE id=1').get() as {
+      max_rows: number;
+    };
+    expect(Number(cap.max_rows)).toBe(10_000);
+    expect(() => store.db.exec('UPDATE audit_retention SET max_rows=1 WHERE id=1')).toThrow(
+      /retention|cutoff/i,
+    );
+    expect(() => store.db.exec('UPDATE audit_retention SET max_rows=5000 WHERE id=1')).toThrow(
+      /retention|cutoff/i,
+    );
+    store.db.exec('UPDATE audit_retention SET max_rows=20000 WHERE id=1');
+    expect(() => store.db.exec('UPDATE audit_retention SET max_rows=15000 WHERE id=1')).toThrow(
+      /retention|cutoff/i,
+    );
     const write = (name: string) =>
       store.audit({
         userId: 'ada',
@@ -476,14 +492,77 @@ describe('audit retention clock', () => {
         status: 'ok',
         durationMs: 1,
       });
-    write('one');
-    write('two');
-    write('three');
-    write('four');
-    const names = store.listAudit({ limit: 10 }).map((row) => row.name);
-    expect(names).toEqual(['four', 'three']);
-    expect(() => store.db.exec("DELETE FROM audit_log WHERE name='four'")).toThrow(/append-only/);
+    for (const name of ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'])
+      write(name);
+    expect(store.listAudit({ limit: 20 }).map((row) => row.name)).toEqual([
+      'eight',
+      'seven',
+      'six',
+      'five',
+      'four',
+      'three',
+      'two',
+      'one',
+    ]);
+    expect(store.listAudit({ name: 'audit_rows_capped' })).toHaveLength(0);
+    expect(() => store.db.exec("DELETE FROM audit_log WHERE name='eight'")).toThrow(/append-only/);
     store.close();
+
+    const cappedStore = new AuthzStore(':memory:', () => now, {
+      retainMs: 90 * day,
+      maxRows: 10_000,
+      auditPerMinute: 100,
+    });
+    const plant = cappedStore.db.prepare(
+      `INSERT INTO audit_log
+       (at, user_id, username, transport, kind, name, arguments_json, decision, reason, status, duration_ms, detail)
+       VALUES (?, 'ada', 'ada', 'http', 'tool', 'old', '{}', 'allow', 'allow', 'ok', 0, '')`,
+    );
+    for (let index = 0; index < 10_500; index += 1) plant.run(now - 8 * day);
+    cappedStore.audit({
+      userId: 'ada',
+      username: 'ada',
+      transport: 'http',
+      kind: 'tool',
+      name: 'after-cap',
+      arguments: {},
+      decision: 'allow',
+      reason: 'allow',
+      status: 'ok',
+      durationMs: 1,
+    });
+    const capped = cappedStore.listAudit({ name: 'audit_rows_capped' });
+    expect(capped).toHaveLength(1);
+    expect(capped[0]?.argumentsJson).toContain('"deleted":500');
+    expect(capped[0]?.argumentsJson).toMatch(/"fromId":\d+/);
+    expect(capped[0]?.argumentsJson).toMatch(/"toId":\d+/);
+    expect(cappedStore.listAudit({ name: 'after-cap' })).toHaveLength(1);
+    cappedStore.close();
+  });
+
+  it('does not repeat an identical audit_retention_ignored row', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'priority-retain-dedupe-'));
+    const dbPath = join(dir, 'authz.sqlite');
+    const day = 24 * 60 * 60 * 1000;
+    const notes: string[] = [];
+    const original = console.error;
+    console.error = (message?: unknown) => {
+      notes.push(String(message ?? ''));
+    };
+    try {
+      const first = new AuthzStore(dbPath, () => Date.now(), { retainMs: 365 * day });
+      first.close();
+      const ignored = new AuthzStore(dbPath, () => Date.now(), { retainMs: 0 });
+      expect(notes.join('\n')).toMatch(/is longer/);
+      expect(notes.join('\n')).toMatch(/Rows older than 365 days will still be purged/);
+      expect(ignored.listAudit({ name: 'audit_retention_ignored' })).toHaveLength(1);
+      ignored.close();
+      const again = new AuthzStore(dbPath, () => Date.now(), { retainMs: 0 });
+      expect(again.listAudit({ name: 'audit_retention_ignored' })).toHaveLength(1);
+      again.close();
+    } finally {
+      console.error = original;
+    }
   });
 });
 

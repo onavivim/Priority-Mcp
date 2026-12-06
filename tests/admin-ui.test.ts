@@ -339,8 +339,7 @@ describe('admin UI', () => {
     expect(userHtml).toContain('דנה כהן');
     expect(userHtml).toContain('&lt;img');
     expect(userHtml).not.toContain('<img src=x');
-    expect(userHtml).toContain('does not hide this column');
-    expect(userHtml).not.toContain('replaces a block');
+    expect(userHtml).toContain('replaces the role&#39;s rule');
     expect(userHtml).not.toContain('Cannot see All price and cost columns');
     expect(userHtml).toContain('confirm=token');
     expect(userHtml).toContain('confirm=disable');
@@ -417,13 +416,29 @@ describe('admin UI', () => {
         passwordHash: null,
       }),
     ).toThrow(/control, format, or hidden/i);
+    const hebrewName = 'דָּנָה כהן־לוי ג׳ מנכ״ל O’Brien';
     const hebrew = store.createUser({
       username: 'hebrew',
-      displayName: 'דנה כהן',
+      displayName: hebrewName,
       isAdmin: false,
       passwordHash: null,
     });
-    expect(hebrew.displayName).toBe('דנה כהן');
+    expect(hebrew.displayName).toBe(hebrewName.normalize('NFC'));
+    expect(hebrew.displayName).toContain('\u05BE');
+    expect(hebrew.displayName).toContain('\u05F3');
+    expect(hebrew.displayName).toContain('\u05F4');
+    expect([...hebrew.displayName].some((char) => /\p{M}/u.test(char))).toBe(true);
+    const spaced = store.createUser({
+      username: 'spaced',
+      displayName: 'דנה\u00A0כהן',
+      isAdmin: false,
+      passwordHash: null,
+    });
+    expect(spaced.displayName).toBe('דנה כהן');
+    expect(() => store.createRole('Filler', 'a\u3164b')).toThrow(/control, format, or hidden/i);
+    expect(() => store.createRole('Blank', 'a\u2800b')).toThrow(/control, format, or hidden/i);
+    expect(() => store.createRole('Object', 'a\uFFFCb')).toThrow(/control, format, or hidden/i);
+    expect(() => store.createRole('Khmer', 'a\u17B4b')).toThrow(/control, format, or hidden/i);
     const person = store.createUser({
       username: 'dana',
       displayName: 'Dana',
@@ -614,10 +629,21 @@ describe('permission summary', () => {
     const everyForm: Grant[] = [
       { effect: 'allow', scope: 'access', value: 'read' },
       { effect: 'allow', scope: 'entity', value: '*' },
+      { effect: 'deny', scope: 'field', value: 'LOGPART.PRICE' },
     ];
     const broad = describeOutcome(everyForm);
-    expect(broad.notes.join('\n')).toContain('not a sample');
-    expect(broad.notes.join('\n')).toMatch(/every relevant form \(([1-9]\d+)\)/);
+    const printText = [...broad.can, ...broad.cannot].join('\n');
+    expect(printText).toContain('LOGPART');
+    expect(printText).toMatch(/Can print \d+ of \d+ forms, except/);
+    expect(broad.notes.join('\n')).not.toContain('Print was checked');
+    const upload: Grant[] = [
+      { effect: 'allow', scope: 'access', value: 'write' },
+      { effect: 'allow', scope: 'entity', value: 'ORDERS' },
+    ];
+    expect(describeOutcome(upload).notes.join('\n')).toContain('EXTFILES_SUBFORM');
+    expect(
+      decide(principalOf(upload), 'priority_upload_attachment', { entityType: 'ORDERS' }).detail,
+    ).toBe('EXTFILES_SUBFORM');
   });
 
   it('uses the singular when one tool can run', () => {
