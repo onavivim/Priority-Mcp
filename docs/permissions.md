@@ -59,18 +59,17 @@ npm run admin:start
 
 `admin:setup` creates the first admin in `data/authz.sqlite` (mode `0600` on Linux). If `PRIORITY_ADMIN_PASSWORD` is unset it prints a generated password once. The username defaults to `admin` (`PRIORITY_ADMIN_USER`).
 
-The UI listens on `127.0.0.1:8787` unless you set `PRIORITY_ADMIN_HOST` and `PRIORITY_ADMIN_PORT`. Pages are RTL so Hebrew names and notes lay out correctly; labels are English. Sign-in uses a scrypt password, an HttpOnly cookie, CSRF, and a login rate limit. Set `PRIORITY_ADMIN_SECURE=1` when a TLS proxy terminates HTTPS in front of it.
+The UI listens on `127.0.0.1:8787` unless you set `PRIORITY_ADMIN_HOST` and `PRIORITY_ADMIN_PORT`. Pages are English and left to right (`lang="en"` `dir="ltr"`). Hebrew display names and role names are shown as entered, in their own direction, inside that layout. Labels, help, and errors are English. Each role and person page states what the permissions add up to (what they can open, what is hidden, whether printing is blocked). Forms and columns are picked from a list this server already knows, with a human label in front of the Priority code. A suggested setup writes the same grant rows you could add one by one. Revoking a token, removing a permission, removing a role, and disabling a person each ask for a second confirmation in the page. Sign-in uses a scrypt password, an HttpOnly cookie, CSRF, and a login rate limit. Styles and the small page script are served by this process (`/assets/app.css`, `/assets/app.js`); the content security policy allows `script-src 'self'` and no other script host. Set `PRIORITY_ADMIN_SECURE=1` when a TLS proxy terminates HTTPS in front of it.
 
 Suggested first role, "sales reader":
 
-1. Create a role and allow access `read`.
-2. Allow screen `CUSTOMERS` (and each other form or subform that role may open).
-3. Create a user, assign the role, issue a token.
-4. Point the MCP client at HTTP with `Authorization: Bearer pmcp_…`.
+1. Create a role. On its page, either use a suggested setup or allow access `read` and screen `CUSTOMERS` (and each other form or subform that role may open).
+2. Create a user, assign the role, issue a token, and copy it once.
+3. Point the MCP client at HTTP with `Authorization: Bearer pmcp_…`.
 
 A bookkeeping role allows `read`, `accounting`, and, only for the person who posts, `irreversible`. An import clerk allows `read`, `write`, and `import`. Closing a file also needs `irreversible`.
 
-Field hiding applies to every tool result, including nested subform rows. The Priority value is replaced before a curated tool copies it to another name, so `AGENTNAME` does not come back as `salesRep`. Deny `sensitive-cost-price` (global `*PRICE`, `*COST`, `COSTQUANT`) or one screen, such as `LOGPART.PRICE`. A hidden field cannot be filtered, sorted, selected, or written. The admin UI lists known screens and can load field names from Priority metadata when the admin process has the same Priority env vars. Display names may use letters from any language. Role names are Hebrew or unaccented Latin letters (A–Z), digits, spaces, hyphens, or underscores. Accented Latin letters, such as é, are rejected.
+Field hiding applies to every tool result, including nested subform rows. The Priority value is replaced before a curated tool copies it to another name, so `AGENTNAME` does not come back as `salesRep`. Deny `sensitive-cost-price` (global `*PRICE`, `*COST`, `COSTQUANT`) or one screen, such as `LOGPART.PRICE`. A hidden field cannot be filtered, sorted, selected, or written. The admin UI lists known screens, with a plain label where this server has one, and can load field names from Priority metadata when the admin process has the same Priority env vars. Display names may use letters from any language. Role names are Hebrew or unaccented Latin letters (A–Z), digits, spaces, hyphens, or underscores. Accented Latin letters, such as é, are rejected.
 
 ## Run both services
 

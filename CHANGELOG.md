@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- The permissions admin UI (port 8787) is English and left to right. Role and person pages state what the grants add up to, forms and columns are picked from known names with a plain label, and revoking a token, removing a permission, or disabling a person asks for confirmation. Hebrew display names and role names still display as entered. The permission checks, database, and sign-in protections are unchanged. The page script is same-origin only (`script-src 'self'`).
 - Add an optional multi-user permissions layer for on-prem HTTP: per-user bearer tokens (hashed at rest, revocable, optional expiry), default-deny roles and per-user overrides (tool, access level, Priority entity, field hiding), a live tools/list filter, and an append-only audit log. The Priority API user stays server-side. stdio uses `PRIORITY_AUTHZ_STDIO_USER`. A separate admin UI (`npm run admin:setup` / `npm run admin:start`, port 8787) manages users, tokens, roles, and the audit log in SQLite. See [docs/permissions.md](docs/permissions.md). `PRIORITY_READ_ONLY`, dry-run, and approval codes still apply after a grant.
 - `priority_upload_attachment` `localPath` is disabled unless `PRIORITY_ATTACHMENT_DIR` is set, and the file must stay inside that directory.
 - `priority_print_document` downloads are pinned to the Priority host, require HTTPS (loopback HTTP only), and do not follow redirects.
