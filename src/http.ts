@@ -173,6 +173,7 @@ export async function startHttpServer(config: Config, logger: Logger, options: H
             options.authz?.audit({
               userId: null,
               username: 'anonymous',
+              priorityLogin: '',
               transport: 'http',
               kind: 'auth',
               name: 'http_auth',
@@ -254,7 +255,12 @@ export async function startHttpServer(config: Config, logger: Logger, options: H
     try {
       const sessionAuth: SessionAuth | undefined =
         config.priorityAuthz && principal && options.authz
-          ? { store: options.authz, userId: principal.id, transport: 'http' }
+          ? {
+              store: options.authz,
+              userId: principal.id,
+              transport: 'http',
+              readOnly: config.priorityReadOnly,
+            }
           : undefined;
       fresh.server = (options.createMcpServer ?? createServer)(
         config,

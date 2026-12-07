@@ -17,9 +17,15 @@ export interface SessionAuth {
   store: AuthzStore;
   userId: string;
   transport: 'stdio' | 'http';
+  /** Server-wide PRIORITY_READ_ONLY. Write tools are denied before Priority is called. */
+  readOnly?: boolean;
 }
 
-export function stdioSession(store: AuthzStore, username: string | undefined): SessionAuth {
+export function stdioSession(
+  store: AuthzStore,
+  username: string | undefined,
+  readOnly = false,
+): SessionAuth {
   const name = username?.trim();
   if (!name) {
     throw new Error(
@@ -32,7 +38,7 @@ export function stdioSession(store: AuthzStore, username: string | undefined): S
       `PRIORITY_AUTHZ_STDIO_USER="${name}" is not an enabled user. Create the user in the admin UI first.`,
     );
   }
-  return { store, userId: principal.id, transport: 'stdio' };
+  return { store, userId: principal.id, transport: 'stdio', readOnly };
 }
 
 export function deniedToolResult(reason: string, tool: string, detail?: string): CallToolResult {
@@ -94,7 +100,7 @@ export function beginToolCall(
   }
   let decision: ReturnType<typeof decide>;
   try {
-    decision = decide(principal, name, args);
+    decision = decide(principal, name, args, { readOnly: auth.readOnly === true });
   } catch {
     writeAudit(auth, principal, 'tool', name, args, 'deny', 'default_deny', 'denied', started);
     return { continue: false, result: deniedToolResult('default_deny', name) };
@@ -157,6 +163,7 @@ function writeAudit(
     auth.store.audit({
       userId: principal?.id ?? null,
       username: principal?.username ?? 'anonymous',
+      priorityLogin: principal?.priorityLogin ?? '',
       transport: auth.transport,
       kind,
       name,
@@ -183,7 +190,7 @@ export function installAuthzListFilters(server: McpServer, auth: SessionAuth) {
   const protocol = server.server as unknown as { _requestHandlers: Map<string, Handler> };
   wrapList(protocol._requestHandlers, 'tools/list', 'tools', (name) => {
     const principal = auth.store.principalById(auth.userId);
-    return Boolean(principal && canListTool(principal, name));
+    return Boolean(principal && canListTool(principal, name, { readOnly: auth.readOnly === true }));
   });
   wrapList(protocol._requestHandlers, 'prompts/list', 'prompts', () => {
     const principal = auth.store.principalById(auth.userId);
@@ -231,7 +238,7 @@ export function withAuthzCallbacks(server: McpServer, auth: SessionAuth): McpSer
           const wrapped = async (...args: unknown[]) => {
             const started = Date.now();
             const principal = auth.store.principalById(auth.userId);
-            const decision = authorizeResource(principal, name, args);
+            const decision = authorizeResource(principal, name, args, auth.readOnly === true);
             if (!principal || !decision.allow) {
               writeAudit(
                 auth,
@@ -341,18 +348,21 @@ function authorizeResource(
   principal: Principal | undefined,
   name: string,
   args: unknown[],
+  readOnly = false,
 ): { allow: boolean; reason: string; detail?: string } {
   if (!principal) return { allow: false, reason: 'user_disabled' };
   if (name === 'entity-schema') {
     const entity = variable(args[1], 'entity');
-    return decide(principal, 'priority_get_entity_metadata', { entity });
+    return decide(principal, 'priority_get_entity_metadata', { entity }, { readOnly });
   }
   if (name === 'tool-help') {
     const tool = variable(args[1], 'name');
     if (!tool) return { allow: false, reason: 'default_deny' };
-    return decide(principal, tool, {}, { listOnly: true });
+    return decide(principal, tool, {}, { listOnly: true, readOnly });
   }
-  if (name === 'result-pages') return decide(principal, 'priority_product_sales_by_period', {});
+  if (name === 'result-pages') {
+    return decide(principal, 'priority_product_sales_by_period', {}, { readOnly });
+  }
   if (name === 'company-info' || name === 'user-profile') {
     return hasAnyToolAccess(principal)
       ? { allow: true, reason: 'allow' }

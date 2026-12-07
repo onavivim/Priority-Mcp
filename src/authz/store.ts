@@ -2,11 +2,19 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { ceilingBlocksPreset, ceilingDecision, ceilingHidesField } from './ceiling.js';
 import { normalizeFieldGrant, validFieldGrant } from './fields.js';
 import { loginSourceKey } from './ip.js';
 import { redactArgs } from './redact.js';
 import { hashToken, newApiToken, tokenPrefix } from './tokens.js';
-import { type AuditInput, AuthzError, type Grant, type Principal } from './types.js';
+import {
+  type AuditInput,
+  AuthzError,
+  type FieldCeiling,
+  type Grant,
+  type Principal,
+  type PriorityCeiling,
+} from './types.js';
 
 type Row = Record<string, unknown>;
 
@@ -18,6 +26,14 @@ export interface UserRecord {
   disabled: boolean;
   hasPassword: boolean;
   createdAt: number;
+  priorityLogin: string;
+  priorityUserId: string;
+  ceilingEnforced: boolean;
+  syncStatus: 'legacy' | 'never' | 'failed' | 'partial' | 'ok';
+  syncedAt: number | null;
+  syncDetail: string;
+  formsKnown: boolean;
+  fieldsKnown: boolean;
 }
 
 export interface TokenRecord {
@@ -61,6 +77,7 @@ export interface AuditRecord {
   status: string;
   durationMs: number | null;
   detail: string;
+  priorityLogin: string;
 }
 
 export interface AdminCredential {
@@ -366,6 +383,7 @@ export class AuthzStore {
     this.migratePermissionScope();
     this.migrateRoleNameKey();
     this.migrateLoginTables();
+    this.migratePriorityCeiling();
     this.applyConfiguredRetention();
     this.syncMaxRows();
   }
@@ -606,6 +624,66 @@ export class AuthzStore {
     }
   }
 
+  /**
+   * Links local users to a Priority login and stores the imported ceiling.
+   * Existing rows stay unbound (`ceiling_enforced=0`, `sync_status=legacy`)
+   * so tokens and grants that were already issued keep their current meaning.
+   */
+  private migratePriorityCeiling() {
+    const userColumns = this.db.prepare('PRAGMA table_info(users)').all() as Array<{
+      name?: string;
+    }>;
+    const addUser = (name: string, ddl: string) => {
+      if (!userColumns.some((column) => column.name === name)) {
+        this.db.exec(`ALTER TABLE users ADD COLUMN ${ddl}`);
+      }
+    };
+    addUser('priority_login', "priority_login TEXT NOT NULL DEFAULT ''");
+    addUser('priority_user_id', "priority_user_id TEXT NOT NULL DEFAULT ''");
+    addUser('ceiling_enforced', 'ceiling_enforced INTEGER NOT NULL DEFAULT 0');
+    addUser('sync_status', "sync_status TEXT NOT NULL DEFAULT 'legacy'");
+    addUser('synced_at', 'synced_at INTEGER');
+    addUser('sync_detail', "sync_detail TEXT NOT NULL DEFAULT ''");
+    addUser('forms_known', 'forms_known INTEGER NOT NULL DEFAULT 0');
+    addUser('fields_known', 'fields_known INTEGER NOT NULL DEFAULT 0');
+    this.db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS users_priority_login ON users(priority_login) WHERE priority_login <> ''",
+    );
+    const auditColumns = this.db.prepare('PRAGMA table_info(audit_log)').all() as Array<{
+      name?: string;
+    }>;
+    if (!auditColumns.some((column) => column.name === 'priority_login')) {
+      this.db.exec("ALTER TABLE audit_log ADD COLUMN priority_login TEXT NOT NULL DEFAULT ''");
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS priority_form_ceiling (
+        user_id TEXT NOT NULL,
+        form_name TEXT NOT NULL,
+        access TEXT NOT NULL CHECK (access IN ('read', 'write')),
+        PRIMARY KEY (user_id, form_name)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS priority_field_ceiling (
+        user_id TEXT NOT NULL,
+        form_name TEXT NOT NULL,
+        field_name TEXT NOT NULL,
+        restriction TEXT NOT NULL CHECK (restriction IN ('hidden', 'readonly')),
+        PRIMARY KEY (user_id, form_name, field_name)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS priority_api_forms (
+        form_name TEXT PRIMARY KEY,
+        synced_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS priority_sync (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        at INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '',
+        users_imported INTEGER NOT NULL DEFAULT 0,
+        coverage_json TEXT NOT NULL DEFAULT ''
+      ) STRICT;
+    `);
+  }
+
   /** Older databases reject a print grant because the scope CHECK was created without it. */
   private migratePermissionScope() {
     const row = this.db
@@ -844,6 +922,9 @@ export class AuthzStore {
     if (input.subjectType === 'user') this.requireUser(input.subjectId);
     else if (!this.roleById(input.subjectId)) throw new AuthzError(404, 'Role not found.');
     const grant = normalizeStoredGrant(input.effect, input.scope, input.value);
+    if (input.subjectType === 'user' && grant.effect === 'allow') {
+      this.assertWithinCeiling(input.subjectId, grant);
+    }
     try {
       const result = this.db
         .prepare(
@@ -1061,6 +1142,7 @@ export class AuthzStore {
       status: String(row.status),
       durationMs: row.duration_ms == null ? null : Number(row.duration_ms),
       detail: String(row.detail),
+      priorityLogin: String(row.priority_login ?? ''),
     }));
   }
 
@@ -1269,8 +1351,8 @@ export class AuthzStore {
     this.db
       .prepare(
         `INSERT INTO audit_log
-         (at, user_id, username, transport, kind, name, arguments_json, decision, reason, status, duration_ms, detail)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (at, user_id, username, transport, kind, name, arguments_json, decision, reason, status, duration_ms, detail, priority_login)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         this.now(),
@@ -1285,6 +1367,7 @@ export class AuthzStore {
         entry.status.slice(0, 16),
         entry.durationMs,
         detail,
+        (entry.priorityLogin ?? '').slice(0, 64),
       );
   }
 
@@ -1409,6 +1492,461 @@ export class AuthzStore {
     this.db.prepare('DELETE FROM admin_sessions WHERE token_hash=?').run(hashToken(token));
   }
 
+  importPriorityUser(input: {
+    login: string;
+    priorityUserId: string;
+    displayName: string;
+    inactive: boolean;
+    syncStatus: 'ok' | 'partial' | 'failed';
+    syncDetail: string;
+    formsKnown: boolean;
+    fieldsKnown: boolean;
+    forms: { form: string; access: 'read' | 'write' }[];
+    fields: FieldCeiling[];
+  }): { id: string; created: boolean } {
+    const login = cleanPriorityLogin(input.login);
+    if (!login) throw new AuthzError(400, 'Priority login is empty.');
+    const username = usernameForLogin(login);
+    const byLogin = this.db.prepare('SELECT id FROM users WHERE priority_login=?').get(login) as
+      | Row
+      | undefined;
+    const byName = this.userByUsername(username);
+    if (byName && byLogin && byName.id !== String(byLogin.id)) {
+      throw new AuthzError(409, 'That username is already linked to a different Priority user.');
+    }
+    if (byName?.priorityLogin && byName.priorityLogin !== login && !byLogin) {
+      throw new AuthzError(409, 'That username is already linked to a different Priority user.');
+    }
+    let id = byLogin ? String(byLogin.id) : byName?.id;
+    let created = false;
+    if (!id) {
+      const display = safeDisplay(input.displayName, username);
+      id = randomUUID();
+      this.db
+        .prepare(
+          `INSERT INTO users (id, username, display_name, password_hash, is_admin, disabled, created_at)
+           VALUES (?, ?, ?, NULL, 0, 0, ?)`,
+        )
+        .run(id, username, display, this.now());
+      created = true;
+    }
+    const current = this.requireUser(id);
+    const display = safeDisplay(input.displayName, current.displayName || username);
+    const disable = input.inactive && !current.isAdmin;
+    this.db
+      .prepare(
+        `UPDATE users
+         SET display_name=?, priority_login=?, priority_user_id=?, ceiling_enforced=1,
+             sync_status=?, synced_at=?, sync_detail=?, forms_known=?, fields_known=?, disabled=?
+         WHERE id=?`,
+      )
+      .run(
+        display,
+        login,
+        input.priorityUserId.slice(0, 64),
+        input.syncStatus,
+        this.now(),
+        input.syncDetail.slice(0, 500),
+        input.formsKnown ? 1 : 0,
+        input.fieldsKnown ? 1 : 0,
+        disable || current.disabled ? 1 : 0,
+        id,
+      );
+    if (disable) this.db.prepare('DELETE FROM admin_sessions WHERE user_id=?').run(id);
+    this.replaceUserCeiling(id, input.forms, input.fields);
+    return { id, created };
+  }
+
+  replaceUserCeiling(
+    userId: string,
+    forms: { form: string; access: 'read' | 'write' }[],
+    fields: FieldCeiling[],
+  ) {
+    this.requireUser(userId);
+    this.db.prepare('DELETE FROM priority_form_ceiling WHERE user_id=?').run(userId);
+    this.db.prepare('DELETE FROM priority_field_ceiling WHERE user_id=?').run(userId);
+    const insertForm = this.db.prepare(
+      'INSERT INTO priority_form_ceiling (user_id, form_name, access) VALUES (?, ?, ?)',
+    );
+    for (const form of forms) {
+      const name = form.form.toUpperCase();
+      if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(name)) continue;
+      insertForm.run(userId, name, form.access === 'write' ? 'write' : 'read');
+    }
+    const insertField = this.db.prepare(
+      `INSERT INTO priority_field_ceiling (user_id, form_name, field_name, restriction)
+       VALUES (?, ?, ?, ?)`,
+    );
+    for (const field of fields) {
+      const form = field.form === '*' ? '*' : field.form.toUpperCase();
+      const name = field.field.toUpperCase();
+      if (form !== '*' && !/^[A-Z][A-Z0-9_]{0,40}$/.test(form)) continue;
+      if (!/^[A-Z][A-Z0-9_]{1,40}$/.test(name)) continue;
+      const restriction = field.restriction === 'readonly' ? 'readonly' : 'hidden';
+      insertField.run(userId, form, name, restriction);
+    }
+  }
+
+  replaceApiForms(names: readonly string[]) {
+    this.db.prepare('DELETE FROM priority_api_forms').run();
+    const insert = this.db.prepare(
+      'INSERT INTO priority_api_forms (form_name, synced_at) VALUES (?, ?)',
+    );
+    const now = this.now();
+    for (const name of names) {
+      const form = name.toUpperCase();
+      if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(form)) continue;
+      insert.run(form, now);
+    }
+  }
+
+  markLinkedUsersMissing(seenLogins: readonly string[]) {
+    const seen = new Set(seenLogins);
+    const rows = this.db
+      .prepare(
+        "SELECT id, priority_login FROM users WHERE ceiling_enforced=1 AND priority_login <> ''",
+      )
+      .all() as Row[];
+    for (const row of rows) {
+      const login = String(row.priority_login ?? '');
+      if (seen.has(login)) continue;
+      this.db
+        .prepare(
+          `UPDATE users
+           SET sync_status='failed', forms_known=0, fields_known=0, synced_at=?, sync_detail=?
+           WHERE id=?`,
+        )
+        .run(this.now(), 'Not in the latest Priority user list.', String(row.id));
+      this.db.prepare('DELETE FROM priority_form_ceiling WHERE user_id=?').run(String(row.id));
+      this.db.prepare('DELETE FROM priority_field_ceiling WHERE user_id=?').run(String(row.id));
+    }
+  }
+
+  recordSync(input: {
+    status: 'ok' | 'partial' | 'failed';
+    detail: string;
+    usersImported: number;
+    coverageJson: string;
+  }) {
+    this.db
+      .prepare(
+        `INSERT INTO priority_sync (id, at, status, detail, users_imported, coverage_json)
+         VALUES (1, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           at=excluded.at,
+           status=excluded.status,
+           detail=excluded.detail,
+           users_imported=excluded.users_imported,
+           coverage_json=excluded.coverage_json`,
+      )
+      .run(
+        this.now(),
+        input.status,
+        input.detail.slice(0, 500),
+        input.usersImported,
+        input.coverageJson.slice(0, 4000),
+      );
+  }
+
+  lastSync():
+    | {
+        at: number;
+        status: string;
+        detail: string;
+        usersImported: number;
+        coverageJson: string;
+      }
+    | undefined {
+    const row = this.db.prepare('SELECT * FROM priority_sync WHERE id=1').get() as Row | undefined;
+    if (!row) return undefined;
+    return {
+      at: Number(row.at),
+      status: String(row.status),
+      detail: String(row.detail ?? ''),
+      usersImported: Number(row.users_imported ?? 0),
+      coverageJson: String(row.coverage_json ?? ''),
+    };
+  }
+
+  formCeilingFor(userId: string): { form: string; access: 'read' | 'write' }[] {
+    return (
+      this.db
+        .prepare(
+          'SELECT form_name, access FROM priority_form_ceiling WHERE user_id=? ORDER BY form_name',
+        )
+        .all(userId) as Row[]
+    ).map((row) => ({
+      form: String(row.form_name),
+      access: row.access === 'write' ? 'write' : 'read',
+    }));
+  }
+
+  fieldCeilingFor(userId: string): FieldCeiling[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT form_name, field_name, restriction FROM priority_field_ceiling
+           WHERE user_id=? ORDER BY form_name, field_name`,
+        )
+        .all(userId) as Row[]
+    ).map((row) => ({
+      form: String(row.form_name),
+      field: String(row.field_name),
+      restriction: row.restriction === 'readonly' ? 'readonly' : 'hidden',
+    }));
+  }
+
+  apiFormNames(): string[] | null {
+    const rows = this.db.prepare('SELECT form_name FROM priority_api_forms').all() as Row[];
+    if (rows.length === 0) return null;
+    return rows.map((row) => String(row.form_name));
+  }
+
+  tokenActivity(): Record<string, { active: number; lastUsedAt: number | null }> {
+    const rows = this.db
+      .prepare(
+        `SELECT user_id, COUNT(*) AS active, MAX(last_used_at) AS last_used
+         FROM api_tokens WHERE revoked_at IS NULL GROUP BY user_id`,
+      )
+      .all() as Row[];
+    return Object.fromEntries(
+      rows.map((row) => [
+        String(row.user_id),
+        {
+          active: Number(row.active ?? 0),
+          lastUsedAt: row.last_used == null ? null : Number(row.last_used),
+        },
+      ]),
+    );
+  }
+
+  setScreen(userId: string, form: string, allowed: boolean) {
+    this.requireUser(userId);
+    const value = form.trim().toUpperCase();
+    if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(value)) {
+      throw new AuthzError(400, 'שם המסך לא תקין.');
+    }
+    if (allowed) {
+      this.removeUserGrant(userId, 'deny', 'entity', value);
+      this.grantOrKeep({
+        subjectType: 'user',
+        subjectId: userId,
+        effect: 'allow',
+        scope: 'entity',
+        value,
+      });
+      this.ensureReadAccess(userId);
+      return;
+    }
+    this.removeUserGrant(userId, 'allow', 'entity', value);
+    this.grantOrKeep({
+      subjectType: 'user',
+      subjectId: userId,
+      effect: 'deny',
+      scope: 'entity',
+      value,
+    });
+  }
+
+  setFieldHidden(userId: string, form: string, field: string, hidden: boolean) {
+    this.requireUser(userId);
+    const screen = form.trim().toUpperCase();
+    const column = field.trim().toUpperCase();
+    if (screen !== '*' && !/^[A-Z][A-Z0-9_]{0,40}$/.test(screen)) {
+      throw new AuthzError(400, 'שם המסך לא תקין.');
+    }
+    if (!/^[A-Z*][A-Z0-9_*]{1,40}$/.test(column)) {
+      throw new AuthzError(400, 'שם העמודה לא תקין.');
+    }
+    const value = screen === '*' ? column : `${screen}.${column}`;
+    const stored = normalizeStoredGrant(hidden ? 'deny' : 'allow', 'field', value).value;
+    if (hidden) {
+      this.removeUserGrant(userId, 'allow', 'field', stored);
+      this.grantOrKeep({
+        subjectType: 'user',
+        subjectId: userId,
+        effect: 'deny',
+        scope: 'field',
+        value: stored,
+      });
+      return;
+    }
+    const user = this.requireUser(userId);
+    if (user.ceilingEnforced && ceilingHidesField(this.loadCeiling(user), stored)) {
+      throw new AuthzError(400, 'פריוריטי כבר מגביל את העמודה הזו. אי אפשר להציג אותה כאן.');
+    }
+    this.removeUserGrant(userId, 'deny', 'field', stored);
+    const roleHides = this.rolesForUser(userId).some((role) =>
+      this.permissionsFor('role', role.id).some(
+        (grant) => grant.effect === 'deny' && grant.scope === 'field' && grant.value === stored,
+      ),
+    );
+    if (roleHides) {
+      this.grantOrKeep({
+        subjectType: 'user',
+        subjectId: userId,
+        effect: 'allow',
+        scope: 'field',
+        value: stored,
+      });
+    }
+  }
+
+  allowWithinCeiling(userId: string): number {
+    const user = this.requireUser(userId);
+    if (!user.ceilingEnforced || !user.formsKnown) {
+      throw new AuthzError(400, 'קודם מעדכנים את האדם מפריוריטי.');
+    }
+    const api = new Set(this.apiFormNames() ?? []);
+    let opened = 0;
+    for (const form of this.formCeilingFor(userId)) {
+      if (!form.form.endsWith('_SUBFORM') && (api.size === 0 || !api.has(form.form))) continue;
+      this.setScreen(userId, form.form, true);
+      opened += 1;
+    }
+    return opened;
+  }
+
+  copyAccess(fromId: string, toId: string): { copied: number; skipped: string[] } {
+    if (fromId === toId) throw new AuthzError(400, 'בחרו אדם אחר.');
+    this.requireUser(fromId);
+    this.requireUser(toId);
+    const skipped: string[] = [];
+    let copied = 0;
+    const sourceRoles = this.rolesForUser(fromId);
+    const sourceIds = new Set(sourceRoles.map((role) => role.id));
+    for (const role of this.rolesForUser(toId)) {
+      if (!sourceIds.has(role.id)) this.setUserRole(toId, role.id, false);
+    }
+    for (const role of sourceRoles) {
+      this.setUserRole(toId, role.id, true);
+      copied += 1;
+    }
+    this.db.prepare("DELETE FROM permissions WHERE subject_type='user' AND subject_id=?").run(toId);
+    for (const grant of this.permissionsFor('user', fromId)) {
+      try {
+        this.grant({
+          subjectType: 'user',
+          subjectId: toId,
+          effect: grant.effect,
+          scope: grant.scope,
+          value: grant.value,
+        });
+        copied += 1;
+      } catch (error) {
+        if (error instanceof AuthzError && (error.status === 400 || error.status === 409)) {
+          skipped.push(grant.value);
+          continue;
+        }
+        throw error;
+      }
+    }
+    return { copied, skipped };
+  }
+
+  private grantOrKeep(input: {
+    subjectType: 'user';
+    subjectId: string;
+    effect: 'allow' | 'deny';
+    scope: Grant['scope'];
+    value: string;
+  }) {
+    try {
+      this.grant(input);
+    } catch (error) {
+      if (error instanceof AuthzError && error.status === 409) return;
+      throw error;
+    }
+  }
+
+  private removeUserGrant(
+    userId: string,
+    effect: 'allow' | 'deny',
+    scope: Grant['scope'],
+    value: string,
+  ) {
+    this.db
+      .prepare(
+        `DELETE FROM permissions
+         WHERE subject_type='user' AND subject_id=? AND effect=? AND scope=? AND value=?`,
+      )
+      .run(userId, effect, scope, value);
+  }
+
+  private ensureReadAccess(userId: string) {
+    const own = this.permissionsFor('user', userId);
+    if (
+      own.some(
+        (grant) => grant.effect === 'deny' && grant.scope === 'access' && grant.value === 'read',
+      )
+    ) {
+      return;
+    }
+    const grants = [
+      ...this.rolesForUser(userId).flatMap((role) => this.permissionsFor('role', role.id)),
+      ...own,
+    ];
+    if (
+      grants.some(
+        (grant) => grant.effect === 'allow' && grant.scope === 'access' && grant.value === 'read',
+      )
+    ) {
+      return;
+    }
+    this.grantOrKeep({
+      subjectType: 'user',
+      subjectId: userId,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+  }
+
+  private assertWithinCeiling(userId: string, grant: Grant) {
+    const user = this.requireUser(userId);
+    if (!user.ceilingEnforced) return;
+    const ceiling = this.loadCeiling(user);
+    if (grant.scope === 'entity') {
+      if (grant.value === '*') {
+        throw new AuthzError(400, 'אי אפשר לפתוח את כל המסכים. בפריוריטי כל מסך נבדק בנפרד.');
+      }
+      const blocked = ceilingDecision(ceiling, grant.value, 'read', false);
+      if (blocked) {
+        throw new AuthzError(400, 'המסך הזה סגור לאדם הזה בפריוריטי, אי אפשר לפתוח אותו כאן.');
+      }
+    }
+    if (grant.scope === 'field') {
+      if (grant.value === 'sensitive-cost-price' && ceilingBlocksPreset(ceiling)) {
+        throw new AuthzError(400, 'פריוריטי כבר מסתיר עמודת מחיר או עלות. אי אפשר להציג אותה כאן.');
+      }
+      if (ceilingHidesField(ceiling, grant.value)) {
+        throw new AuthzError(400, 'פריוריטי כבר מגביל את העמודה הזו. אי אפשר להציג אותה כאן.');
+      }
+    }
+    if (grant.scope === 'print' && grant.value !== '*') {
+      const blocked = ceilingDecision(ceiling, grant.value, 'read', false);
+      if (blocked) {
+        throw new AuthzError(400, 'אפשר להדפיס רק מסך שהאדם יכול לפתוח בפריוריטי.');
+      }
+    }
+  }
+
+  private loadCeiling(user: UserRecord): PriorityCeiling {
+    const forms = new Map<string, 'read' | 'write'>();
+    for (const form of this.formCeilingFor(user.id)) forms.set(form.form, form.access);
+    const names = this.apiFormNames();
+    return {
+      enforced: true,
+      syncStatus: user.syncStatus,
+      priorityLogin: user.priorityLogin,
+      apiForms: names ? new Set(names) : null,
+      forms,
+      formsKnown: user.formsKnown,
+      fields: this.fieldCeilingFor(user.id),
+      fieldsKnown: user.fieldsKnown,
+    };
+  }
+
   private principalFor(user: UserRecord): Principal {
     const roles = this.rolesForUser(user.id);
     const roleGrants = roles.flatMap((role) =>
@@ -1431,6 +1969,8 @@ export class AuthzStore {
       disabled: user.disabled,
       roleGrants,
       userGrants,
+      priorityLogin: user.priorityLogin,
+      ceiling: user.ceilingEnforced ? this.loadCeiling(user) : undefined,
     };
   }
 
@@ -1450,6 +1990,11 @@ export class AuthzStore {
   }
 
   private userFromRow(row: Row): UserRecord {
+    const status = String(row.sync_status ?? 'legacy');
+    const syncStatus =
+      status === 'never' || status === 'failed' || status === 'partial' || status === 'ok'
+        ? status
+        : 'legacy';
     return {
       id: String(row.id),
       username: String(row.username),
@@ -1458,6 +2003,14 @@ export class AuthzStore {
       disabled: Number(row.disabled) === 1,
       hasPassword: row.password_hash != null && String(row.password_hash) !== '',
       createdAt: Number(row.created_at),
+      priorityLogin: String(row.priority_login ?? ''),
+      priorityUserId: String(row.priority_user_id ?? ''),
+      ceilingEnforced: Number(row.ceiling_enforced ?? 0) === 1,
+      syncStatus,
+      syncedAt: row.synced_at == null ? null : Number(row.synced_at),
+      syncDetail: String(row.sync_detail ?? ''),
+      formsKnown: Number(row.forms_known ?? 0) === 1,
+      fieldsKnown: Number(row.fields_known ?? 0) === 1,
     };
   }
 
@@ -1483,6 +2036,38 @@ export class AuthzStore {
       createdAt: Number(row.created_at),
       lastUsedAt: row.last_used_at == null ? null : Number(row.last_used_at),
     };
+  }
+}
+
+function cleanPriorityLogin(value: string): string {
+  const trimmed = normalizeText(value).trim();
+  if ([...trimmed].length < 1 || [...trimmed].length > 64) return '';
+  if (FORBIDDEN_TEXT.test(trimmed) || BLANK_LOOKALIKES.test(trimmed)) return '';
+  return trimmed;
+}
+
+function usernameForLogin(login: string): string {
+  if (USERNAME.test(login)) return login;
+  let mapped = '';
+  for (const char of login) {
+    mapped += /[a-zA-Z0-9_.-]/.test(char) ? char : '_';
+    if (mapped.length >= 64) break;
+  }
+  while (mapped.startsWith('_')) mapped = mapped.slice(1);
+  while (mapped.endsWith('_')) mapped = mapped.slice(0, -1);
+  if (USERNAME.test(mapped)) return mapped;
+  return `u_${hashToken(login).slice(0, 16)}`;
+}
+
+function safeDisplay(value: string, fallback: string): string {
+  try {
+    return requireLabel(value, 'Display name');
+  } catch {
+    try {
+      return requireLabel(fallback, 'Display name');
+    } catch {
+      return 'User';
+    }
   }
 }
 

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { ceilingFieldRules } from './ceiling.js';
 import { effectiveGrants } from './evaluate.js';
 import { type FieldRule, fieldRulesFromGrants } from './fields.js';
 import { redactValue } from './redact.js';
@@ -7,7 +8,10 @@ import type { Principal } from './types.js';
 const active = new AsyncLocalStorage<FieldRule[]>();
 
 export function fieldRulesFor(principal: Principal): FieldRule[] {
-  return fieldRulesFromGrants(effectiveGrants(principal));
+  return [
+    ...fieldRulesFromGrants(effectiveGrants(principal)),
+    ...ceilingFieldRules(principal.ceiling, false),
+  ];
 }
 
 /** Priority reads inside `fn` are redacted on the client, before a tool renames fields. */

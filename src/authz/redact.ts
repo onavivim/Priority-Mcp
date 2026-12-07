@@ -1,5 +1,6 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { CATALOG_TOOLS } from './catalog.js';
+import { ceilingFieldRules } from './ceiling.js';
 import { entitiesForCall } from './entities.js';
 import { effectiveGrants, entityVisible } from './evaluate.js';
 import { type FieldRule, fieldHidden, fieldRulesFromGrants } from './fields.js';
@@ -31,7 +32,10 @@ export function redactSecrets(text: string): string {
 }
 
 function rulesFor(principal: Principal): FieldRule[] {
-  return fieldRulesFromGrants(effectiveGrants(principal));
+  return [
+    ...fieldRulesFromGrants(effectiveGrants(principal)),
+    ...ceilingFieldRules(principal.ceiling, false),
+  ];
 }
 
 export function redactValue(

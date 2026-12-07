@@ -416,6 +416,7 @@ All configuration is via environment variables. Validated on startup — the ser
 | `PRIORITY_AUTHZ` | No | off | `on` enables per-user HTTP tokens and server-side permissions. See [Permissions](#permissions) |
 | `PRIORITY_AUTHZ_DB` | No | `data/authz.sqlite` | SQLite file shared with the admin UI (only read when authz is on) |
 | `PRIORITY_AUTHZ_STDIO_USER` | When authz + stdio | — | Enabled username the local stdio process acts as |
+| `PRIORITY_SYNC_MINUTES` | No | off | On the admin process only, repeat the Priority user sync every N minutes (5–1440). Unset or any other value means manual sync only |
 | `PRIORITY_ATTACHMENT_DIR` | No | unset | Absolute directory `localPath` may read. Unset disables `localPath` |
 
 ¹ Provide **either** `PRIORITY_SERVICE_ROOT` **or** (`PRIORITY_API_URL` + `PRIORITY_COMPANY`).
@@ -856,14 +857,21 @@ Independent safety layers protect every write:
 
 Optional, for an on-prem server used by more than one person. Set `PRIORITY_AUTHZ=on`. HTTP
 clients send `Authorization: Bearer` with a per-user token (hashed at rest, revocable, optional
-expiry). The Priority username and password stay in the server environment. Each tool call is
+expiry). The Priority username and password stay in the server environment. End users never
+log in to Priority. The admin UI (Hebrew, right to left) imports users with the one API
+account and treats Priority's own form and column privileges as a ceiling: an allow here
+cannot exceed them, and a screen that was not imported stays denied. Each tool call is
 allowed or denied before Priority is contacted: by tool, by access level (`read`, `write`,
-`irreversible`, `accounting`, `import`), and by Priority screen. Dedicated tools are checked
-against the forms and expanded subforms they touch, so a user granted only `LOGPART` cannot
-read customers through `priority_list_customers`. Field rules can be global (`*PRICE`) or one
-screen (`LOGPART.PRICE`). Hidden fields are removed from every tool result, including nested
-subform rows, and cannot be filtered, sorted, selected, or written. `tools/list` shows only
-the tools that user can call. An append-only audit log records who called what.
+`irreversible`, `accounting`, `import`), and by Priority screen, then by that ceiling.
+Dedicated tools are checked against the forms and expanded subforms they touch, so a user
+granted only `LOGPART` cannot read customers through `priority_list_customers`. Field rules
+can be global (`*PRICE`) or one screen (`LOGPART.PRICE`). Hidden fields are removed from
+every tool result, including nested subform rows, and cannot be filtered, sorted, selected,
+or written. A column Priority hides stays hidden even if an admin allow would show it.
+`tools/list` shows only the tools that user can call. An append-only audit log records who
+called what, including the Priority login the call was for. `PRIORITY_READ_ONLY` still blocks
+writes after a grant, including inside `decide()`. What the OData import can and cannot see
+is listed in [docs/priority-user-import.md](docs/priority-user-import.md).
 
 stdio keeps working as one configured user (`PRIORITY_AUTHZ_STDIO_USER`). `PRIORITY_READ_ONLY`,
 dry-run, and approval codes still apply after a grant.

@@ -1,0 +1,697 @@
+/**
+ * Read Priority users and, when the OData service exposes them, the form and
+ * column privileges those users already have. The dedicated API user is the
+ * only Priority login. People are never asked for a Priority password.
+ *
+ * Priority does not publish one stable privilege API. The probe below tries
+ * the form names used by the Windows client and by sites that enable those
+ * screens for REST. A 404, an empty body, or columns we do not recognise is
+ * recorded as not imported. It is never treated as "this person may do everything".
+ */
+
+export interface ODataSource {
+  /** Path relative to the service root, such as `USERS` or `USERS?$top=200`. */
+  get(path: string): Promise<{ status: number; body: unknown }>;
+}
+
+export type ImportState = 'imported' | 'unavailable';
+
+export interface DirectoryUser {
+  login: string;
+  priorityId: string;
+  displayName: string;
+  inactive: boolean;
+  forms: { form: string; access: 'read' | 'write' }[];
+  fields: { form: string; field: string; restriction: 'hidden' | 'readonly' }[];
+}
+
+export interface DirectorySourceNote {
+  name: string;
+  status: 'used' | 'missing' | 'unrecognized' | 'error';
+  note: string;
+}
+
+export interface DirectoryReport {
+  apiForms: string[] | null;
+  users: DirectoryUser[];
+  /** False when paging stopped early. Missing people must not be treated as removed. */
+  usersComplete: boolean;
+  coverage: {
+    users: ImportState;
+    formPrivileges: ImportState;
+    fieldPrivileges: ImportState;
+    apiForms: ImportState;
+    notes: DirectorySourceNote[];
+  };
+}
+
+/** User master screens, first readable one wins. */
+export const USER_FORMS = ['USERS', 'USERSB', 'SYSTEMUSERS'] as const;
+
+/** Direct "this login may open this screen" forms. */
+export const DIRECT_FORM_PRIVILEGE_FORMS = [
+  'USERFORMPRIV',
+  'FORMPRIV',
+  'FORMEXEC',
+  'PRIVEXEC',
+  'EXECFORMS',
+  'USEREXEC',
+] as const;
+
+/** Login ↔ privilege, then privilege ↔ screen, joined when both are readable. */
+export const USER_PRIVILEGE_FORMS = ['USERPRIV', 'PRIVUSERS'] as const;
+export const PRIVILEGE_FORM_FORMS = ['PRIVEXEC', 'EXEC', 'FORMPRIV', 'FORMEXEC'] as const;
+
+/** Column hidden / read-only forms. */
+export const FIELD_PRIVILEGE_FORMS = [
+  'FORMCLMNPRIV',
+  'CLMNPRIV',
+  'FPRIVCLMN',
+  'USERCLMNPRIV',
+] as const;
+
+/** Subforms expanded from the user screen when the parent read succeeded. */
+export const USER_EXPANDS = [
+  'FORMPRIV_SUBFORM',
+  'USERPRIV_SUBFORM',
+  'EXEC_SUBFORM',
+  'PRIV_SUBFORM',
+  'CLMNPRIV_SUBFORM',
+  'FORMCLMNPRIV_SUBFORM',
+] as const;
+
+const PAGE_CAP = 20;
+const ROW_CAP = 2000;
+
+interface RawRow {
+  [key: string]: unknown;
+}
+
+export async function readPriorityDirectory(source: ODataSource): Promise<DirectoryReport> {
+  const notes: DirectorySourceNote[] = [];
+  const api = await readApiForms(source, notes);
+  const listed = api.forms ? new Set(api.forms) : null;
+  const users = await readUsers(source, listed, notes);
+  const privileges = await readPrivileges(source, listed, users.form, notes);
+  const fields = await readFields(source, listed, users.form, notes);
+  const merged = attachPrivileges(users.users, privileges, fields);
+  return {
+    apiForms: api.forms,
+    users: merged,
+    usersComplete: users.complete,
+    coverage: {
+      users: users.users.length > 0 || users.imported ? 'imported' : 'unavailable',
+      formPrivileges: privileges.known ? 'imported' : 'unavailable',
+      fieldPrivileges: fields.known ? 'imported' : 'unavailable',
+      apiForms: api.forms ? 'imported' : 'unavailable',
+      notes,
+    },
+  };
+}
+
+async function readApiForms(
+  source: ODataSource,
+  notes: DirectorySourceNote[],
+): Promise<{ forms: string[] | null }> {
+  try {
+    const response = await source.get('');
+    if (response.status === 404 || response.status === 400) {
+      notes.push({ name: 'service-document', status: 'missing', note: `HTTP ${response.status}` });
+      return { forms: null };
+    }
+    if (response.status >= 400) {
+      notes.push({ name: 'service-document', status: 'error', note: `HTTP ${response.status}` });
+      return { forms: null };
+    }
+    const names = entitySetNames(response.body);
+    if (names.length === 0) {
+      notes.push({
+        name: 'service-document',
+        status: 'unrecognized',
+        note: 'No entity set names in the service document.',
+      });
+      return { forms: null };
+    }
+    notes.push({
+      name: 'service-document',
+      status: 'used',
+      note: `${names.length} API forms`,
+    });
+    return { forms: names };
+  } catch {
+    notes.push({ name: 'service-document', status: 'error', note: 'Request failed.' });
+    return { forms: null };
+  }
+}
+
+async function readUsers(
+  source: ODataSource,
+  listed: Set<string> | null,
+  notes: DirectorySourceNote[],
+): Promise<{ users: DirectoryUser[]; imported: boolean; form: string; complete: boolean }> {
+  for (const form of USER_FORMS) {
+    if (listed && !listed.has(form)) {
+      notes.push({ name: form, status: 'missing', note: 'Not in the API form list.' });
+      continue;
+    }
+    const page = await readForm(source, form, notes);
+    if (!page) continue;
+    const users: DirectoryUser[] = [];
+    for (const row of page.rows) {
+      const user = userFromRow(row);
+      if (user) users.push(user);
+    }
+    if (page.rows.length > 0 && users.length === 0) {
+      notes.push({
+        name: form,
+        status: 'unrecognized',
+        note: 'Rows came back without a login column we recognise.',
+      });
+      continue;
+    }
+    if (users.length === 0) {
+      notes.push({ name: form, status: 'used', note: 'The user list was empty.' });
+      continue;
+    }
+    notes.push({ name: form, status: 'used', note: `${users.length} users` });
+    return { users, imported: true, form, complete: page.complete };
+  }
+  const sawList = notes.some(
+    (note) => note.status === 'used' && (USER_FORMS as readonly string[]).includes(note.name),
+  );
+  return { users: [], imported: sawList, form: '', complete: true };
+}
+
+interface PrivilegeBundle {
+  known: boolean;
+  direct: Map<string, Map<string, 'read' | 'write'>>;
+  links: { login: string; priv: string }[];
+  byPriv: Map<string, Map<string, 'read' | 'write'>>;
+}
+
+async function readPrivileges(
+  source: ODataSource,
+  listed: Set<string> | null,
+  userForm: string,
+  notes: DirectorySourceNote[],
+): Promise<PrivilegeBundle> {
+  const bundle: PrivilegeBundle = {
+    known: false,
+    direct: new Map(),
+    links: [],
+    byPriv: new Map(),
+  };
+  if (userForm) {
+    for (const expand of USER_EXPANDS) {
+      if (expand.includes('CLMN')) continue;
+      const page = await readForm(
+        source,
+        `${userForm}?$expand=${expand}`,
+        notes,
+        `${userForm}/${expand}`,
+      );
+      if (!page) continue;
+      const nested = flattenExpand(page.rows, expand);
+      if (applyFormRows(nested, bundle)) {
+        notes.push({ name: `${userForm}/${expand}`, status: 'used', note: 'Expanded from users.' });
+      }
+    }
+  }
+  for (const form of DIRECT_FORM_PRIVILEGE_FORMS) {
+    const page = await maybeRead(source, form, listed, notes);
+    if (!page) continue;
+    if (page.rows.length === 0) continue;
+    if (applyFormRows(page.rows, bundle)) {
+      notes.push({ name: form, status: 'used', note: 'Direct form privileges.' });
+    } else {
+      notes.push({
+        name: form,
+        status: 'unrecognized',
+        note: 'Rows came back without login and screen columns we recognise.',
+      });
+    }
+  }
+  if (bundle.known) return bundle;
+  for (const form of USER_PRIVILEGE_FORMS) {
+    const page = await maybeRead(source, form, listed, notes);
+    if (!page || page.rows.length === 0) continue;
+    const before = bundle.links.length;
+    for (const row of page.rows) {
+      const link = linkFromRow(row);
+      if (link) bundle.links.push(link);
+    }
+    if (bundle.links.length > before) {
+      notes.push({ name: form, status: 'used', note: 'User to privilege links.' });
+    } else {
+      notes.push({
+        name: form,
+        status: 'unrecognized',
+        note: 'Rows came back without a login and privilege column we recognise.',
+      });
+    }
+  }
+  for (const form of PRIVILEGE_FORM_FORMS) {
+    const page = await maybeRead(source, form, listed, notes);
+    if (!page || page.rows.length === 0) continue;
+    const added = applyPrivFormRows(page.rows, bundle);
+    if (added) notes.push({ name: form, status: 'used', note: 'Privilege to screen rows.' });
+    else {
+      notes.push({
+        name: form,
+        status: 'unrecognized',
+        note: 'Rows came back without a privilege and screen column we recognise.',
+      });
+    }
+  }
+  if (bundle.links.length > 0 && bundle.byPriv.size > 0) bundle.known = true;
+  return bundle;
+}
+
+interface FieldBundle {
+  known: boolean;
+  byLogin: Map<string, { form: string; field: string; restriction: 'hidden' | 'readonly' }[]>;
+}
+
+async function readFields(
+  source: ODataSource,
+  listed: Set<string> | null,
+  userForm: string,
+  notes: DirectorySourceNote[],
+): Promise<FieldBundle> {
+  const bundle: FieldBundle = { known: false, byLogin: new Map() };
+  if (userForm) {
+    for (const expand of USER_EXPANDS) {
+      if (!expand.includes('CLMN')) continue;
+      const page = await readForm(
+        source,
+        `${userForm}?$expand=${expand}`,
+        notes,
+        `${userForm}/${expand}`,
+      );
+      if (!page) continue;
+      if (applyFieldRows(flattenExpand(page.rows, expand), bundle)) {
+        notes.push({
+          name: `${userForm}/${expand}`,
+          status: 'used',
+          note: 'Expanded column rules.',
+        });
+      }
+    }
+  }
+  for (const form of FIELD_PRIVILEGE_FORMS) {
+    const page = await maybeRead(source, form, listed, notes);
+    if (!page || page.rows.length === 0) continue;
+    if (applyFieldRows(page.rows, bundle)) {
+      notes.push({ name: form, status: 'used', note: 'Column restrictions.' });
+    } else {
+      notes.push({
+        name: form,
+        status: 'unrecognized',
+        note: 'Rows came back without a column name we recognise.',
+      });
+    }
+  }
+  return bundle;
+}
+
+function attachPrivileges(
+  users: DirectoryUser[],
+  privileges: PrivilegeBundle,
+  fields: FieldBundle,
+): DirectoryUser[] {
+  if (!privileges.known && !fields.known) return users;
+  return users.map((user) => {
+    const forms = new Map<string, 'read' | 'write'>();
+    const direct = privileges.direct.get(user.login);
+    if (direct) {
+      for (const [form, access] of direct) widen(forms, form, access);
+    }
+    for (const link of privileges.links) {
+      if (link.login !== user.login) continue;
+      const screens = privileges.byPriv.get(link.priv);
+      if (!screens) continue;
+      for (const [form, access] of screens) widen(forms, form, access);
+    }
+    return {
+      ...user,
+      forms: [...forms.entries()].map(([form, access]) => ({ form, access })),
+      fields: fields.byLogin.get(user.login) ?? [],
+    };
+  });
+}
+
+function widen(forms: Map<string, 'read' | 'write'>, form: string, access: 'read' | 'write') {
+  const current = forms.get(form);
+  if (!current || (current === 'read' && access === 'write')) forms.set(form, access);
+}
+
+async function maybeRead(
+  source: ODataSource,
+  form: string,
+  listed: Set<string> | null,
+  notes: DirectorySourceNote[],
+) {
+  if (listed && !listed.has(form)) {
+    notes.push({ name: form, status: 'missing', note: 'Not in the API form list.' });
+    return undefined;
+  }
+  return readForm(source, form, notes);
+}
+
+async function readForm(
+  source: ODataSource,
+  path: string,
+  notes: DirectorySourceNote[],
+  label = path.split('?')[0] ?? path,
+): Promise<{ rows: RawRow[]; complete: boolean } | undefined> {
+  const rows: RawRow[] = [];
+  let next: string | undefined = path;
+  let pages = 0;
+  let complete = true;
+  while (next && pages < PAGE_CAP && rows.length < ROW_CAP) {
+    pages += 1;
+    let response: { status: number; body: unknown };
+    try {
+      response = await source.get(next);
+    } catch {
+      notes.push({ name: label, status: 'error', note: 'Request failed.' });
+      return undefined;
+    }
+    if (response.status === 404 || response.status === 400 || response.status === 501) {
+      notes.push({ name: label, status: 'missing', note: `HTTP ${response.status}` });
+      return undefined;
+    }
+    if (response.status >= 400) {
+      notes.push({ name: label, status: 'error', note: `HTTP ${response.status}` });
+      return undefined;
+    }
+    rows.push(...rowsOf(response.body));
+    const link = nextLink(response.body);
+    if (!link) {
+      next = undefined;
+      break;
+    }
+    const followed = safeContinuation(link, path);
+    if (!followed || pages >= PAGE_CAP || rows.length >= ROW_CAP) {
+      complete = false;
+      next = undefined;
+      break;
+    }
+    next = followed;
+  }
+  return { rows: rows.slice(0, ROW_CAP), complete };
+}
+
+function applyFormRows(rows: RawRow[], bundle: PrivilegeBundle): boolean {
+  let used = 0;
+  for (const row of rows) {
+    const parsed = formPrivilegeFromRow(row);
+    if (!parsed?.login || !parsed.form || parsed.access === 'none') continue;
+    const map = bundle.direct.get(parsed.login) ?? new Map();
+    widen(map, parsed.form, parsed.access);
+    bundle.direct.set(parsed.login, map);
+    used += 1;
+  }
+  if (used > 0) bundle.known = true;
+  return used > 0;
+}
+
+function applyPrivFormRows(rows: RawRow[], bundle: PrivilegeBundle): boolean {
+  let used = 0;
+  for (const row of rows) {
+    const parsed = formPrivilegeFromRow(row);
+    if (!parsed?.priv || !parsed.form || parsed.access === 'none') continue;
+    const map = bundle.byPriv.get(parsed.priv) ?? new Map();
+    widen(map, parsed.form, parsed.access);
+    bundle.byPriv.set(parsed.priv, map);
+    used += 1;
+  }
+  return used > 0;
+}
+
+function applyFieldRows(rows: RawRow[], bundle: FieldBundle): boolean {
+  let used = 0;
+  for (const row of rows) {
+    const parsed = fieldFromRow(row);
+    if (!parsed) continue;
+    const list = bundle.byLogin.get(parsed.login) ?? [];
+    list.push({ form: parsed.form, field: parsed.field, restriction: parsed.restriction });
+    bundle.byLogin.set(parsed.login, list);
+    used += 1;
+  }
+  if (used > 0) bundle.known = true;
+  return used > 0;
+}
+
+function flattenExpand(rows: RawRow[], expand: string): RawRow[] {
+  const out: RawRow[] = [];
+  for (const row of rows) {
+    const login = loginOf(row);
+    const nested = row[expand];
+    const children = Array.isArray(nested) ? nested : rowsOf(nested);
+    for (const child of children) {
+      if (!child || typeof child !== 'object') continue;
+      out.push(login ? { USERLOGIN: login, ...(child as RawRow) } : (child as RawRow));
+    }
+  }
+  return out;
+}
+
+function userFromRow(row: RawRow): DirectoryUser | undefined {
+  const login = loginOf(row);
+  if (!login) return undefined;
+  const name = textOf(row, ['SNAME', 'DNAME', 'FULLNAME', 'ENAME', 'NAME', 'USERNAME']);
+  const id = textOf(row, ['USERID', 'USER', 'ID']);
+  return {
+    login,
+    priorityId: id || login,
+    displayName: name || login,
+    inactive: inactiveOf(row),
+    forms: [],
+    fields: [],
+  };
+}
+
+function formPrivilegeFromRow(row: RawRow):
+  | {
+      login: string;
+      priv: string;
+      form: string;
+      access: 'read' | 'write' | 'none';
+    }
+  | undefined {
+  const form = formOf(row);
+  if (!form) return undefined;
+  return {
+    login: loginOf(row),
+    priv: privOf(row),
+    form,
+    access: accessOf(row),
+  };
+}
+
+function linkFromRow(row: RawRow): { login: string; priv: string } | undefined {
+  const login = loginOf(row);
+  const priv = privOf(row);
+  if (!login || !priv) return undefined;
+  return { login, priv };
+}
+
+function fieldFromRow(row: RawRow):
+  | {
+      login: string;
+      form: string;
+      field: string;
+      restriction: 'hidden' | 'readonly';
+    }
+  | undefined {
+  const login = loginOf(row);
+  const field = columnOf(row);
+  if (!login || !field) return undefined;
+  const hidden = flag(row, ['HIDDEN', 'HIDE', 'COLHIDDEN']);
+  const readonly = flag(row, ['READONLY', 'READ_ONLY', 'BROWSEONLY']);
+  if (hidden !== true && readonly !== true) return undefined;
+  const form = formOf(row) || '*';
+  return {
+    login,
+    form,
+    field,
+    restriction: hidden === true ? 'hidden' : 'readonly',
+  };
+}
+
+function loginOf(row: RawRow): string {
+  return textOf(row, ['USERLOGIN', 'LOGIN', 'USRLOGIN', 'WUSERLOGIN']).slice(0, 64);
+}
+
+function privOf(row: RawRow): string {
+  return textOf(row, ['PRIV', 'PRIVNAME', 'PRIVILEGE', 'PRIVCODE']).slice(0, 64);
+}
+
+function formOf(row: RawRow): string {
+  const raw = textOf(row, [
+    'ENAME',
+    'FORMNAME',
+    'EXECNAME',
+    'FORM',
+    'ENTNAME',
+    'FNAME',
+    'SCREENNAME',
+  ]);
+  const name = raw.toUpperCase();
+  if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(name)) return '';
+  return name;
+}
+
+function columnOf(row: RawRow): string {
+  const raw = textOf(row, ['COLUMNNAME', 'FIELDNAME', 'CNAME', 'COLNAME']);
+  const name = raw.toUpperCase();
+  if (!/^[A-Z][A-Z0-9_]{1,40}$/.test(name)) return '';
+  return name;
+}
+
+function accessOf(row: RawRow): 'read' | 'write' | 'none' {
+  const write = anyFlag(row, [
+    'INSERT',
+    'CANINSERT',
+    'UPDATE',
+    'CANUPDATE',
+    'DELETE',
+    'CANDELETE',
+    'WRITE',
+    'CANWRITE',
+  ]);
+  const read = anyFlag(row, ['EXEC', 'CANEXEC', 'QUERY', 'CANQUERY', 'READ', 'CANREAD']);
+  if (write === true) return 'write';
+  if (read === true) return 'read';
+  if (write === false || read === false) return 'none';
+  const hasFlagKey = Object.keys(row).some((key) =>
+    /^(EXEC|CANEXEC|QUERY|CANQUERY|READ|CANREAD|INSERT|CANINSERT|UPDATE|CANUPDATE|DELETE|CANDELETE|WRITE|CANWRITE)$/i.test(
+      key,
+    ),
+  );
+  return hasFlagKey ? 'none' : 'read';
+}
+
+function anyFlag(row: RawRow, keys: string[]): boolean | undefined {
+  let seen = false;
+  for (const key of keys) {
+    const value = flag(row, [key]);
+    if (value === true) return true;
+    if (value === false) seen = true;
+  }
+  return seen ? false : undefined;
+}
+
+function inactiveOf(row: RawRow): boolean {
+  const value = flag(row, ['INACTIVE', 'EXPIRED', 'DISABLED']);
+  if (value !== undefined) return value;
+  const status = textOf(row, ['STATDES', 'STATUS']).toLowerCase();
+  return status === 'inactive' || status === 'לא פעיל';
+}
+
+function flag(row: RawRow, keys: string[]): boolean | undefined {
+  for (const key of keys) {
+    const value = cell(row, key);
+    if (value == null || value === '') continue;
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'number') return value !== 0;
+    const text = String(value).trim().toUpperCase();
+    if (text === 'Y' || text === 'YES' || text === 'TRUE' || text === '1') return true;
+    if (text === 'N' || text === 'NO' || text === 'FALSE' || text === '0') return false;
+  }
+  return undefined;
+}
+
+function textOf(row: RawRow, keys: string[]): string {
+  for (const key of keys) {
+    const value = cell(row, key);
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  }
+  return '';
+}
+
+function cell(row: RawRow, key: string): unknown {
+  if (key in row) return row[key];
+  const found = Object.keys(row).find((item) => item.toUpperCase() === key);
+  return found ? row[found] : undefined;
+}
+
+export function entitySetNames(body: unknown): string[] {
+  const names = new Set<string>();
+  const record = asRecord(body);
+  const value = record?.value ?? record?.d;
+  if (Array.isArray(value)) {
+    for (const item of value) addEntityName(names, item);
+  } else if (value && typeof value === 'object') {
+    const sets = (value as { EntitySets?: unknown }).EntitySets;
+    if (Array.isArray(sets)) {
+      for (const item of sets) addEntityName(names, item);
+    }
+  }
+  return [...names].sort();
+}
+
+function addEntityName(names: Set<string>, item: unknown) {
+  if (typeof item === 'string') {
+    const name = item.trim().toUpperCase();
+    if (/^[A-Z][A-Z0-9_]{0,40}$/.test(name)) names.add(name);
+    return;
+  }
+  const record = asRecord(item);
+  if (!record) return;
+  const raw = record.name ?? record.url ?? record.Name;
+  if (typeof raw !== 'string') return;
+  const cut = raw.split('?')[0]?.split('/').pop() ?? '';
+  const name = cut.trim().toUpperCase();
+  if (/^[A-Z][A-Z0-9_]{0,40}$/.test(name)) names.add(name);
+}
+
+function rowsOf(body: unknown): RawRow[] {
+  if (Array.isArray(body)) return body.filter(isRow);
+  const record = asRecord(body);
+  if (!record) return [];
+  if (Array.isArray(record.value)) return record.value.filter(isRow);
+  const d = asRecord(record.d);
+  if (d && Array.isArray(d.results)) return d.results.filter(isRow);
+  return [];
+}
+
+function nextLink(body: unknown): string {
+  const record = asRecord(body);
+  if (!record) return '';
+  const link = record['@odata.nextLink'] ?? record['odata.nextLink'];
+  return typeof link === 'string' ? link : '';
+}
+
+/** Keep paging on the same form. Rejects other hosts, paths, and odd characters. */
+export function safeContinuation(link: string, currentPath: string): string | undefined {
+  const form = currentPath.split('?')[0] ?? '';
+  if (!/^[A-Z][A-Z0-9_]*$/.test(form)) return undefined;
+  const trimmed = link.trim();
+  if (
+    trimmed.length > 2000 ||
+    trimmed.includes('..') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('@')
+  ) {
+    return undefined;
+  }
+  if (/[\s<>]/.test(trimmed)) return undefined;
+  const marker = `${form}?`;
+  const index = trimmed.lastIndexOf(marker);
+  if (index < 0) return undefined;
+  const query = trimmed.slice(index + marker.length);
+  if (!query || query.length > 1800) return undefined;
+  return `${form}?${query}`;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function isRow(value: unknown): value is RawRow {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
