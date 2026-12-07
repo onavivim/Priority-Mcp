@@ -103,9 +103,12 @@ export function redactToolResult(
   const rules = rulesFor(principal);
   const filter = CATALOG_TOOLS.has(tool);
   if (rules.length === 0 && !filter) return result;
-  const entity = entitiesForCall(tool, args, false).entities.find(
-    (name) => name !== '*' && !name.endsWith('_SUBFORM'),
-  );
+  const entity =
+    tool === 'priority_get_current_user'
+      ? 'USERS'
+      : entitiesForCall(tool, args, false).entities.find(
+          (name) => name !== '*' && !name.endsWith('_SUBFORM'),
+        );
   const copy = JSON.parse(JSON.stringify(result)) as CallToolResult;
   const apply = (payload: unknown) => {
     const filtered = filter ? filterCatalog(payload, principal, tool) : payload;

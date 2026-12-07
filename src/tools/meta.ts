@@ -34,6 +34,32 @@ async function fetchMetadata(client: PriorityClient): Promise<unknown> {
   );
 }
 
+/**
+ * Identity only. GetTenantDetails can carry the API user's phone, email, and other
+ * columns. Those are not copied. Column hides still apply to this object afterwards.
+ */
+export function projectPriorityUser(
+  tenant: Record<string, unknown> | undefined,
+  loginName: string | undefined,
+  config: { company?: string; environment?: string },
+): {
+  userName: unknown;
+  company: unknown;
+  environment: unknown;
+  tenantId: unknown;
+  hosted: unknown;
+  source: string;
+} {
+  return {
+    userName: tenant?.userName ?? loginName ?? null,
+    company: tenant?.company ?? config.company ?? null,
+    environment: tenant?.tabini ?? config.environment ?? null,
+    tenantId: tenant?.tenantID ?? null,
+    hosted: tenant?.hosting ?? null,
+    source: tenant ? 'GetTenantDetails()' : loginName ? 'GetLoginName()' : 'configuration',
+  };
+}
+
 export function registerMetaTools(server: McpServer, client: PriorityClient, config: Config) {
   server.tool(
     'priority_list_entities',
@@ -192,14 +218,10 @@ Priority permission.`,
       }
 
       return textResult({
-        priorityUser: {
-          userName: tenant?.userName ?? loginName ?? null,
-          company: tenant?.company ?? config.priorityCompany ?? null,
-          environment: tenant?.tabini ?? config.priorityEnvironment,
-          tenantId: tenant?.tenantID ?? null,
-          hosted: tenant?.hosting ?? null,
-          source: tenant ? 'GetTenantDetails()' : loginName ? 'GetLoginName()' : 'configuration',
-        },
+        priorityUser: projectPriorityUser(tenant, loginName, {
+          company: config.priorityCompany,
+          environment: config.priorityEnvironment,
+        }),
         serverConfig: {
           environment: config.priorityEnvironment,
           company: config.priorityCompany,

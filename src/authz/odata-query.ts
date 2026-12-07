@@ -254,6 +254,7 @@ export function prepareRawOData(
   }
   const expandFromPath = extraForms.filter((form) => !queryMentionsExpand(parsedQuery, form));
   if (expandFromPath.length) {
+    if (!flags.options.includes('$expand')) flags.options.push('$expand');
     const extra = `$expand=${encodeURIComponent(expandFromPath.join(','))}`;
     parsedQuery = parsedQuery ? `${parsedQuery}&${extra}` : extra;
   }

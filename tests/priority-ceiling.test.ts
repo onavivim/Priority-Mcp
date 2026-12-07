@@ -11,10 +11,11 @@ import { hashPassword } from '../src/authz/password.js';
 import { readPriorityDirectory } from '../src/authz/priority-directory.js';
 import type { ODataSource } from '../src/authz/priority-directory.js';
 import { applyPriorityDirectory } from '../src/authz/priority-sync.js';
-import { redactValue } from '../src/authz/redact.js';
+import { redactToolResult, redactValue } from '../src/authz/redact.js';
 import { AuthzStore } from '../src/authz/store.js';
 import { beginToolCall, finishToolCall, installAuthzListFilters } from '../src/authz/surface.js';
 import { hashToken, tokenPrefix } from '../src/authz/tokens.js';
+import { projectPriorityUser } from '../src/tools/meta.js';
 
 const open: AuthzStore[] = [];
 afterEach(() => {
@@ -1941,5 +1942,156 @@ describe('schema migration', () => {
         query: '$select=CUSTNAME&$select=PHONE',
       }).reason,
     ).toBe('query_rejected');
+  });
+});
+
+describe('subform path and current user', () => {
+  function reader(fieldsKnown: boolean) {
+    const db = store();
+    db.importPriorityUser({
+      login: 'ada',
+      priorityUserId: '1',
+      displayName: 'עדה',
+      inactive: false,
+      syncStatus: fieldsKnown ? 'ok' : 'partial',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown,
+      forms: [
+        { form: 'CUSTOMERS', access: 'read' },
+        { form: 'CUSTPERSONNEL_SUBFORM', access: 'read' },
+        { form: 'C1', access: 'read' },
+        { form: 'SUB', access: 'read' },
+      ],
+      fields: [],
+    });
+    db.replaceApiForms(['CUSTOMERS', 'CUSTPERSONNEL_SUBFORM', 'C1', 'SUB']);
+    const id = must(db.userByUsername('ada')).id;
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    for (const form of ['CUSTOMERS', 'CUSTPERSONNEL_SUBFORM', 'C1', 'SUB']) {
+      db.grant({
+        subjectType: 'user',
+        subjectId: id,
+        effect: 'allow',
+        scope: 'entity',
+        value: form,
+      });
+    }
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'field',
+      value: 'CUSTOMERS.CUSTNAME',
+    });
+    return db;
+  }
+
+  it('denies a subform path while columns were never read, and allows it once they are known', () => {
+    const unknown = must(reader(false).principalByUsername('ada'));
+    const known = must(reader(true).principalByUsername('ada'));
+    const calls = [
+      { entity: "CUSTOMERS('C1')/CUSTPERSONNEL_SUBFORM", query: '?$select=CUSTNAME' },
+      { entity: 'CUSTOMERS/CUSTPERSONNEL_SUBFORM', query: '?$select=CUSTNAME' },
+    ];
+    for (const args of calls) {
+      const prepared = prepareRawOData(args.entity, args.query, undefined);
+      expect(prepared.ok, args.entity).toBe(true);
+      if (prepared.ok) {
+        expect(prepared.options, args.entity).toContain('$expand');
+        expect(prepared.query, args.entity).toContain('CUSTPERSONNEL_SUBFORM');
+      }
+      expect(decide(unknown, 'priority_execute_odata_query', args).reason, args.entity).toBe(
+        'fields_unknown',
+      );
+      expect(decide(known, 'priority_execute_odata_query', args).allow, args.entity).toBe(true);
+    }
+    const keyed = { entity: 'CUSTOMERS', key: 'C1/SUB', query: '?$select=CUSTNAME' };
+    const preparedKey = prepareRawOData(keyed.entity, keyed.query, keyed.key);
+    expect(preparedKey.ok).toBe(true);
+    if (preparedKey.ok) expect(preparedKey.options).toContain('$expand');
+    expect(decide(unknown, 'priority_execute_odata_query', keyed).reason).toBe('fields_unknown');
+    expect(decide(known, 'priority_execute_odata_query', keyed).allow).toBe(true);
+  });
+
+  it('does not return the API user phone from the tenant payload', () => {
+    const projected = projectPriorityUser(
+      {
+        userName: 'api',
+        company: 'demo',
+        tabini: 'tab',
+        tenantID: 't1',
+        hosting: false,
+        PHONE: '03-5550199',
+        phone: '03-5550199',
+        EMAIL: 'secret@example.test',
+        CELLPHONE: '050-0000000',
+      },
+      undefined,
+      { company: 'demo', environment: 'tab' },
+    );
+    const text = JSON.stringify(projected);
+    expect(text).not.toContain('5550199');
+    expect(text).not.toContain('secret@example.test');
+    expect(text).not.toContain('050-0000000');
+    expect(projected).toEqual({
+      userName: 'api',
+      company: 'demo',
+      environment: 'tab',
+      tenantId: 't1',
+      hosted: false,
+      source: 'GetTenantDetails()',
+    });
+    const db = store();
+    db.importPriorityUser({
+      login: 'ada',
+      priorityUserId: '1',
+      displayName: 'עדה',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [{ form: 'USERS', access: 'read' }],
+      fields: [{ form: 'USERS', field: 'PHONE', restriction: 'hidden' }],
+    });
+    db.replaceApiForms(['USERS']);
+    const id = must(db.userByUsername('ada')).id;
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'entity',
+      value: 'USERS',
+    });
+    const redacted = redactToolResult(
+      {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ priorityUser: { userName: 'api', PHONE: '03-5550199' } }),
+          },
+        ],
+      },
+      must(db.principalByUsername('ada')),
+      'priority_get_current_user',
+      {},
+    );
+    const body = JSON.stringify(redacted);
+    expect(body).toContain('[hidden]');
+    expect(body).not.toContain('5550199');
   });
 });

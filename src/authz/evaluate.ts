@@ -259,7 +259,7 @@ function unreadColumnRead(
   }
   const selected =
     tool === 'priority_execute_odata_query'
-      ? selectedFromCanonical(options, callFields, business[0] ?? '', canonicalQuery)
+      ? selectedFromCanonical(options, callFields, business, canonicalQuery)
       : explicitSelect(tool, args, business[0] ?? '');
   if (!selected) return { allow: false, reason: 'fields_unknown', detail: 'unfiltered' };
   const named = [...selected];
@@ -380,14 +380,16 @@ const RAW_READ_KEYS = new Set(['$select', '$top', '$skip', '$count']);
 function selectedFromCanonical(
   options: readonly string[] | undefined,
   fields: { entity: string; name: string }[],
-  fallback: string,
+  entities: string[],
   canonicalQuery: string | undefined,
 ): { entity: string; name: string }[] | null {
   if (!options || options.filter((key) => key === '$select').length !== 1) return null;
-  if (options.some((key) => !RAW_READ_KEYS.has(key))) return null;
+  if (options.includes('$expand') || options.some((key) => !RAW_READ_KEYS.has(key))) return null;
+  const forms = entities.filter((form) => form !== '*');
+  if (forms.length !== 1) return null;
   if (canonicalQuery?.includes('*')) return null;
   if (fields.length === 0) return null;
-  const entity = fallback.toUpperCase();
+  const entity = forms[0]?.toUpperCase() ?? '';
   if (!PLAIN_COLUMN.test(entity)) return null;
   for (const field of fields) {
     if (!PLAIN_COLUMN.test(field.name) || field.entity.toUpperCase() !== entity) return null;
