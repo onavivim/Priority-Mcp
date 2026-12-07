@@ -271,8 +271,12 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     const id = c.req.param('id');
     const form = c.get('form');
     const passwordHash = form.password ? await hashPassword(form.password) : null;
-    store.setAdmin(id, form.isAdmin === '1', passwordHash);
-    record(store, session, 'admin_access', { userId: id, isAdmin: form.isAdmin === '1' });
+    const revoked = store.setAdmin(id, form.isAdmin === '1', passwordHash);
+    record(store, session, 'admin_access', {
+      userId: id,
+      isAdmin: form.isAdmin === '1',
+      revoked,
+    });
     return c.redirect(`/users/${id}?notice=saved`, 303);
   });
   app.post('/users/:id/roles', (c) => {
@@ -400,10 +404,12 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     if (form.confirm !== 'yes') {
       throw new AuthzError(400, 'סמנו את האישור לפני הקישור.');
     }
-    store.linkPriorityUser(id, form.priorityLogin ?? '');
+    const linked = store.linkPriorityUser(id, form.priorityLogin ?? '');
     record(store, session, 'priority_user_linked', {
       userId: id,
-      priorityLogin: form.priorityLogin,
+      previousLogin: linked.previousLogin,
+      priorityLogin: linked.login,
+      revoked: linked.revoked,
     });
     return c.redirect(`/users/${id}?notice=saved`, 303);
   });
@@ -859,7 +865,7 @@ function personAccess(
     };
   });
   const syncLine = !user.ceilingEnforced
-    ? 'האדם הזה לא מקושר לפריוריטי. אי אפשר להנפיק מפתח, וכל קריאה נחסמת, עד שמקשרים אותו.'
+    ? 'האדם הזה לא מקושר לפריוריטי. אי אפשר להנפיק מפתח, וכל קריאה חוץ מבדיקת החיבור המקומית נחסמת, גם למנהל הדף.'
     : user.syncStatus === 'failed' || user.syncStatus === 'never' || !user.formsKnown
       ? 'אין תמונה מלאה של ההרשאות בפריוריטי, ולכן המסכים נשארים סגורים.'
       : ceilingForms.length === 0
@@ -873,7 +879,14 @@ function personAccess(
       .listUsers()
       .filter((item) => item.id !== user.id)
       .map((item) => ({ id: item.id, label: item.displayName || item.username })),
-    pending: user.ceilingEnforced ? [] : store.listPendingLinks(),
+    pending: store.listPendingLinks(),
+    fieldsNotice: !user.ceilingEnforced
+      ? ''
+      : !user.fieldsKnown
+        ? 'unknown'
+        : user.fieldsStale
+          ? 'stale'
+          : '',
     syncLine,
     replacedRoleRule: replaced,
   };

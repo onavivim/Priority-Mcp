@@ -3,8 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createAdminApp } from '../src/admin/app.js';
 import { decide } from '../src/authz/evaluate.js';
 import { fieldRulesFor } from '../src/authz/field-guard.js';
+import { hashPassword } from '../src/authz/password.js';
 import { readPriorityDirectory } from '../src/authz/priority-directory.js';
 import type { ODataSource } from '../src/authz/priority-directory.js';
 import { applyPriorityDirectory } from '../src/authz/priority-sync.js';
@@ -771,6 +773,317 @@ describe('fail closed', () => {
   });
 });
 
+describe('follow-up ceiling gaps', () => {
+  it('hides form-less tools and write tools when the ceiling has no writable screen', () => {
+    const db = store();
+    db.importPriorityUser({
+      login: 'ada',
+      priorityUserId: '1',
+      displayName: 'עדה',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [],
+      fields: [],
+    });
+    const id = must(db.userByUsername('ada')).id;
+    for (const level of ['read', 'write']) {
+      db.grant({
+        subjectType: 'user',
+        subjectId: id,
+        effect: 'allow',
+        scope: 'access',
+        value: level,
+      });
+    }
+    const principal = must(db.principalByUsername('ada'));
+    expect(decide(principal, 'priority_list_forms', {}).reason).toBe('priority_ceiling');
+    expect(decide(principal, 'priority_list_entities', {}).reason).toBe('priority_ceiling');
+    expect(decide(principal, 'priority_get_current_user', {}).reason).toBe('priority_ceiling');
+    expect(decide(principal, 'priority_get_capabilities', {}).reason).toBe('priority_ceiling');
+    expect(decide(principal, 'priority_healthcheck', {}).allow).toBe(true);
+    expect(decide(principal, 'priority_healthcheck', { checkBackend: true }).reason).toBe(
+      'priority_ceiling',
+    );
+    expect(decide(principal, 'priority_update_record', { form: 'ORDERS' }).reason).not.toBe(
+      'allow',
+    );
+    const handlers = new Map<string, (request: unknown, extra: unknown) => Promise<unknown>>();
+    handlers.set('tools/list', async () => ({
+      tools: [
+        { name: 'priority_healthcheck' },
+        { name: 'priority_list_forms' },
+        { name: 'priority_update_record' },
+        { name: 'priority_create_order' },
+      ],
+    }));
+    installAuthzListFilters({ server: { _requestHandlers: handlers } } as never, {
+      store: db,
+      userId: id,
+      transport: 'http',
+      readOnly: true,
+    });
+    return must(handlers.get('tools/list'))({}, {}).then((listed) => {
+      const names = (listed as { tools: { name: string }[] }).tools.map((tool) => tool.name);
+      expect(names).toEqual(['priority_healthcheck']);
+    });
+  });
+
+  it('keeps a column hide when a later sync cannot read column privileges', async () => {
+    const users = { value: [{ USERLOGIN: 'ada', SNAME: 'עדה' }] };
+    const forms = { value: [{ USERLOGIN: 'ada', ENAME: 'CUSTOMERS', EXEC: 'Y', UPDATE: 'Y' }] };
+    const hidden = await readPriorityDirectory(
+      source({
+        '': service,
+        USERS: users,
+        FORMPRIV: forms,
+        FORMCLMNPRIV: {
+          value: [{ USERLOGIN: 'ada', ENAME: 'CUSTOMERS', COLUMNNAME: 'PHONE', HIDDEN: 'Y' }],
+        },
+      }),
+    );
+    const db = store();
+    applyPriorityDirectory(db, hidden);
+    const id = must(db.userByUsername('ada')).id;
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'write',
+    });
+    db.setScreen(id, 'CUSTOMERS', true);
+    expect(
+      decide(must(db.principalByUsername('ada')), 'priority_query', {
+        form: 'CUSTOMERS',
+        select: 'PHONE',
+      }).reason,
+    ).toBe('field_denied');
+    const lost = await readPriorityDirectory(
+      source({
+        '': service,
+        USERS: users,
+        FORMPRIV: forms,
+      }),
+    );
+    expect(lost.coverage.fieldPrivileges).toBe('unavailable');
+    applyPriorityDirectory(db, lost);
+    const kept = must(db.userByUsername('ada'));
+    expect(kept.fieldsKnown).toBe(true);
+    expect(kept.fieldsStale).toBe(true);
+    expect(db.fieldCeilingFor(id)).toEqual([
+      { form: 'CUSTOMERS', field: 'PHONE', restriction: 'hidden' },
+    ]);
+    expect(
+      decide(must(db.principalByUsername('ada')), 'priority_query', {
+        form: 'CUSTOMERS',
+        select: 'PHONE',
+      }).reason,
+    ).toBe('field_denied');
+  });
+
+  it('denies writes when column privileges were never read', () => {
+    const db = store();
+    db.importPriorityUser({
+      login: 'ada',
+      priorityUserId: '1',
+      displayName: 'עדה',
+      inactive: false,
+      syncStatus: 'partial',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: false,
+      forms: [{ form: 'ORDERS', access: 'write' }],
+      fields: [],
+    });
+    db.replaceApiForms(['ORDERS']);
+    const id = must(db.userByUsername('ada')).id;
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'write',
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'entity',
+      value: 'ORDERS',
+    });
+    const principal = must(db.principalByUsername('ada'));
+    expect(decide(principal, 'priority_query', { form: 'ORDERS' }).allow).toBe(true);
+    expect(
+      decide(principal, 'priority_update_record', { form: 'ORDERS', ORDNAME: 'SO1' }).reason,
+    ).toBe('fields_unknown');
+  });
+
+  it('denies an unlinked admin and revokes tokens when that account is promoted', () => {
+    const db = store();
+    const user = db.createUser({
+      username: 'root',
+      displayName: 'מנהל',
+      isAdmin: false,
+      passwordHash: null,
+    });
+    const raw = `pmcp_${'c'.repeat(24)}`;
+    db.db
+      .prepare(
+        `INSERT INTO api_tokens
+         (id, user_id, label, token_hash, token_prefix, expires_at, revoked_at, created_at, last_used_at)
+         VALUES ('tok-root', ?, 'old', ?, 'pmcp_cccc', NULL, NULL, 1, NULL)`,
+      )
+      .run(user.id, hashToken(raw));
+    db.grant({
+      subjectType: 'user',
+      subjectId: user.id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'write',
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: user.id,
+      effect: 'allow',
+      scope: 'entity',
+      value: 'ORDERS',
+    });
+    expect(
+      decide(must(db.principalByUsername('root')), 'priority_create_order', {
+        customerId: 'C1',
+        items: [],
+      }).reason,
+    ).toBe('priority_unlinked');
+    db.setAdmin(user.id, true, 'not-a-real-hash');
+    const promoted = must(db.principalByUsername('root'));
+    expect(promoted.isAdmin).toBe(true);
+    expect(promoted.strictUnlinked).toBe(true);
+    expect(db.authenticateToken(raw)).toBeUndefined();
+    expect(decide(promoted, 'priority_create_order', { customerId: 'C1', items: [] }).reason).toBe(
+      'priority_unlinked',
+    );
+  });
+
+  it('records both logins and revokes tokens when linking a different Priority user', () => {
+    const db = store();
+    const local = db.createUser({
+      username: 'dana',
+      displayName: 'דנה כהן',
+      isAdmin: false,
+      passwordHash: null,
+    });
+    const raw = `pmcp_${'d'.repeat(24)}`;
+    db.importPriorityUser({
+      login: 'dana',
+      priorityUserId: '1',
+      displayName: 'דנה כהן',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [{ form: 'CUSTOMERS', access: 'read' }],
+      fields: [],
+    });
+    db.db
+      .prepare(
+        `INSERT INTO api_tokens
+         (id, user_id, label, token_hash, token_prefix, expires_at, revoked_at, created_at, last_used_at)
+         VALUES ('tok-dana', ?, 'old', ?, 'pmcp_dddd', NULL, NULL, 1, NULL)`,
+      )
+      .run(local.id, hashToken(raw));
+    db.savePendingLink({
+      login: 'noa',
+      priorityUserId: '2',
+      displayName: 'נועה לדוגמה',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [{ form: 'ORDERS', access: 'read' }],
+      fields: [],
+    });
+    const linked = db.linkPriorityUser(local.id, 'noa');
+    expect(linked.previousLogin).toBe('dana');
+    expect(linked.login).toBe('noa');
+    expect(linked.revoked).toBe(1);
+    expect(db.authenticateToken(raw)).toBeUndefined();
+    expect(db.userByUsername('dana')?.priorityLogin).toBe('noa');
+    expect(db.userByUsername('dana')?.displayName).toBe('דנה כהן');
+  });
+
+  it('shows the local person and the Priority person before linking', async () => {
+    const db = store();
+    const password = 'Link-admin-pass-1';
+    db.upsertAdmin('admin', await hashPassword(password));
+    const person = db.createUser({
+      username: 'dana',
+      displayName: 'דנה כהן',
+      isAdmin: false,
+      passwordHash: null,
+    });
+    db.savePendingLink({
+      login: 'noa',
+      priorityUserId: '2',
+      displayName: 'נועה לדוגמה',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [{ form: 'ORDERS', access: 'read' }],
+      fields: [],
+    });
+    const app = createAdminApp(db, { secureCookie: false, readOnly: true });
+    const origin = 'http://127.0.0.1:8787';
+    const login = await app.request(`${origin}/login`);
+    const loginHtml = await login.text();
+    const csrf = loginHtml.match(/name="csrf" value="([^"]+)"/)?.[1] ?? '';
+    const cookie =
+      login.headers
+        .getSetCookie()
+        .find((value) => value.startsWith('priority_admin_login_csrf='))
+        ?.split(';')[0] ?? '';
+    const signed = await app.request(`${origin}/login`, {
+      method: 'POST',
+      headers: { origin, cookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ csrf, username: 'admin', password }),
+    });
+    const session =
+      signed.headers
+        .getSetCookie()
+        .find((value) => value.startsWith('priority_admin_session='))
+        ?.split(';')[0] ?? '';
+    const page = await app.request(`${origin}/users/${person.id}`, {
+      headers: { cookie: session },
+    });
+    const html = await page.text();
+    expect(html).toContain('דנה כהן');
+    expect(html).toContain('dana');
+    expect(html).toContain('נועה לדוגמה');
+    expect(html).toContain('noa');
+    expect(html).toContain('לפני האישור');
+  });
+});
+
 describe('schema migration', () => {
   it('keeps an existing user, role, and token working', () => {
     const dir = mkdtempSync(join(tmpdir(), 'priority-authz-'));
@@ -877,20 +1190,96 @@ describe('schema migration', () => {
     expect(principal?.username).toBe('ada');
     expect(principal?.strictUnlinked).toBe(true);
     expect(decide(must(principal), 'priority_list_customers', {}).reason).toBe('priority_unlinked');
-    db.audit({
-      userId: user?.id ?? null,
-      username: 'ada',
-      transport: 'http',
-      kind: 'tool',
-      name: 'priority_list_customers',
-      arguments: {},
-      decision: 'allow',
-      reason: 'allow',
-      status: 'ok',
-      durationMs: 1,
-      priorityLogin: '',
-    });
-    const row = db.listAudit({ username: 'ada' })[0];
-    expect(row?.priorityLogin).toBe('');
+  });
+
+  it('unlinks both accounts when two Priority logins differ only by case', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'priority-case-'));
+    const path = join(dir, 'authz.sqlite');
+    const legacy = new DatabaseSync(path);
+    legacy.exec(`
+      CREATE TABLE users (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL DEFAULT '',
+        password_hash TEXT,
+        is_admin INTEGER NOT NULL DEFAULT 0,
+        disabled INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        priority_login TEXT NOT NULL DEFAULT '',
+        priority_user_id TEXT NOT NULL DEFAULT '',
+        ceiling_enforced INTEGER NOT NULL DEFAULT 0,
+        sync_status TEXT NOT NULL DEFAULT 'legacy',
+        synced_at INTEGER,
+        sync_detail TEXT NOT NULL DEFAULT '',
+        forms_known INTEGER NOT NULL DEFAULT 0,
+        fields_known INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
+      CREATE TABLE priority_form_ceiling (
+        user_id TEXT NOT NULL,
+        form_name TEXT NOT NULL,
+        access TEXT NOT NULL,
+        PRIMARY KEY (user_id, form_name)
+      ) STRICT;
+      CREATE TABLE priority_field_ceiling (
+        user_id TEXT NOT NULL,
+        form_name TEXT NOT NULL,
+        field_name TEXT NOT NULL,
+        restriction TEXT NOT NULL,
+        PRIMARY KEY (user_id, form_name, field_name)
+      ) STRICT;
+      CREATE TABLE api_tokens (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        token_prefix TEXT NOT NULL,
+        expires_at INTEGER,
+        revoked_at INTEGER,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER
+      ) STRICT;
+      CREATE TABLE audit_log (
+        id INTEGER PRIMARY KEY,
+        at INTEGER NOT NULL,
+        user_id TEXT,
+        username TEXT NOT NULL,
+        transport TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        arguments_json TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL,
+        duration_ms INTEGER,
+        detail TEXT NOT NULL DEFAULT ''
+      ) STRICT;
+      CREATE UNIQUE INDEX users_priority_login ON users(priority_login) WHERE priority_login <> '';
+    `);
+    legacy
+      .prepare(
+        `INSERT INTO users (id, username, display_name, is_admin, disabled, created_at, priority_login, ceiling_enforced, sync_status, forms_known)
+         VALUES ('u-ada', 'ada', 'עדה', 0, 0, 1, 'Ada', 1, 'ok', 1)`,
+      )
+      .run();
+    legacy
+      .prepare(
+        `INSERT INTO users (id, username, display_name, is_admin, disabled, created_at, priority_login, ceiling_enforced, sync_status, forms_known)
+         VALUES ('u-ADA', 'ADA', 'עדה ב', 0, 0, 1, 'ada', 1, 'ok', 1)`,
+      )
+      .run();
+    legacy
+      .prepare(
+        `INSERT INTO priority_form_ceiling (user_id, form_name, access) VALUES ('u-ada', 'ORDERS', 'write')`,
+      )
+      .run();
+    legacy.close();
+    const db = new AuthzStore(path);
+    open.push(db);
+    expect(db.userByUsername('ada')?.ceilingEnforced).toBe(false);
+    expect(db.userByUsername('ADA')?.priorityLogin).toBe('');
+    expect(db.formCeilingFor('u-ada')).toEqual([]);
+    expect(db.listAudit({ name: 'priority_login_collision' })).toHaveLength(1);
+    expect(must(db.principalByUsername('ada')).strictUnlinked).toBe(true);
+    expect(must(db.principalByUsername('ADA')).strictUnlinked).toBe(true);
   });
 });

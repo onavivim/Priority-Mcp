@@ -55,6 +55,7 @@ export interface PersonAccess {
   fields: FieldToggle[];
   others: { id: string; label: string }[];
   pending: { login: string; displayName: string }[];
+  fieldsNotice: '' | 'unknown' | 'stale';
   syncLine: string;
   replacedRoleRule: boolean;
 }
@@ -285,6 +286,7 @@ export function userPage(
     <div class="who"><span class="code">${esc(user.priorityLogin || user.username)}</span>${badges(user)}</div>
     <p class="muted">${esc(person.syncLine)}</p>
     ${person.readOnly ? '<p class="confirm">השרת במצב קריאה בלבד, גם אם המסך מסומן כפתוח.</p>' : ''}
+    ${fieldsNotice(person.fieldsNotice)}
     ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}
     ${issuedBlock(issuedToken)}
     ${userConfirm(session.csrf, user, roles, permissions, tokens, confirm)}
@@ -445,11 +447,22 @@ function emptyAccess(user: UserRecord): PersonAccess {
     fields: [],
     others: [],
     pending: [],
+    fieldsNotice: '',
     syncLine: user.ceilingEnforced
       ? 'מקושר לפריוריטי.'
-      : 'האדם הזה לא מקושר לפריוריטי. אי אפשר להנפיק מפתח, וכל קריאה נחסמת, עד שמקשרים אותו.',
+      : 'האדם הזה לא מקושר לפריוריטי. אי אפשר להנפיק מפתח, וכל קריאה חוץ מבדיקת החיבור המקומית נחסמת, גם למנהל הדף.',
     replacedRoleRule: false,
   };
+}
+
+function fieldsNotice(kind: '' | 'unknown' | 'stale'): string {
+  if (kind === 'unknown') {
+    return '<p class="error" role="alert">פריוריטי לא שיתף אילו עמודות מוסתרות. אי אפשר לשנות נתונים עד שהעדכון יצליח לקרוא אותן. צפייה עלולה להציג עמודה שמוסתרת שם.</p>';
+  }
+  if (kind === 'stale') {
+    return '<p class="error" role="alert">העדכון האחרון לא הצליח לקרוא עמודות מוסתרות. נשמרה הרשימה הקודמת.</p>';
+  }
+  return '';
 }
 
 function linkForm(
@@ -458,19 +471,31 @@ function linkForm(
   user: UserRecord,
   pending: { login: string; displayName: string }[],
 ): string {
-  if (user.ceilingEnforced || pending.length === 0) return '';
+  if (pending.length === 0) return '';
   const options = pending
     .map(
       (item) =>
         `<option value="${esc(item.login)}">${esc(item.displayName || item.login)} (${esc(item.login)})</option>`,
     )
     .join('');
+  const sides = pending
+    .map(
+      (item) =>
+        `<li>אצלנו: <strong>${text(user.displayName || user.username)}</strong> <span class="code">${esc(user.username)}</span>. בפריוריטי: <strong>${text(item.displayName || item.login)}</strong> <span class="code">${esc(item.login)}</span>.</li>`,
+    )
+    .join('');
+  const current = user.priorityLogin
+    ? `<p>הקישור הנוכחי הוא <span class="code">${esc(user.priorityLogin)}</span>.</p>`
+    : '';
   return `<section class="card"><h2>קישור לפריוריטי</h2>
-    <p class="muted">העדכון לא קישר את החשבון הזה לבד, כי יש לו סיסמה, מפתח, או גישה לדף הזה. הקישור מחיל את התקרה מפריוריטי. השם שנשמר כאן לא משתנה. מי שכבוי כאן נשאר כבוי.</p>
+    <p>לפני האישור, בדקו ששני הצדדים הם אותו אדם.</p>
+    <ul class="plain-list">${sides}</ul>
+    ${current}
+    <p class="muted">השם שנשמר כאן לא משתנה. המפתחות הקיימים יבוטלו, וצריך להנפיק מפתח חדש. מי שכבוי כאן נשאר כבוי.</p>
     <form method="post" action="${esc(path)}/link">${csrfField(csrf)}
       <p><label class="field" for="priorityLogin">משתמש בפריוריטי</label>
         <select id="priorityLogin" name="priorityLogin" required>${options}</select></p>
-      <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>לקשר עכשיו</strong><small>אחר כך המפתחות של האדם הזה יוגבלו לפי פריוריטי.</small></span></label>
+      <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>לקשר עכשיו</strong><small>הגישה תוגבל לפי המשתמש שנבחר בפריוריטי.</small></span></label>
       <p class="actions"><button type="submit">קישור</button></p>
     </form>
   </section>`;

@@ -30,9 +30,26 @@ export function ceilingDecision(
   if (!access) return { allow: false, reason: 'priority_ceiling', detail: name };
   if (WRITE_OPS.has(operation)) {
     if (readOnly) return { allow: false, reason: 'read_only', detail: name };
+    if (!ceiling.fieldsKnown) return { allow: false, reason: 'fields_unknown', detail: name };
     if (access !== 'write') return { allow: false, reason: 'priority_ceiling', detail: name };
   }
   return undefined;
+}
+
+/** True when this ceiling includes at least one screen Priority lets the person change. */
+export function ceilingAllowsWrite(ceiling: PriorityCeiling | undefined): boolean {
+  if (!ceiling?.enforced || !ceiling.formsKnown || !ceiling.fieldsKnown) return false;
+  for (const access of ceiling.forms.values()) {
+    if (access === 'write') return true;
+  }
+  return false;
+}
+
+/** A finished sync that found no screens. Form-less tools still describe Priority. */
+export function ceilingHasNoForms(ceiling: PriorityCeiling | undefined): boolean {
+  if (!ceiling?.enforced || !ceiling.formsKnown) return false;
+  if (ceiling.syncStatus === 'failed' || ceiling.syncStatus === 'never') return false;
+  return ceiling.forms.size === 0;
 }
 
 /** Column rules imported from Priority. Readonly columns stay visible and block writes. */

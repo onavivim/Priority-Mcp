@@ -1,5 +1,10 @@
 import { classify, requiredLevels } from './catalog.js';
-import { ceilingDecision, ceilingFieldRules } from './ceiling.js';
+import {
+  ceilingAllowsWrite,
+  ceilingDecision,
+  ceilingFieldRules,
+  ceilingHasNoForms,
+} from './ceiling.js';
 import { entitiesForCall, toolTouch } from './entities.js';
 import {
   deniedFieldUse,
@@ -79,6 +84,17 @@ export function decide(
   if (readOnly && meta.operation !== 'read') {
     return { allow: false, reason: 'read_only', detail: meta.operation };
   }
+  if (
+    principal.ceiling?.enforced &&
+    (meta.operation === 'write' || meta.operation === 'irreversible') &&
+    !ceilingAllowsWrite(principal.ceiling)
+  ) {
+    return {
+      allow: false,
+      reason: principal.ceiling.fieldsKnown ? 'priority_ceiling' : 'fields_unknown',
+      detail: meta.operation,
+    };
+  }
 
   const touch = toolTouch(tool);
   const resolved = entitiesForCall(tool, args, listOnly);
@@ -96,6 +112,13 @@ export function decide(
   }
   if (unsyncedCeiling(principal) && !localHealthcheck(tool, args, listOnly)) {
     return { allow: false, reason: 'priority_unsynced', detail: resolved.entities[0] ?? tool };
+  }
+  if (
+    ceilingHasNoForms(principal.ceiling) &&
+    resolved.entities.length === 0 &&
+    !localHealthcheck(tool, args, listOnly)
+  ) {
+    return { allow: false, reason: 'priority_ceiling', detail: tool };
   }
   for (const form of resolved.entities) {
     if (!entityAllowed(grants, form))
