@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { ceilingBlocksPreset, ceilingDecision, ceilingHidesField } from './ceiling.js';
 import { normalizeFieldGrant, validFieldGrant } from './fields.js';
 import { loginSourceKey } from './ip.js';
+import { priorityLoginKey } from './login-key.js';
 import { redactArgs } from './redact.js';
 import { hashToken, newApiToken, tokenPrefix } from './tokens.js';
 import {
@@ -626,8 +627,8 @@ export class AuthzStore {
 
   /**
    * Links local users to a Priority login and stores the imported ceiling.
-   * Existing rows stay unbound (`ceiling_enforced=0`, `sync_status=legacy`)
-   * so tokens and grants that were already issued keep their current meaning.
+   * Existing rows stay unbound (`ceiling_enforced=0`, `sync_status=legacy`).
+   * A non-admin who is still unbound is denied at call time until an admin links them.
    */
   private migratePriorityCeiling() {
     const userColumns = this.db.prepare('PRAGMA table_info(users)').all() as Array<{
@@ -646,8 +647,20 @@ export class AuthzStore {
     addUser('sync_detail', "sync_detail TEXT NOT NULL DEFAULT ''");
     addUser('forms_known', 'forms_known INTEGER NOT NULL DEFAULT 0');
     addUser('fields_known', 'fields_known INTEGER NOT NULL DEFAULT 0');
+    addUser('priority_login_key', "priority_login_key TEXT NOT NULL DEFAULT ''");
+    const linked = this.db
+      .prepare("SELECT id, priority_login FROM users WHERE priority_login <> ''")
+      .all() as Row[];
+    for (const row of linked) {
+      this.db
+        .prepare('UPDATE users SET priority_login_key=? WHERE id=? AND priority_login_key=?')
+        .run(priorityLoginKey(String(row.priority_login ?? '')), String(row.id), '');
+    }
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS users_priority_login ON users(priority_login) WHERE priority_login <> ''",
+    );
+    this.db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS users_priority_login_key ON users(priority_login_key) WHERE priority_login_key <> ''",
     );
     const auditColumns = this.db.prepare('PRAGMA table_info(audit_log)').all() as Array<{
       name?: string;
@@ -672,6 +685,20 @@ export class AuthzStore {
       CREATE TABLE IF NOT EXISTS priority_api_forms (
         form_name TEXT PRIMARY KEY,
         synced_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS priority_link_pending (
+        login_key TEXT PRIMARY KEY,
+        login TEXT NOT NULL,
+        priority_user_id TEXT NOT NULL DEFAULT '',
+        display_name TEXT NOT NULL DEFAULT '',
+        inactive INTEGER NOT NULL DEFAULT 0,
+        sync_status TEXT NOT NULL,
+        sync_detail TEXT NOT NULL DEFAULT '',
+        forms_known INTEGER NOT NULL DEFAULT 0,
+        fields_known INTEGER NOT NULL DEFAULT 0,
+        forms_json TEXT NOT NULL DEFAULT '[]',
+        fields_json TEXT NOT NULL DEFAULT '[]',
+        seen_at INTEGER NOT NULL
       ) STRICT;
       CREATE TABLE IF NOT EXISTS priority_sync (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -832,6 +859,30 @@ export class AuthzStore {
     return row ? this.userFromRow(row) : undefined;
   }
 
+  private userByUsernameFold(username: string): UserRecord | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM users WHERE username = ? COLLATE NOCASE')
+      .get(username) as Row | undefined;
+    return row ? this.userFromRow(row) : undefined;
+  }
+
+  private userByLoginKey(key: string): UserRecord | undefined {
+    if (!key) return undefined;
+    const row = this.db.prepare('SELECT * FROM users WHERE priority_login_key=?').get(key) as
+      | Row
+      | undefined;
+    return row ? this.userFromRow(row) : undefined;
+  }
+
+  private needsExplicitLink(user: UserRecord): boolean {
+    if (user.priorityLogin) return false;
+    if (user.isAdmin || user.hasPassword) return true;
+    const token = this.db
+      .prepare('SELECT 1 AS n FROM api_tokens WHERE user_id=? LIMIT 1')
+      .get(user.id);
+    return Boolean(token);
+  }
+
   credential(username: string): AdminCredential | undefined {
     const row = this.db.prepare('SELECT * FROM users WHERE username=?').get(username) as
       | Row
@@ -973,7 +1024,10 @@ export class AuthzStore {
   }
 
   issueToken(userId: string, label: string, expiresAt: number | null): IssuedToken {
-    this.requireUser(userId);
+    const owner = this.requireUser(userId);
+    if (!owner.ceilingEnforced) {
+      throw new AuthzError(400, 'אפשר להנפיק מפתח רק אחרי קישור לפריוריטי.');
+    }
     const trimmed = label.trim().slice(0, 80);
     if (!trimmed) throw new AuthzError(400, 'Token label is required.');
     if (expiresAt !== null && (!Number.isFinite(expiresAt) || expiresAt <= this.now())) {
@@ -1503,46 +1557,49 @@ export class AuthzStore {
     fieldsKnown: boolean;
     forms: { form: string; access: 'read' | 'write' }[];
     fields: FieldCeiling[];
-  }): { id: string; created: boolean } {
+  }): { status: 'saved'; id: string; created: boolean } | { status: 'needs-link' } {
     const login = cleanPriorityLogin(input.login);
     if (!login) throw new AuthzError(400, 'Priority login is empty.');
+    const loginKey = priorityLoginKey(login);
     const username = usernameForLogin(login);
-    const byLogin = this.db.prepare('SELECT id FROM users WHERE priority_login=?').get(login) as
-      | Row
-      | undefined;
-    const byName = this.userByUsername(username);
-    if (byName && byLogin && byName.id !== String(byLogin.id)) {
+    const byLogin = this.userByLoginKey(loginKey);
+    const byName = this.userByUsername(username) ?? this.userByUsernameFold(username);
+    if (byName && byLogin && byName.id !== byLogin.id) {
       throw new AuthzError(409, 'That username is already linked to a different Priority user.');
     }
-    if (byName?.priorityLogin && byName.priorityLogin !== login && !byLogin) {
+    if (byName?.priorityLogin && priorityLoginKey(byName.priorityLogin) !== loginKey && !byLogin) {
       throw new AuthzError(409, 'That username is already linked to a different Priority user.');
     }
-    let id = byLogin ? String(byLogin.id) : byName?.id;
+    if (!byLogin && byName && this.needsExplicitLink(byName)) return { status: 'needs-link' };
+    let id = byLogin?.id ?? byName?.id;
     let created = false;
     if (!id) {
       const display = safeDisplay(input.displayName, username);
       id = randomUUID();
       this.db
         .prepare(
-          `INSERT INTO users (id, username, display_name, password_hash, is_admin, disabled, created_at)
-           VALUES (?, ?, ?, NULL, 0, 0, ?)`,
+          `INSERT INTO users (id, username, display_name, password_hash, is_admin, disabled, created_at, priority_login, priority_login_key)
+           VALUES (?, ?, ?, NULL, 0, 0, ?, '', '')`,
         )
         .run(id, username, display, this.now());
       created = true;
     }
     const current = this.requireUser(id);
-    const display = safeDisplay(input.displayName, current.displayName || username);
+    const display = created
+      ? safeDisplay(input.displayName, current.displayName || username)
+      : current.displayName || safeDisplay(input.displayName, username);
     const disable = input.inactive && !current.isAdmin;
     this.db
       .prepare(
         `UPDATE users
-         SET display_name=?, priority_login=?, priority_user_id=?, ceiling_enforced=1,
+         SET display_name=?, priority_login=?, priority_login_key=?, priority_user_id=?, ceiling_enforced=1,
              sync_status=?, synced_at=?, sync_detail=?, forms_known=?, fields_known=?, disabled=?
          WHERE id=?`,
       )
       .run(
         display,
         login,
+        loginKey,
         input.priorityUserId.slice(0, 64),
         input.syncStatus,
         this.now(),
@@ -1554,7 +1611,115 @@ export class AuthzStore {
       );
     if (disable) this.db.prepare('DELETE FROM admin_sessions WHERE user_id=?').run(id);
     this.replaceUserCeiling(id, input.forms, input.fields);
-    return { id, created };
+    return { status: 'saved', id, created };
+  }
+
+  clearPendingLinks() {
+    this.db.prepare('DELETE FROM priority_link_pending').run();
+  }
+
+  savePendingLink(input: {
+    login: string;
+    priorityUserId: string;
+    displayName: string;
+    inactive: boolean;
+    syncStatus: 'ok' | 'partial' | 'failed';
+    syncDetail: string;
+    formsKnown: boolean;
+    fieldsKnown: boolean;
+    forms: { form: string; access: 'read' | 'write' }[];
+    fields: FieldCeiling[];
+  }) {
+    const login = cleanPriorityLogin(input.login);
+    if (!login) return;
+    this.db
+      .prepare(
+        `INSERT INTO priority_link_pending
+         (login_key, login, priority_user_id, display_name, inactive, sync_status, sync_detail,
+          forms_known, fields_known, forms_json, fields_json, seen_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(login_key) DO UPDATE SET
+           login=excluded.login,
+           priority_user_id=excluded.priority_user_id,
+           display_name=excluded.display_name,
+           inactive=excluded.inactive,
+           sync_status=excluded.sync_status,
+           sync_detail=excluded.sync_detail,
+           forms_known=excluded.forms_known,
+           fields_known=excluded.fields_known,
+           forms_json=excluded.forms_json,
+           fields_json=excluded.fields_json,
+           seen_at=excluded.seen_at`,
+      )
+      .run(
+        priorityLoginKey(login),
+        login,
+        input.priorityUserId.slice(0, 64),
+        input.displayName.slice(0, 64),
+        input.inactive ? 1 : 0,
+        input.syncStatus,
+        input.syncDetail.slice(0, 500),
+        input.formsKnown ? 1 : 0,
+        input.fieldsKnown ? 1 : 0,
+        JSON.stringify(input.forms),
+        JSON.stringify(input.fields),
+        this.now(),
+      );
+  }
+
+  listPendingLinks(): { login: string; displayName: string }[] {
+    return (
+      this.db
+        .prepare('SELECT login, display_name FROM priority_link_pending ORDER BY login')
+        .all() as Row[]
+    ).map((row) => ({ login: String(row.login), displayName: String(row.display_name ?? '') }));
+  }
+
+  /**
+   * Bind a local account to a Priority login that sync refused to attach on its own.
+   * Keeps the local display name. Does not turn an admin back on, and does not
+   * re-enable someone who was switched off here.
+   */
+  linkPriorityUser(userId: string, login: string): void {
+    const user = this.requireUser(userId);
+    const key = priorityLoginKey(login);
+    if (!key) throw new AuthzError(400, 'Priority login is empty.');
+    const pending = this.db
+      .prepare('SELECT * FROM priority_link_pending WHERE login_key=?')
+      .get(key) as Row | undefined;
+    if (!pending) throw new AuthzError(404, 'המשתמש הזה לא ממתין לקישור מפריוריטי.');
+    const taken = this.userByLoginKey(key);
+    if (taken && taken.id !== user.id) {
+      throw new AuthzError(409, 'המשתמש הזה בפריוריטי כבר מקושר למישהו אחר.');
+    }
+    if (user.priorityLogin && priorityLoginKey(user.priorityLogin) !== key) {
+      throw new AuthzError(409, 'האדם הזה כבר מקושר למשתמש אחר בפריוריטי.');
+    }
+    const forms = parseForms(pending.forms_json);
+    const fields = parseFields(pending.fields_json);
+    const inactive = Number(pending.inactive) === 1;
+    const disable = inactive && !user.isAdmin;
+    this.db
+      .prepare(
+        `UPDATE users
+         SET priority_login=?, priority_login_key=?, priority_user_id=?, ceiling_enforced=1,
+             sync_status=?, synced_at=?, sync_detail=?, forms_known=?, fields_known=?, disabled=?
+         WHERE id=?`,
+      )
+      .run(
+        String(pending.login),
+        key,
+        String(pending.priority_user_id ?? ''),
+        String(pending.sync_status ?? 'partial'),
+        this.now(),
+        String(pending.sync_detail ?? ''),
+        Number(pending.forms_known) === 1 ? 1 : 0,
+        Number(pending.fields_known) === 1 ? 1 : 0,
+        disable || user.disabled ? 1 : 0,
+        user.id,
+      );
+    this.replaceUserCeiling(user.id, forms, fields);
+    this.db.prepare('DELETE FROM priority_link_pending WHERE login_key=?').run(key);
   }
 
   replaceUserCeiling(
@@ -1601,7 +1766,7 @@ export class AuthzStore {
   }
 
   markLinkedUsersMissing(seenLogins: readonly string[]) {
-    const seen = new Set(seenLogins);
+    const seen = new Set(seenLogins.map((login) => priorityLoginKey(login)));
     const rows = this.db
       .prepare(
         "SELECT id, priority_login FROM users WHERE ceiling_enforced=1 AND priority_login <> ''",
@@ -1609,7 +1774,7 @@ export class AuthzStore {
       .all() as Row[];
     for (const row of rows) {
       const login = String(row.priority_login ?? '');
-      if (seen.has(login)) continue;
+      if (seen.has(priorityLoginKey(login))) continue;
       this.db
         .prepare(
           `UPDATE users
@@ -1971,6 +2136,7 @@ export class AuthzStore {
       userGrants,
       priorityLogin: user.priorityLogin,
       ceiling: user.ceilingEnforced ? this.loadCeiling(user) : undefined,
+      strictUnlinked: !user.isAdmin && !user.ceilingEnforced,
     };
   }
 
@@ -2036,6 +2202,43 @@ export class AuthzStore {
       createdAt: Number(row.created_at),
       lastUsedAt: row.last_used_at == null ? null : Number(row.last_used_at),
     };
+  }
+}
+
+function parseForms(value: unknown): { form: string; access: 'read' | 'write' }[] {
+  if (typeof value !== 'string') return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((item) => {
+      if (!item || typeof item !== 'object') return [];
+      const form = String((item as { form?: unknown }).form ?? '').toUpperCase();
+      const access = (item as { access?: unknown }).access === 'write' ? 'write' : 'read';
+      if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(form)) return [];
+      return [{ form, access }];
+    });
+  } catch {
+    return [];
+  }
+}
+
+function parseFields(value: unknown): FieldCeiling[] {
+  if (typeof value !== 'string') return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((item) => {
+      if (!item || typeof item !== 'object') return [];
+      const form = String((item as { form?: unknown }).form ?? '').toUpperCase();
+      const field = String((item as { field?: unknown }).field ?? '').toUpperCase();
+      const restriction =
+        (item as { restriction?: unknown }).restriction === 'readonly' ? 'readonly' : 'hidden';
+      if (form !== '*' && !/^[A-Z][A-Z0-9_]{0,40}$/.test(form)) return [];
+      if (!/^[A-Z][A-Z0-9_]{1,40}$/.test(field)) return [];
+      return [{ form, field, restriction }];
+    });
+  } catch {
+    return [];
   }
 }
 

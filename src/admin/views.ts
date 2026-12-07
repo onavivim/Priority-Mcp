@@ -54,6 +54,7 @@ export interface PersonAccess {
   screens: ScreenToggle[];
   fields: FieldToggle[];
   others: { id: string; label: string }[];
+  pending: { login: string; displayName: string }[];
   syncLine: string;
   replacedRoleRule: boolean;
 }
@@ -186,6 +187,7 @@ export function dashboard(
     <section class="card"><h2>עדכון מפריוריטי</h2>
       <p class="muted">השרת נכנס לפריוריטי עם משתמש אחד שכבר הוגדר. אף אחד לא מקליד כאן סיסמה של פריוריטי.</p>
       ${home.syncDetail ? `<p>${esc(home.syncDetail)}</p>` : '<p class="empty">עוד לא עודכן. לחצו על הכפתור כדי למשוך את האנשים.</p>'}
+      <p class="muted">מי שלא מקושר לפריוריטי לא יכול לקבל מפתח. מי שכובה כאן נשאר כבוי גם אם מפעילים אותו אחר כך בפריוריטי — ההפעלה נעשית כאן.</p>
       ${syncBox}
     </section>
     <section class="card"><h2>מה קרה לאחרונה</h2>${auditTable(recent)}</section>`,
@@ -217,8 +219,12 @@ export function usersPage(
         <td data-label="תבניות">${roles.length ? roles.map((name) => text(name)).join(', ') : '<span class="muted">בלי תבנית</span>'}</td>
         <td data-label="מפתח">${key}<div class="muted">שימוש אחרון: ${esc(last)}</div></td>
         <td data-label="מצב">${badges(user)}</td>
-        <td data-label=""><form method="post" action="/users/${esc(user.id)}/tokens">${csrfField(session.csrf)}
-          <input type="hidden" name="label" value="מפתח גישה"><button type="submit">הנפקת מפתח</button></form></td>
+        <td data-label="">${
+          user.ceilingEnforced
+            ? `<form method="post" action="/users/${esc(user.id)}/tokens">${csrfField(session.csrf)}
+          <input type="hidden" name="label" value="מפתח גישה"><button type="submit">הנפקת מפתח</button></form>`
+            : '<span class="muted">קודם קישור לפריוריטי</span>'
+        }</td>
       </tr>`;
     })
     .join('');
@@ -235,7 +241,7 @@ export function usersPage(
       }
     </section>
     <details class="card"><summary>אפשרויות נוספות: הוספת אדם ידנית</summary>
-      <p class="muted">רוב האנשים מגיעים מהעדכון. הוספה ידנית היא למנהל של הדף הזה, או למי שעוד לא מקושר לפריוריטי. בלי קישור, ההרשאות לא מוגבלות לפי מה שפתוח לו בפריוריטי.</p>
+      <p class="muted">רוב האנשים מגיעים מהעדכון. אדם שנוסף כאן בלי קישור לפריוריטי לא יכול לקבל מפתח, וכל קריאה שלו נחסמת.</p>
       <form method="post" action="/users">${csrfField(session.csrf)}
         <div class="row">
           <p><label class="field" for="username">שם משתמש</label><input id="username" name="username" required autocomplete="off" class="ltr"></p>
@@ -283,13 +289,18 @@ export function userPage(
     ${issuedBlock(issuedToken)}
     ${userConfirm(session.csrf, user, roles, permissions, tokens, confirm)}
     ${person.replacedRoleRule ? '<p class="ok">החריג האישי מחליף את כלל התבנית בפריט הזה.</p>' : ''}
+    ${linkForm(session.csrf, path, user, person.pending)}
     ${screens}
     <section class="card"><h2>מפתח חיבור</h2>
-      <p class="muted">לוחצים פעם אחת, מעתיקים, ומדביקים אצל העובד. המפתח לא יוצג שוב. אין כאן סיסמה של פריוריטי.</p>
+      ${
+        user.ceilingEnforced
+          ? `<p class="muted">לוחצים פעם אחת, מעתיקים, ומדביקים אצל העובד. המפתח לא יוצג שוב. אין כאן סיסמה של פריוריטי.</p>
       <form method="post" action="${esc(path)}/tokens">${csrfField(session.csrf)}
         <input type="hidden" name="label" value="מפתח גישה">
         <button type="submit">הנפקת מפתח</button>
-      </form>
+      </form>`
+          : '<p class="empty">אי אפשר להנפיק מפתח לפני קישור לפריוריטי.</p>'
+      }
       ${tokenTable(path, tokens)}
     </section>
     <section class="card"><h2>העתקה ותבניות</h2>
@@ -312,11 +323,15 @@ export function userPage(
           ? `<form method="post" action="${esc(path)}/state" class="actions">${csrfField(session.csrf)}<input type="hidden" name="disabled" value="0"><button class="secondary" type="submit">הפעלת האדם</button></form>`
           : `<p class="actions"><a class="btn warn" href="${esc(path)}?confirm=disable">כיבוי האדם</a></p>`
       }
-      <form method="post" action="${esc(path)}/tokens" class="row">${csrfField(session.csrf)}
+      ${
+        user.ceilingEnforced
+          ? `<form method="post" action="${esc(path)}/tokens" class="row">${csrfField(session.csrf)}
         <p><label class="field" for="label">שם למפתח</label><input id="label" name="label" value="מפתח גישה"></p>
         <p><label class="field" for="days">תוקף בימים</label><input id="days" name="days" inputmode="numeric" placeholder="ריק = עד שתבטלו"></p>
         <p class="actions"><button class="secondary" type="submit">הנפקה עם שם אחר</button></p>
-      </form>
+      </form>`
+          : ''
+      }
     </details>`,
     session,
     '/users',
@@ -429,11 +444,36 @@ function emptyAccess(user: UserRecord): PersonAccess {
     screens: [],
     fields: [],
     others: [],
+    pending: [],
     syncLine: user.ceilingEnforced
       ? 'מקושר לפריוריטי.'
-      : 'האדם הזה לא מקושר לפריוריטי. עדכון מהמערכת יגביל אותו לפי מה שפתוח לו שם.',
+      : 'האדם הזה לא מקושר לפריוריטי. אי אפשר להנפיק מפתח, וכל קריאה נחסמת, עד שמקשרים אותו.',
     replacedRoleRule: false,
   };
+}
+
+function linkForm(
+  csrf: string,
+  path: string,
+  user: UserRecord,
+  pending: { login: string; displayName: string }[],
+): string {
+  if (user.ceilingEnforced || pending.length === 0) return '';
+  const options = pending
+    .map(
+      (item) =>
+        `<option value="${esc(item.login)}">${esc(item.displayName || item.login)} (${esc(item.login)})</option>`,
+    )
+    .join('');
+  return `<section class="card"><h2>קישור לפריוריטי</h2>
+    <p class="muted">העדכון לא קישר את החשבון הזה לבד, כי יש לו סיסמה, מפתח, או גישה לדף הזה. הקישור מחיל את התקרה מפריוריטי. השם שנשמר כאן לא משתנה. מי שכבוי כאן נשאר כבוי.</p>
+    <form method="post" action="${esc(path)}/link">${csrfField(csrf)}
+      <p><label class="field" for="priorityLogin">משתמש בפריוריטי</label>
+        <select id="priorityLogin" name="priorityLogin" required>${options}</select></p>
+      <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>לקשר עכשיו</strong><small>אחר כך המפתחות של האדם הזה יוגבלו לפי פריוריטי.</small></span></label>
+      <p class="actions"><button type="submit">קישור</button></p>
+    </form>
+  </section>`;
 }
 
 function screenSection(csrf: string, path: string, user: UserRecord, access: PersonAccess): string {

@@ -188,13 +188,15 @@ type Handler = (request: unknown, extra: unknown) => Promise<unknown> | unknown;
  */
 export function installAuthzListFilters(server: McpServer, auth: SessionAuth) {
   const protocol = server.server as unknown as { _requestHandlers: Map<string, Handler> };
-  wrapList(protocol._requestHandlers, 'tools/list', 'tools', (name) => {
+  wrapList(protocol._requestHandlers, 'tools/list', 'tools', () => {
     const principal = auth.store.principalById(auth.userId);
-    return Boolean(principal && canListTool(principal, name, { readOnly: auth.readOnly === true }));
+    const readOnly = auth.readOnly === true;
+    return (name: string) => Boolean(principal && canListTool(principal, name, { readOnly }));
   });
   wrapList(protocol._requestHandlers, 'prompts/list', 'prompts', () => {
     const principal = auth.store.principalById(auth.userId);
-    return Boolean(principal && hasReadAccess(principal));
+    const allowed = Boolean(principal && hasReadAccess(principal));
+    return () => allowed;
   });
 }
 
@@ -202,7 +204,7 @@ function wrapList(
   handlers: Map<string, Handler> | undefined,
   method: string,
   key: string,
-  keep: (name: string) => boolean,
+  prepare: () => (name: string) => boolean,
 ) {
   const current = handlers?.get(method);
   if (!handlers || !current) return;
@@ -213,6 +215,7 @@ function wrapList(
     if (!Array.isArray(list)) return { ...result, [key]: [] };
     let filtered: unknown[] = [];
     try {
+      const keep = prepare();
       filtered = list.filter((item) => {
         if (!item || typeof item !== 'object') return false;
         return keep(String((item as { name?: unknown }).name ?? ''));

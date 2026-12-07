@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it } from 'vitest';
+import { knownForms } from '../src/authz/entities.js';
 import { decide } from '../src/authz/evaluate.js';
 import { AuthzStore } from '../src/authz/store.js';
 import type { Grant, Principal } from '../src/authz/types.js';
@@ -202,6 +203,7 @@ describe('renamed Priority fields', () => {
       scope: 'field',
       value: 'CUSTOMERS.AGENTNAME',
     });
+    linkForCalls(store, user);
     const backend = new PriorityClient(config, logger, fetchImpl);
     const server = createServer(config, logger, backend, {
       store,
@@ -276,6 +278,7 @@ describe('renamed Priority fields', () => {
       scope: 'entity',
       value: '*',
     });
+    linkForCalls(store, user);
     const backend = new PriorityClient(config, logger, fetchImpl);
     const server = createServer(config, logger, backend, {
       store,
@@ -332,3 +335,20 @@ describe('renamed Priority fields', () => {
     }
   }, 120_000);
 });
+
+function linkForCalls(store: AuthzStore, user: { username: string; displayName: string }) {
+  const forms = knownForms().map((form) => ({ form, access: 'write' as const }));
+  store.importPriorityUser({
+    login: user.username,
+    priorityUserId: '1',
+    displayName: user.displayName || user.username,
+    inactive: false,
+    syncStatus: 'ok',
+    syncDetail: '',
+    formsKnown: true,
+    fieldsKnown: true,
+    forms,
+    fields: [],
+  });
+  store.replaceApiForms(forms.map((form) => form.form));
+}

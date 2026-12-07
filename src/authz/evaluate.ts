@@ -91,8 +91,11 @@ export function decide(
       return { allow: false, reason: 'entity_required' };
     }
   }
-  if (unsyncedCeiling(principal) && resolved.entities.length > 0) {
-    return { allow: false, reason: 'priority_unsynced', detail: resolved.entities[0] };
+  if (principal.strictUnlinked && !localHealthcheck(tool, args, listOnly)) {
+    return { allow: false, reason: 'priority_unlinked' };
+  }
+  if (unsyncedCeiling(principal) && !localHealthcheck(tool, args, listOnly)) {
+    return { allow: false, reason: 'priority_unsynced', detail: resolved.entities[0] ?? tool };
   }
   for (const form of resolved.entities) {
     if (!entityAllowed(grants, form))
@@ -166,6 +169,17 @@ export function canListTool(
 export function entityVisible(principal: Principal, name: string): boolean {
   if (!entityAllowed(effectiveGrants(principal), name)) return false;
   return !ceilingDecision(principal.ceiling, name, 'read', false);
+}
+
+/**
+ * priority_healthcheck with the defaults only reports this process.
+ * checkBackend and diagnostics talk to Priority, so they stay behind the ceiling.
+ */
+function localHealthcheck(tool: string, args: unknown, listOnly: boolean): boolean {
+  if (tool !== 'priority_healthcheck') return false;
+  if (listOnly || args == null || typeof args !== 'object') return true;
+  const record = args as { checkBackend?: unknown; diagnostics?: unknown };
+  return record.checkBackend !== true && record.diagnostics !== true;
 }
 
 function unsyncedCeiling(principal: Principal): boolean {

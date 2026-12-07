@@ -1,3 +1,5 @@
+import { priorityLoginKey } from './login-key.js';
+
 /**
  * Read Priority users and, when the OData service exposes them, the form and
  * column privileges those users already have. The dedicated API user is the
@@ -41,6 +43,10 @@ export interface DirectoryReport {
     formPrivileges: ImportState;
     fieldPrivileges: ImportState;
     apiForms: ImportState;
+    /** A privilege or column read stopped early. The ceiling from that sync is not kept. */
+    truncated: boolean;
+    /** Logins that were read, while screen privileges were imported, and had no positive grant. */
+    usersWithoutPrivileges: string[];
     notes: DirectorySourceNote[];
   };
 }
@@ -101,9 +107,14 @@ export async function readPriorityDirectory(source: ODataSource): Promise<Direct
     usersComplete: users.complete,
     coverage: {
       users: users.users.length > 0 || users.imported ? 'imported' : 'unavailable',
-      formPrivileges: privileges.known ? 'imported' : 'unavailable',
-      fieldPrivileges: fields.known ? 'imported' : 'unavailable',
+      formPrivileges: privileges.known && !privileges.truncated ? 'imported' : 'unavailable',
+      fieldPrivileges: fields.known && !fields.truncated ? 'imported' : 'unavailable',
       apiForms: api.forms ? 'imported' : 'unavailable',
+      truncated: privileges.truncated || fields.truncated,
+      usersWithoutPrivileges:
+        privileges.known && !privileges.truncated
+          ? merged.filter((user) => user.forms.length === 0).map((user) => user.login)
+          : [],
       notes,
     },
   };
@@ -184,6 +195,7 @@ async function readUsers(
 
 interface PrivilegeBundle {
   known: boolean;
+  truncated: boolean;
   direct: Map<string, Map<string, 'read' | 'write'>>;
   links: { login: string; priv: string }[];
   byPriv: Map<string, Map<string, 'read' | 'write'>>;
@@ -197,6 +209,7 @@ async function readPrivileges(
 ): Promise<PrivilegeBundle> {
   const bundle: PrivilegeBundle = {
     known: false,
+    truncated: false,
     direct: new Map(),
     links: [],
     byPriv: new Map(),
@@ -211,6 +224,15 @@ async function readPrivileges(
         `${userForm}/${expand}`,
       );
       if (!page) continue;
+      if (!page.complete) {
+        bundle.truncated = true;
+        notes.push({
+          name: `${userForm}/${expand}`,
+          status: 'error',
+          note: 'Stopped early. Screen privileges were not kept.',
+        });
+        continue;
+      }
       const nested = flattenExpand(page.rows, expand);
       if (applyFormRows(nested, bundle)) {
         notes.push({ name: `${userForm}/${expand}`, status: 'used', note: 'Expanded from users.' });
@@ -220,6 +242,15 @@ async function readPrivileges(
   for (const form of DIRECT_FORM_PRIVILEGE_FORMS) {
     const page = await maybeRead(source, form, listed, notes);
     if (!page) continue;
+    if (!page.complete) {
+      bundle.truncated = true;
+      notes.push({
+        name: form,
+        status: 'error',
+        note: 'Stopped early. Screen privileges were not kept.',
+      });
+      continue;
+    }
     if (page.rows.length === 0) continue;
     if (applyFormRows(page.rows, bundle)) {
       notes.push({ name: form, status: 'used', note: 'Direct form privileges.' });
@@ -231,10 +262,19 @@ async function readPrivileges(
       });
     }
   }
-  if (bundle.known) return bundle;
   for (const form of USER_PRIVILEGE_FORMS) {
     const page = await maybeRead(source, form, listed, notes);
-    if (!page || page.rows.length === 0) continue;
+    if (!page) continue;
+    if (!page.complete) {
+      bundle.truncated = true;
+      notes.push({
+        name: form,
+        status: 'error',
+        note: 'Stopped early. Screen privileges were not kept.',
+      });
+      continue;
+    }
+    if (page.rows.length === 0) continue;
     const before = bundle.links.length;
     for (const row of page.rows) {
       const link = linkFromRow(row);
@@ -252,7 +292,17 @@ async function readPrivileges(
   }
   for (const form of PRIVILEGE_FORM_FORMS) {
     const page = await maybeRead(source, form, listed, notes);
-    if (!page || page.rows.length === 0) continue;
+    if (!page) continue;
+    if (!page.complete) {
+      bundle.truncated = true;
+      notes.push({
+        name: form,
+        status: 'error',
+        note: 'Stopped early. Screen privileges were not kept.',
+      });
+      continue;
+    }
+    if (page.rows.length === 0) continue;
     const added = applyPrivFormRows(page.rows, bundle);
     if (added) notes.push({ name: form, status: 'used', note: 'Privilege to screen rows.' });
     else {
@@ -264,11 +314,18 @@ async function readPrivileges(
     }
   }
   if (bundle.links.length > 0 && bundle.byPriv.size > 0) bundle.known = true;
+  if (bundle.truncated) {
+    bundle.known = false;
+    bundle.direct.clear();
+    bundle.links = [];
+    bundle.byPriv.clear();
+  }
   return bundle;
 }
 
 interface FieldBundle {
   known: boolean;
+  truncated: boolean;
   byLogin: Map<string, { form: string; field: string; restriction: 'hidden' | 'readonly' }[]>;
 }
 
@@ -278,7 +335,7 @@ async function readFields(
   userForm: string,
   notes: DirectorySourceNote[],
 ): Promise<FieldBundle> {
-  const bundle: FieldBundle = { known: false, byLogin: new Map() };
+  const bundle: FieldBundle = { known: false, truncated: false, byLogin: new Map() };
   if (userForm) {
     for (const expand of USER_EXPANDS) {
       if (!expand.includes('CLMN')) continue;
@@ -289,6 +346,15 @@ async function readFields(
         `${userForm}/${expand}`,
       );
       if (!page) continue;
+      if (!page.complete) {
+        bundle.truncated = true;
+        notes.push({
+          name: `${userForm}/${expand}`,
+          status: 'error',
+          note: 'Stopped early. Column restrictions were not kept.',
+        });
+        continue;
+      }
       if (applyFieldRows(flattenExpand(page.rows, expand), bundle)) {
         notes.push({
           name: `${userForm}/${expand}`,
@@ -300,7 +366,17 @@ async function readFields(
   }
   for (const form of FIELD_PRIVILEGE_FORMS) {
     const page = await maybeRead(source, form, listed, notes);
-    if (!page || page.rows.length === 0) continue;
+    if (!page) continue;
+    if (!page.complete) {
+      bundle.truncated = true;
+      notes.push({
+        name: form,
+        status: 'error',
+        note: 'Stopped early. Column restrictions were not kept.',
+      });
+      continue;
+    }
+    if (page.rows.length === 0) continue;
     if (applyFieldRows(page.rows, bundle)) {
       notes.push({ name: form, status: 'used', note: 'Column restrictions.' });
     } else {
@@ -310,6 +386,10 @@ async function readFields(
         note: 'Rows came back without a column name we recognise.',
       });
     }
+  }
+  if (bundle.truncated) {
+    bundle.known = false;
+    bundle.byLogin.clear();
   }
   return bundle;
 }
@@ -322,12 +402,13 @@ function attachPrivileges(
   if (!privileges.known && !fields.known) return users;
   return users.map((user) => {
     const forms = new Map<string, 'read' | 'write'>();
-    const direct = privileges.direct.get(user.login);
+    const key = priorityLoginKey(user.login);
+    const direct = privileges.direct.get(key);
     if (direct) {
       for (const [form, access] of direct) widen(forms, form, access);
     }
     for (const link of privileges.links) {
-      if (link.login !== user.login) continue;
+      if (link.login !== key) continue;
       const screens = privileges.byPriv.get(link.priv);
       if (!screens) continue;
       for (const [form, access] of screens) widen(forms, form, access);
@@ -335,7 +416,7 @@ function attachPrivileges(
     return {
       ...user,
       forms: [...forms.entries()].map(([form, access]) => ({ form, access })),
-      fields: fields.byLogin.get(user.login) ?? [],
+      fields: fields.byLogin.get(key) ?? [],
     };
   });
 }
@@ -387,6 +468,11 @@ async function readForm(
     }
     rows.push(...rowsOf(response.body));
     const link = nextLink(response.body);
+    if (rows.length > ROW_CAP) {
+      complete = false;
+      next = undefined;
+      break;
+    }
     if (!link) {
       next = undefined;
       break;
@@ -407,9 +493,10 @@ function applyFormRows(rows: RawRow[], bundle: PrivilegeBundle): boolean {
   for (const row of rows) {
     const parsed = formPrivilegeFromRow(row);
     if (!parsed?.login || !parsed.form || parsed.access === 'none') continue;
-    const map = bundle.direct.get(parsed.login) ?? new Map();
+    const key = priorityLoginKey(parsed.login);
+    const map = bundle.direct.get(key) ?? new Map();
     widen(map, parsed.form, parsed.access);
-    bundle.direct.set(parsed.login, map);
+    bundle.direct.set(key, map);
     used += 1;
   }
   if (used > 0) bundle.known = true;
@@ -421,9 +508,10 @@ function applyPrivFormRows(rows: RawRow[], bundle: PrivilegeBundle): boolean {
   for (const row of rows) {
     const parsed = formPrivilegeFromRow(row);
     if (!parsed?.priv || !parsed.form || parsed.access === 'none') continue;
-    const map = bundle.byPriv.get(parsed.priv) ?? new Map();
+    const key = priorityLoginKey(parsed.priv);
+    const map = bundle.byPriv.get(key) ?? new Map();
     widen(map, parsed.form, parsed.access);
-    bundle.byPriv.set(parsed.priv, map);
+    bundle.byPriv.set(key, map);
     used += 1;
   }
   return used > 0;
@@ -434,9 +522,10 @@ function applyFieldRows(rows: RawRow[], bundle: FieldBundle): boolean {
   for (const row of rows) {
     const parsed = fieldFromRow(row);
     if (!parsed) continue;
-    const list = bundle.byLogin.get(parsed.login) ?? [];
+    const key = priorityLoginKey(parsed.login);
+    const list = bundle.byLogin.get(key) ?? [];
     list.push({ form: parsed.form, field: parsed.field, restriction: parsed.restriction });
-    bundle.byLogin.set(parsed.login, list);
+    bundle.byLogin.set(key, list);
     used += 1;
   }
   if (used > 0) bundle.known = true;
@@ -494,7 +583,7 @@ function linkFromRow(row: RawRow): { login: string; priv: string } | undefined {
   const login = loginOf(row);
   const priv = privOf(row);
   if (!login || !priv) return undefined;
-  return { login, priv };
+  return { login: priorityLoginKey(login), priv: priorityLoginKey(priv) };
 }
 
 function fieldFromRow(row: RawRow):
@@ -564,13 +653,7 @@ function accessOf(row: RawRow): 'read' | 'write' | 'none' {
   const read = anyFlag(row, ['EXEC', 'CANEXEC', 'QUERY', 'CANQUERY', 'READ', 'CANREAD']);
   if (write === true) return 'write';
   if (read === true) return 'read';
-  if (write === false || read === false) return 'none';
-  const hasFlagKey = Object.keys(row).some((key) =>
-    /^(EXEC|CANEXEC|QUERY|CANQUERY|READ|CANREAD|INSERT|CANINSERT|UPDATE|CANUPDATE|DELETE|CANDELETE|WRITE|CANWRITE)$/i.test(
-      key,
-    ),
-  );
-  return hasFlagKey ? 'none' : 'read';
+  return 'none';
 }
 
 function anyFlag(row: RawRow, keys: string[]): boolean | undefined {

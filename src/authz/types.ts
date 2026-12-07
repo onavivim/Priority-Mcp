@@ -51,6 +51,11 @@ export interface Principal {
   priorityLogin?: string;
   /** Set only when this user is bound to a Priority login. Legacy users omit it. */
   ceiling?: PriorityCeiling;
+  /**
+   * Non-admin who was never linked to a Priority user. Strict mode denies their
+   * MCP calls until an admin links them. Omitted on principals built in tests.
+   */
+  strictUnlinked?: boolean;
 }
 
 export interface Decision {

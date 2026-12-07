@@ -10,7 +10,7 @@ import type { ODataSource } from '../src/authz/priority-directory.js';
 import { applyPriorityDirectory } from '../src/authz/priority-sync.js';
 import { redactValue } from '../src/authz/redact.js';
 import { AuthzStore } from '../src/authz/store.js';
-import { beginToolCall, finishToolCall } from '../src/authz/surface.js';
+import { beginToolCall, finishToolCall, installAuthzListFilters } from '../src/authz/surface.js';
 import { hashToken, tokenPrefix } from '../src/authz/tokens.js';
 
 const open: AuthzStore[] = [];
@@ -429,6 +429,348 @@ describe('Priority ceiling', () => {
   });
 });
 
+describe('fail closed', () => {
+  it('does not grant a screen without an explicit positive flag', async () => {
+    for (const row of [
+      { USERLOGIN: 'ADA', ENAME: 'ORDERS', PERMISSION: 'NONE' },
+      { USERLOGIN: 'ADA', ENAME: 'ORDERS', LEVEL: 0 },
+      { USERLOGIN: 'ADA', ENAME: 'ORDERS' },
+    ]) {
+      const report = await readPriorityDirectory(
+        source({
+          '': service,
+          USERS: { value: [{ USERLOGIN: 'ADA', SNAME: 'עדה' }] },
+          FORMPRIV: { value: [row] },
+        }),
+      );
+      expect(report.coverage.formPrivileges).toBe('unavailable');
+      expect(report.users[0]?.forms).toEqual([]);
+      const db = store();
+      applyPriorityDirectory(db, report);
+      const id = db.userByUsername('ADA')?.id ?? '';
+      const role = db.createRole(`r-${row.ENAME}-${Object.keys(row).length}`, '');
+      db.grant({
+        subjectType: 'role',
+        subjectId: role.id,
+        effect: 'allow',
+        scope: 'access',
+        value: 'read',
+      });
+      db.grant({
+        subjectType: 'role',
+        subjectId: role.id,
+        effect: 'allow',
+        scope: 'entity',
+        value: 'ORDERS',
+      });
+      db.setUserRole(id, role.id, true);
+      expect(
+        decide(must(db.principalByUsername('ADA')), 'priority_query', { form: 'ORDERS' }).reason,
+      ).toBe('priority_unsynced');
+    }
+  });
+
+  it('drops a truncated column read instead of keeping a partial hide list', async () => {
+    const rows = Array.from({ length: 2001 }, (_, index) =>
+      index === 2000
+        ? { USERLOGIN: 'ada', ENAME: 'CUSTOMERS', COLUMNNAME: 'PHONE', HIDDEN: 'Y' }
+        : { USERLOGIN: 'ada', ENAME: 'CUSTOMERS', COLUMNNAME: `F${index}`, HIDDEN: 'N' },
+    );
+    const report = await readPriorityDirectory(
+      source({
+        '': service,
+        USERS: { value: [{ USERLOGIN: 'ada', SNAME: 'עדה' }] },
+        FORMPRIV: { value: [{ USERLOGIN: 'ada', ENAME: 'CUSTOMERS', EXEC: 'Y' }] },
+        FORMCLMNPRIV: { value: rows },
+      }),
+    );
+    expect(report.coverage.truncated).toBe(true);
+    expect(report.coverage.fieldPrivileges).toBe('unavailable');
+    const db = store();
+    const applied = applyPriorityDirectory(db, report);
+    expect(applied.status).toBe('failed');
+    const id = must(db.userByUsername('ada')).id;
+    const role = db.createRole('קוראים', '');
+    db.grant({
+      subjectType: 'role',
+      subjectId: role.id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    db.grant({
+      subjectType: 'role',
+      subjectId: role.id,
+      effect: 'allow',
+      scope: 'entity',
+      value: 'CUSTOMERS',
+    });
+    db.setUserRole(id, role.id, true);
+    const decision = decide(must(db.principalByUsername('ada')), 'priority_query', {
+      form: 'CUSTOMERS',
+      select: 'PHONE',
+    });
+    expect(decision.allow).toBe(false);
+    expect(decision.reason).toBe('priority_unsynced');
+  });
+
+  it('denies an unlinked non-admin and refuses a token', () => {
+    const db = store();
+    const user = db.createUser({
+      username: 'dana',
+      displayName: 'דנה',
+      isAdmin: false,
+      passwordHash: null,
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: user.id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: user.id,
+      effect: 'allow',
+      scope: 'entity',
+      value: '*',
+    });
+    expect(() => db.issueToken(user.id, 'מפתח', null)).toThrow(/פריוריטי/);
+    const principal = must(db.principalByUsername('dana'));
+    expect(principal.strictUnlinked).toBe(true);
+    expect(decide(principal, 'priority_query', { form: 'CUSTOMERS' }).reason).toBe(
+      'priority_unlinked',
+    );
+    expect(decide(principal, 'priority_list_forms', {}).reason).toBe('priority_unlinked');
+    expect(decide(principal, 'priority_healthcheck', {}).allow).toBe(true);
+    expect(decide(principal, 'priority_healthcheck', { checkBackend: true }).reason).toBe(
+      'priority_unlinked',
+    );
+  });
+
+  it('does not auto-link an admin or a user who already has a token', () => {
+    const db = store();
+    const admin = db.upsertAdmin('ada', 'not-a-real-hash');
+    const raw = `pmcp_${'b'.repeat(24)}`;
+    const holder = db.createUser({
+      username: 'amir',
+      displayName: 'אמיר המקורי',
+      isAdmin: false,
+      passwordHash: null,
+    });
+    db.db
+      .prepare(
+        `INSERT INTO api_tokens
+         (id, user_id, label, token_hash, token_prefix, expires_at, revoked_at, created_at, last_used_at)
+         VALUES ('tok-amir', ?, 'old', ?, 'pmcp_bbbb', NULL, NULL, 1, NULL)`,
+      )
+      .run(holder.id, hashToken(raw));
+    const report = {
+      apiForms: ['USERS', 'CUSTOMERS'],
+      usersComplete: true,
+      users: [
+        {
+          login: 'ada',
+          priorityId: '1',
+          displayName: 'שם חדש',
+          inactive: false,
+          forms: [{ form: 'CUSTOMERS', access: 'read' as const }],
+          fields: [],
+        },
+        {
+          login: 'amir',
+          priorityId: '2',
+          displayName: 'שם אחר',
+          inactive: false,
+          forms: [{ form: 'CUSTOMERS', access: 'read' as const }],
+          fields: [],
+        },
+      ],
+      coverage: {
+        users: 'imported' as const,
+        formPrivileges: 'imported' as const,
+        fieldPrivileges: 'imported' as const,
+        apiForms: 'imported' as const,
+        truncated: false,
+        usersWithoutPrivileges: [],
+        notes: [],
+      },
+    };
+    const applied = applyPriorityDirectory(db, report);
+    expect(applied.skipped).toEqual(expect.arrayContaining(['ada', 'amir']));
+    expect(db.userByUsername('ada')?.priorityLogin).toBe('');
+    expect(db.userByUsername('ada')?.displayName).toBe(admin.displayName);
+    expect(db.userByUsername('amir')?.displayName).toBe('אמיר המקורי');
+    expect(
+      db
+        .listPendingLinks()
+        .map((item) => item.login)
+        .sort(),
+    ).toEqual(['ada', 'amir']);
+    db.linkPriorityUser(holder.id, 'amir');
+    const linked = must(db.userByUsername('amir'));
+    expect(linked.ceilingEnforced).toBe(true);
+    expect(linked.priorityLogin).toBe('amir');
+    expect(linked.displayName).toBe('אמיר המקורי');
+    db.replaceApiForms(['CUSTOMERS']);
+    db.grant({
+      subjectType: 'user',
+      subjectId: linked.id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: linked.id,
+      effect: 'allow',
+      scope: 'entity',
+      value: 'CUSTOMERS',
+    });
+    expect(decide(must(db.principalByUsername('amir')), 'priority_list_customers', {}).allow).toBe(
+      true,
+    );
+  });
+
+  it('matches privilege rows case-insensitively and names people with no screen grant', async () => {
+    const report = await readPriorityDirectory(
+      source({
+        '': service,
+        USERS: {
+          value: [
+            { USERLOGIN: 'Ada', SNAME: 'עדה' },
+            { USERLOGIN: 'Bo', SNAME: 'בו' },
+          ],
+        },
+        FORMPRIV: { value: [{ USERLOGIN: 'ADA', ENAME: 'ORDERS', EXEC: 'Y' }] },
+      }),
+    );
+    expect(report.users.find((user) => user.login === 'Ada')?.forms).toEqual([
+      { form: 'ORDERS', access: 'read' },
+    ]);
+    expect(report.coverage.usersWithoutPrivileges).toEqual(['Bo']);
+    expect(report.coverage.formPrivileges).toBe('imported');
+  });
+
+  it('denies catalog tools for a linked user until the sync actually resolved screens', () => {
+    const db = store();
+    db.importPriorityUser({
+      login: 'noa',
+      priorityUserId: '7',
+      displayName: 'נועה',
+      inactive: false,
+      syncStatus: 'failed',
+      syncDetail: '',
+      formsKnown: false,
+      fieldsKnown: false,
+      forms: [],
+      fields: [],
+    });
+    const id = must(db.userByUsername('noa')).id;
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    const principal = must(db.principalByUsername('noa'));
+    expect(decide(principal, 'priority_healthcheck', {}).allow).toBe(true);
+    expect(decide(principal, 'priority_healthcheck', { checkBackend: true }).reason).toBe(
+      'priority_unsynced',
+    );
+    expect(decide(principal, 'priority_list_forms', {}).reason).toBe('priority_unsynced');
+    expect(decide(principal, 'priority_list_entities', {}).reason).toBe('priority_unsynced');
+    expect(decide(principal, 'priority_get_current_user', {}).reason).toBe('priority_unsynced');
+    expect(decide(principal, 'priority_get_capabilities', {}).reason).toBe('priority_unsynced');
+  });
+
+  it('loads the principal once per tools list', async () => {
+    const db = store();
+    const user = db.createUser({
+      username: 'dana',
+      displayName: 'דנה',
+      isAdmin: false,
+      passwordHash: null,
+    });
+    db.importPriorityUser({
+      login: 'dana',
+      priorityUserId: '1',
+      displayName: 'דנה',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [{ form: 'CUSTOMERS', access: 'read' }],
+      fields: [],
+    });
+    db.replaceApiForms(['CUSTOMERS']);
+    db.grant({
+      subjectType: 'user',
+      subjectId: user.id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    let reads = 0;
+    const original = db.principalById.bind(db);
+    db.principalById = (id: string) => {
+      reads += 1;
+      return original(id);
+    };
+    const handlers = new Map<string, (request: unknown, extra: unknown) => Promise<unknown>>();
+    handlers.set('tools/list', async () => ({
+      tools: [
+        { name: 'priority_healthcheck' },
+        { name: 'priority_list_customers' },
+        { name: 'priority_list_forms' },
+      ],
+    }));
+    installAuthzListFilters({ server: { _requestHandlers: handlers } } as never, {
+      store: db,
+      userId: user.id,
+      transport: 'http',
+    });
+    const listed = (await must(handlers.get('tools/list'))({}, {})) as {
+      tools: { name: string }[];
+    };
+    expect(reads).toBe(1);
+    expect(listed.tools.map((tool) => tool.name)).toContain('priority_healthcheck');
+  });
+
+  it('does not re-enable someone who was switched off from Priority', () => {
+    const db = store();
+    db.importPriorityUser({
+      login: 'noa',
+      priorityUserId: '7',
+      displayName: 'נועה',
+      inactive: true,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [],
+      fields: [],
+    });
+    expect(db.userByUsername('noa')?.disabled).toBe(true);
+    db.importPriorityUser({
+      login: 'noa',
+      priorityUserId: '7',
+      displayName: 'נועה',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [{ form: 'CUSTOMERS', access: 'read' }],
+      fields: [],
+    });
+    expect(db.userByUsername('noa')?.disabled).toBe(true);
+  });
+});
+
 describe('schema migration', () => {
   it('keeps an existing user, role, and token working', () => {
     const dir = mkdtempSync(join(tmpdir(), 'priority-authz-'));
@@ -533,7 +875,8 @@ describe('schema migration', () => {
     expect(user?.syncStatus).toBe('legacy');
     const principal = db.authenticateToken(raw);
     expect(principal?.username).toBe('ada');
-    expect(decide(must(principal), 'priority_list_customers', {}).allow).toBe(true);
+    expect(principal?.strictUnlinked).toBe(true);
+    expect(decide(must(principal), 'priority_list_customers', {}).reason).toBe('priority_unlinked');
     db.audit({
       userId: user?.id ?? null,
       username: 'ada',

@@ -119,6 +119,18 @@ describe('admin UI', () => {
     });
     expect(created.status).toBe(303);
     const userUrl = new URL(created.headers.get('location') ?? '', origin);
+    store.importPriorityUser({
+      login: 'ada',
+      priorityUserId: '1',
+      displayName: 'Ada',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: false,
+      forms: [{ form: 'CUSTOMERS', access: 'read' }],
+      fields: [],
+    });
     const userPage = await app.request(userUrl, { headers: { cookie: session } });
     const userHtml = await userPage.text();
     const issued = await app.request(`${origin}${userUrl.pathname}/tokens`, {
@@ -305,6 +317,21 @@ describe('admin UI', () => {
       effect: 'allow',
       scope: 'field',
       value: 'sensitive-cost-price',
+    });
+    store.importPriorityUser({
+      login: 'dana',
+      priorityUserId: '2',
+      displayName: 'דנה כהן',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: false,
+      forms: [
+        { form: 'LOGPART', access: 'read' },
+        { form: 'CUSTOMERS', access: 'read' },
+      ],
+      fields: [],
     });
     store.issueToken(person.id, '<img src=x onerror=alert(1)>', null);
 

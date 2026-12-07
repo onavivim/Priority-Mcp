@@ -860,7 +860,10 @@ clients send `Authorization: Bearer` with a per-user token (hashed at rest, revo
 expiry). The Priority username and password stay in the server environment. End users never
 log in to Priority. The admin UI (Hebrew, right to left) imports users with the one API
 account and treats Priority's own form and column privileges as a ceiling: an allow here
-cannot exceed them, and a screen that was not imported stays denied. Each tool call is
+cannot exceed them, and a screen that was not imported stays denied. A non-admin who is
+not linked to a Priority login is denied and cannot be issued a token. Sync will not
+attach a Priority login to an admin, a password account, or an account that already has
+a token; that link is confirmed in the admin UI. Each tool call is
 allowed or denied before Priority is contacted: by tool, by access level (`read`, `write`,
 `irreversible`, `accounting`, `import`), and by Priority screen, then by that ceiling.
 Dedicated tools are checked against the forms and expanded subforms they touch, so a user

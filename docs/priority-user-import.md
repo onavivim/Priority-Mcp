@@ -10,7 +10,7 @@ Priority does not offer one privilege API. The sync probes a fixed list of OData
 | --- | --- | --- |
 | API-enabled forms | OData service document (`GET` the service root). Entity set `name` / `url` values. | The document returns at least one form name. A top-level screen not in this list is denied (`api_form_disabled`). Subforms (`*_SUBFORM`) are not entity sets, so they are not looked up here. |
 | People | First readable form among `USERS`, `USERSB`, `SYSTEMUSERS`. | A row has a login in `USERLOGIN`, `LOGIN`, `USRLOGIN`, or `WUSERLOGIN`. Name comes from `SNAME`, `DNAME`, `FULLNAME`, `ENAME`, `NAME`, or `USERNAME`. `INACTIVE` / `EXPIRED` / `DISABLED` = `Y` turns the local user off (an admin account is left on). |
-| Screens a person may open | Direct rows, or a join of user→privilege and privilege→screen. | See the form list below. `EXEC` / `QUERY` / `READ` = `Y` is read. `INSERT` / `UPDATE` / `DELETE` / `WRITE` = `Y` is write (which includes read). A row with a screen and no flag columns is stored as read. |
+| Screens a person may open | Direct rows, or a join of user→privilege and privilege→screen. | See the form list below. `EXEC` / `QUERY` / `READ` = `Y` is read. `INSERT` / `UPDATE` / `DELETE` / `WRITE` = `Y` is write (which includes read). A screen is stored only when a recognised flag is explicitly yes: `EXEC`, `QUERY`, or `READ` for read, and `INSERT`, `UPDATE`, `DELETE`, or `WRITE` for write. A row that only names the screen, or that uses some other column such as `PERMISSION: NONE` or `LEVEL: 0`, does not grant access. If no row in the read has an explicit yes, screen privileges stay not imported and every screen stays closed. |
 | Columns Priority hides or locks | Direct rows, or an expand of a column subform. | A row names `COLUMNNAME` / `FIELDNAME` / `CNAME` / `COLNAME` and `HIDDEN` or `READONLY` is `Y`. |
 
 Direct screen forms, tried in order: `USERFORMPRIV`, `FORMPRIV`, `FORMEXEC`, `PRIVEXEC`, `EXECFORMS`, `USEREXEC`.
@@ -31,13 +31,14 @@ These stay outside the ceiling. The safe behaviour is deny, not a guess.
 - **Column and form rights that are not enabled for the API.** On a default company the privilege screens are not in the OData service. The sync then reports that screen privileges were not imported, and every screen stays closed until a later sync can read them. An admin toggle cannot open one.
 - **The logged-in user's `formStart` privileges from the Web SDK.** That call describes only the user who authenticated. Signing in as each person would need a paid API license per person, which this server does not do.
 - **Write vs read, when the privilege row has no flag columns.** The row is stored as read. A later sync that returns `UPDATE=Y` can raise it to write.
-- **Anything not in the snapshot.** An unknown screen, a failed sync, or a linked user who disappeared from a complete user list is denied. Paging that stops early does not mark missing people as removed.
+- **Anything not in the snapshot.** An unknown screen, a failed sync, or a linked user who disappeared from a complete user list is denied. Paging that stops early does not mark missing people as removed. If a privilege or column read itself stops early (more than 2000 rows or 20 pages), the whole ceiling from that sync is discarded and access stays closed.
+- **Turning someone back on.** If Priority marks a person inactive, the local account is switched off (an admin account is left on). A later sync that shows them active again does not switch them back on. An admin turns them on from this page.
 
 ## How the ceiling is applied
 
 Local grants are unchanged in shape (`allow` / `deny` on access, screen, column, print, tool). For a user linked to Priority:
 
-1. Legacy users created before this migration stay unbound (`ceiling_enforced=0`) and keep their current grants until a sync links them by Priority login, or by an equal username that is not already linked.
+1. Legacy users created before this migration stay unbound (`ceiling_enforced=0`). Strict mode is always on: a non-admin who is not linked is denied on every MCP call except a local `priority_healthcheck` (no `checkBackend`, no `diagnostics`), and a token cannot be issued until an admin links them. A sync links a local user only when that account is not an admin, has no password, and has no token. Admins, password accounts, and accounts that already have a token stay unlinked until someone confirms the link on that person's page. Logins match case-insensitively. People who were imported while screen privileges were read, and who had no positive screen grant, are named in the sync result.
 2. After a link, `decide()` still requires an explicit allow (default deny), and then refuses the call when the ceiling does not include that screen at the needed level.
 3. A column Priority marks hidden is removed from results and cannot be filtered or written, even if a role or user grant allows it. A readonly column stays visible and cannot be written.
 4. `PRIORITY_READ_ONLY` (the default) denies write and irreversible tools inside `decide()` as well as in the tool itself.

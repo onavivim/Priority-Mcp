@@ -36,14 +36,19 @@ function applyInside(store: AuthzStore, report: DirectoryReport): SyncApplyResul
   if (report.coverage.apiForms === 'imported' && report.apiForms) {
     store.replaceApiForms(report.apiForms);
   }
-  const formsKnown = report.coverage.formPrivileges === 'imported';
-  const fieldsKnown = report.coverage.fieldPrivileges === 'imported';
-  const status =
-    formsKnown && fieldsKnown && report.coverage.apiForms === 'imported' ? 'ok' : 'partial';
+  const truncated = report.coverage.truncated;
+  const formsKnown = !truncated && report.coverage.formPrivileges === 'imported';
+  const fieldsKnown = !truncated && report.coverage.fieldPrivileges === 'imported';
+  const status = truncated
+    ? 'failed'
+    : formsKnown && fieldsKnown && report.coverage.apiForms === 'imported'
+      ? 'ok'
+      : 'partial';
   let created = 0;
   let updated = 0;
   const skipped: string[] = [];
   const seen: string[] = [];
+  store.clearPendingLinks();
   for (const user of report.users) {
     try {
       const saved = store.importPriorityUser({
@@ -58,6 +63,22 @@ function applyInside(store: AuthzStore, report: DirectoryReport): SyncApplyResul
         forms: formsKnown ? user.forms : [],
         fields: fieldsKnown ? user.fields : [],
       });
+      if (saved.status === 'needs-link') {
+        store.savePendingLink({
+          login: user.login,
+          priorityUserId: user.priorityId,
+          displayName: user.displayName,
+          inactive: user.inactive,
+          syncStatus: status,
+          syncDetail: detail,
+          formsKnown,
+          fieldsKnown,
+          forms: formsKnown ? user.forms : [],
+          fields: fieldsKnown ? user.fields : [],
+        });
+        skipped.push(user.login);
+        continue;
+      }
       if (saved.created) created += 1;
       else updated += 1;
       seen.push(user.login.trim());
@@ -96,6 +117,17 @@ function hebrewDetail(report: DirectoryReport): string {
   }
   if (report.coverage.apiForms !== 'imported') {
     parts.push('לא נקראה רשימת המסכים הפתוחים ל-API, ולכן מסך שלא אומת נשאר חסום.');
+  }
+  if (report.coverage.truncated) {
+    parts.push(
+      'קריאת ההרשאות נקטעה באמצע, ולכן לא נשמרה תקרת גישה. כולם נשארים חסומים עד עדכון מלא.',
+    );
+  }
+  const missing = report.coverage.usersWithoutPrivileges;
+  if (missing.length > 0) {
+    const shown = missing.slice(0, 12).join(', ');
+    const more = missing.length > 12 ? ` ועוד ${missing.length - 12}` : '';
+    parts.push(`לאנשים האלה לא נמצאה גישה לאף מסך בפריוריטי, ולכן אין להם גישה: ${shown}${more}.`);
   }
   return parts.join(' ');
 }

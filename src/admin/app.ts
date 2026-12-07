@@ -393,6 +393,20 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     });
     return c.redirect(`/users/${id}?notice=copied`, 303);
   });
+  app.post('/users/:id/link', (c) => {
+    const session = required(c);
+    const id = c.req.param('id');
+    const form = c.get('form');
+    if (form.confirm !== 'yes') {
+      throw new AuthzError(400, 'סמנו את האישור לפני הקישור.');
+    }
+    store.linkPriorityUser(id, form.priorityLogin ?? '');
+    record(store, session, 'priority_user_linked', {
+      userId: id,
+      priorityLogin: form.priorityLogin,
+    });
+    return c.redirect(`/users/${id}?notice=saved`, 303);
+  });
   app.post('/users/:id/open-ceiling', (c) => {
     const session = required(c);
     const id = c.req.param('id');
@@ -845,10 +859,12 @@ function personAccess(
     };
   });
   const syncLine = !user.ceilingEnforced
-    ? 'האדם הזה לא מקושר לפריוריטי. אחרי עדכון ייפתחו רק מסכים שפריוריטי מרשה.'
+    ? 'האדם הזה לא מקושר לפריוריטי. אי אפשר להנפיק מפתח, וכל קריאה נחסמת, עד שמקשרים אותו.'
     : user.syncStatus === 'failed' || user.syncStatus === 'never' || !user.formsKnown
-      ? 'אין תמונה ברורה של ההרשאות בפריוריטי, ולכן המסכים נשארים סגורים.'
-      : user.syncDetail || 'ההרשאות הוגבלו לפי מה שפתוח בפריוריטי.';
+      ? 'אין תמונה מלאה של ההרשאות בפריוריטי, ולכן המסכים נשארים סגורים.'
+      : ceilingForms.length === 0
+        ? 'בפריוריטי לא נמצאה לאדם הזה גישה לאף מסך, ולכן אי אפשר לפתוח כלום.'
+        : user.syncDetail || 'ההרשאות הוגבלו לפי מה שפתוח בפריוריטי.';
   return {
     readOnly,
     screens: user.ceilingEnforced ? screens : [],
@@ -857,6 +873,7 @@ function personAccess(
       .listUsers()
       .filter((item) => item.id !== user.id)
       .map((item) => ({ id: item.id, label: item.displayName || item.username })),
+    pending: user.ceilingEnforced ? [] : store.listPendingLinks(),
     syncLine,
     replacedRoleRule: replaced,
   };
