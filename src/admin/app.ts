@@ -430,9 +430,10 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     if (form.confirm !== 'yes') {
       throw new AuthzError(400, 'סמנו את האישור לפני שינוי ההגדרה הזו.');
     }
+    const previous = store.allowUnknownFields();
     const enabled = form.enabled === '1';
     store.setAllowUnknownFields(enabled);
-    record(store, session, 'unknown_fields_policy', { enabled });
+    record(store, session, 'unknown_fields_policy', { old: previous, new: enabled });
     return c.redirect('/?notice=unknown-fields', 303);
   });
   app.post('/users/:id/open-ceiling', (c) => {

@@ -358,8 +358,9 @@ async function readFields(
         `${userForm}/${expand}`,
       );
       if (!page) continue;
-      if (!page.complete) {
-        bundle.truncated = true;
+      if (!page.complete || page.unreliable) {
+        if (!page.complete) bundle.truncated = true;
+        if (page.unreliable) bundle.unrecognized = true;
         notes.push({
           name: `${userForm}/${expand}`,
           status: 'error',
@@ -379,12 +380,13 @@ async function readFields(
   for (const form of FIELD_PRIVILEGE_FORMS) {
     const page = await maybeRead(source, form, listed, notes);
     if (!page) continue;
-    if (!page.complete) {
-      bundle.truncated = true;
+    if (!page.complete || page.unreliable) {
+      if (!page.complete) bundle.truncated = true;
+      if (page.unreliable) bundle.unrecognized = true;
       notes.push({
         name: form,
         status: 'error',
-        note: 'Stopped early. Column restrictions were not kept.',
+        note: 'Column list was incomplete or did not match its count.',
       });
       continue;
     }
@@ -463,11 +465,12 @@ async function readForm(
   path: string,
   notes: DirectorySourceNote[],
   label = path.split('?')[0] ?? path,
-): Promise<{ rows: RawRow[]; complete: boolean } | undefined> {
+): Promise<{ rows: RawRow[]; complete: boolean; unreliable: boolean } | undefined> {
   const rows: RawRow[] = [];
   let next: string | undefined = path;
   let pages = 0;
   let complete = true;
+  let unreliable = false;
   while (next && pages < PAGE_CAP && rows.length < ROW_CAP) {
     pages += 1;
     let response: { status: number; body: unknown };
@@ -485,12 +488,18 @@ async function readForm(
       notes.push({ name: label, status: 'error', note: `HTTP ${response.status}` });
       return undefined;
     }
-    if (!isODataCollection(response.body)) {
+    const parsed = collectionOf(response.body);
+    if (!parsed) {
       notes.push({ name: label, status: 'unrecognized', note: 'Response was not a row list.' });
       return undefined;
     }
-    rows.push(...rowsOf(response.body));
-    const link = nextLink(response.body);
+    if (parsed.rawLength !== parsed.rows.length) unreliable = true;
+    if (parsed.rows.length === 0 && parsed.declared !== undefined && parsed.declared > 0) {
+      unreliable = true;
+    }
+    if (parsed.rows.length === 0 && parsed.next) unreliable = true;
+    rows.push(...parsed.rows);
+    const link = parsed.next;
     if (rows.length > ROW_CAP) {
       complete = false;
       next = undefined;
@@ -508,7 +517,7 @@ async function readForm(
     }
     next = followed;
   }
-  return { rows: rows.slice(0, ROW_CAP), complete };
+  return { rows: rows.slice(0, ROW_CAP), complete, unreliable };
 }
 
 function applyFormRows(rows: RawRow[], bundle: PrivilegeBundle): boolean {
@@ -658,7 +667,7 @@ function formOf(row: RawRow): string {
 function columnOf(row: RawRow): string {
   const raw = textOf(row, ['COLUMNNAME', 'FIELDNAME', 'CNAME', 'COLNAME']);
   const name = raw.toUpperCase();
-  if (!/^[A-Z][A-Z0-9_]{1,40}$/.test(name)) return '';
+  if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(name)) return '';
   return name;
 }
 
@@ -752,6 +761,39 @@ function addEntityName(names: Set<string>, item: unknown) {
   const cut = raw.split('?')[0]?.split('/').pop() ?? '';
   const name = cut.trim().toUpperCase();
   if (/^[A-Z][A-Z0-9_]{0,40}$/.test(name)) names.add(name);
+}
+
+function collectionOf(
+  body: unknown,
+): { rows: RawRow[]; rawLength: number; declared?: number; next: string } | undefined {
+  if (!isODataCollection(body)) return undefined;
+  const raw = rawItems(body);
+  const declared = declaredCount(body);
+  return {
+    rows: raw.filter(isRow),
+    rawLength: raw.length,
+    ...(declared === undefined ? {} : { declared }),
+    next: nextLink(body),
+  };
+}
+
+function rawItems(body: unknown): unknown[] {
+  if (Array.isArray(body)) return body;
+  const record = asRecord(body);
+  if (!record) return [];
+  if (Array.isArray(record.value)) return record.value;
+  const nested = asRecord(record.d);
+  if (nested && Array.isArray(nested.results)) return nested.results;
+  return [];
+}
+
+function declaredCount(body: unknown): number | undefined {
+  const record = asRecord(body);
+  if (!record) return undefined;
+  const count = record['@odata.count'] ?? record['odata.count'];
+  if (typeof count === 'number' && Number.isFinite(count)) return count;
+  if (typeof count === 'string' && /^\d+$/.test(count)) return Number(count);
+  return undefined;
 }
 
 function isODataCollection(body: unknown): boolean {

@@ -134,7 +134,7 @@ export function validFieldGrant(raw: string): boolean {
 
 function validPattern(pattern: string): boolean {
   if (pattern.toLowerCase() === PRESET) return true;
-  return /^[A-Za-z*][A-Za-z0-9_*]{1,40}$/.test(pattern) && /[A-Za-z]{2,}/.test(pattern);
+  return /^[A-Za-z*][A-Za-z0-9_*]{0,40}$/.test(pattern) && /[A-Za-z]/.test(pattern);
 }
 
 export function fieldRulesFromGrants(grants: Grant[]): FieldRule[] {
@@ -187,7 +187,7 @@ export function patternMatches(field: string, pattern: string): boolean {
 export function identifiers(expression: string): string[] {
   return [...expression.matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\b/g)]
     .map((match) => match[0].toUpperCase())
-    .filter((word) => word.length > 1 && !ODATA_WORDS.has(word));
+    .filter((word) => !ODATA_WORDS.has(word));
 }
 
 /**

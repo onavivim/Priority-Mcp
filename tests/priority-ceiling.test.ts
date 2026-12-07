@@ -1485,8 +1485,10 @@ describe('schema migration', () => {
     const id = must(db.userByUsername('ada')).id;
     const user = must(db.userByUsername('ada'));
     expect(user.fieldsKnown).toBe(true);
-    expect(user.fieldsStale).toBe(false);
-    expect(db.fieldCeilingFor(id)).toEqual([]);
+    expect(user.fieldsStale).toBe(true);
+    expect(db.fieldCeilingFor(id)).toEqual([
+      { form: 'CUSTOMERS', field: 'PHONE', restriction: 'hidden' },
+    ]);
     db.grant({
       subjectType: 'user',
       subjectId: id,
@@ -1503,6 +1505,9 @@ describe('schema migration', () => {
     });
     db.setScreen(id, 'CUSTOMERS', true);
     const principal = must(db.principalByUsername('ada'));
+    expect(decide(principal, 'priority_query', { form: 'CUSTOMERS', select: 'PHONE' }).reason).toBe(
+      'field_denied',
+    );
     expect(decide(principal, 'priority_query', { form: 'CUSTOMERS', select: 'EMAIL' }).allow).toBe(
       true,
     );
@@ -1577,7 +1582,9 @@ describe('schema migration', () => {
         ?.split(';')[0] ?? '';
     const home = await app.request(`${origin}/`, { headers: { cookie: session } });
     const homeHtml = await home.text();
-    expect(homeHtml).toContain('הרשאות עמודות לא יובאו מפריוריטי - לאפשר בכל זאת');
+    expect(homeHtml).toContain(
+      'הרשאות עמודות לא יובאו מפריוריטי - לאפשר בכל זאת קריאה וכתיבה לכל האנשים',
+    );
     expect(homeHtml).toContain('זה כבוי');
     const csrf = homeHtml.match(/name="csrf" value="([^"]+)"/)?.[1] ?? '';
     const turnedOn = await app.request(`${origin}/settings/unknown-fields`, {
@@ -1587,7 +1594,12 @@ describe('schema migration', () => {
     });
     expect(turnedOn.status).toBe(303);
     expect(db.allowUnknownFields()).toBe(true);
-    expect(db.listAudit({ name: 'unknown_fields_policy' })).toHaveLength(1);
+    expect(db.listAudit({ name: 'unknown_fields_policy' })[0]?.argumentsJson).toContain(
+      '"old":false',
+    );
+    expect(db.listAudit({ name: 'unknown_fields_policy' })[0]?.argumentsJson).toContain(
+      '"new":true',
+    );
     const page = await app.request(`${origin}/users/${person.id}`, {
       headers: { cookie: session },
     });
@@ -1606,5 +1618,233 @@ describe('schema migration', () => {
     expect(db.fieldCeilingFor(person.id)).toEqual([]);
     expect(db.listAudit({ name: 'stale_fields_cleared' })).toHaveLength(1);
     expect(() => db.clearStaleFields(person.id)).toThrow(/ישנה/);
+  });
+
+  it('keeps a first empty column read as no hides', async () => {
+    const report = await readPriorityDirectory(
+      source({
+        '': service,
+        USERS: { value: [{ USERLOGIN: 'ada', SNAME: 'עדה' }] },
+        FORMPRIV: { value: [{ USERLOGIN: 'ada', ENAME: 'CUSTOMERS', EXEC: 'Y', UPDATE: 'Y' }] },
+        FORMCLMNPRIV: { value: [] },
+      }),
+    );
+    expect(report.coverage.fieldPrivileges).toBe('imported');
+    const db = store();
+    applyPriorityDirectory(db, report);
+    const user = must(db.userByUsername('ada'));
+    expect(user.fieldsKnown).toBe(true);
+    expect(user.fieldsStale).toBe(false);
+    expect(db.fieldCeilingFor(user.id)).toEqual([]);
+  });
+
+  it('does not wipe stored hides when a later column read is empty or untrustworthy', async () => {
+    const usersPage = { value: [{ USERLOGIN: 'ada', SNAME: 'עדה' }] };
+    const forms = { value: [{ USERLOGIN: 'ada', ENAME: 'CUSTOMERS', EXEC: 'Y', UPDATE: 'Y' }] };
+    const hidden = {
+      value: [{ USERLOGIN: 'ada', ENAME: 'CUSTOMERS', COLUMNNAME: 'PHONE', HIDDEN: 'Y' }],
+    };
+    const bodies: unknown[] = [
+      { value: [] },
+      [],
+      { d: { results: [] } },
+      { value: [], '@odata.count': 5 },
+      { value: [null, 5] },
+      { value: [{ USERLOGIN: 'other', ENAME: 'CUSTOMERS', COLUMNNAME: 'EMAIL', HIDDEN: 'Y' }] },
+      { value: [], '@odata.nextLink': 'FORMCLMNPRIV?$skip=1' },
+      {},
+    ];
+    for (const body of bodies) {
+      const db = store();
+      applyPriorityDirectory(
+        db,
+        await readPriorityDirectory(
+          source({ '': service, USERS: usersPage, FORMPRIV: forms, FORMCLMNPRIV: hidden }),
+        ),
+      );
+      const again = await readPriorityDirectory({
+        async get(path: string) {
+          const key = path.split('?')[0] ?? path;
+          if (key === 'FORMCLMNPRIV') {
+            if (path.includes('$skip')) return { status: 200, body: { value: [] } };
+            return { status: 200, body };
+          }
+          const page = { '': service, USERS: usersPage, FORMPRIV: forms }[key];
+          if (page === undefined) return { status: 404, body: null };
+          return { status: 200, body: page };
+        },
+      });
+      applyPriorityDirectory(db, again);
+      const user = must(db.userByUsername('ada'));
+      expect(user.fieldsStale, JSON.stringify(body)).toBe(true);
+      expect(db.fieldCeilingFor(user.id), JSON.stringify(body)).toEqual([
+        { form: 'CUSTOMERS', field: 'PHONE', restriction: 'hidden' },
+      ]);
+    }
+    for (const status of [401, 403, 500]) {
+      const db = store();
+      applyPriorityDirectory(
+        db,
+        await readPriorityDirectory(
+          source({ '': service, USERS: usersPage, FORMPRIV: forms, FORMCLMNPRIV: hidden }),
+        ),
+      );
+      applyPriorityDirectory(
+        db,
+        await readPriorityDirectory({
+          async get(path: string) {
+            const key = path.split('?')[0] ?? path;
+            if (key === 'FORMCLMNPRIV') return { status, body: { value: [] } };
+            const page = { '': service, USERS: usersPage, FORMPRIV: forms }[key];
+            if (page === undefined) return { status: 404, body: null };
+            return { status: 200, body: page };
+          },
+        }),
+      );
+      const user = must(db.userByUsername('ada'));
+      expect(user.fieldsStale).toBe(true);
+      expect(db.fieldCeilingFor(user.id)).toEqual([
+        { form: 'CUSTOMERS', field: 'PHONE', restriction: 'hidden' },
+      ]);
+    }
+  });
+
+  it('denies select bypasses while column privileges were never read', () => {
+    const db = store();
+    db.importPriorityUser({
+      login: 'ada',
+      priorityUserId: '1',
+      displayName: 'עדה',
+      inactive: false,
+      syncStatus: 'partial',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: false,
+      forms: [{ form: 'CUSTOMERS', access: 'read' }],
+      fields: [],
+    });
+    db.replaceApiForms(['CUSTOMERS']);
+    const id = must(db.userByUsername('ada')).id;
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'entity',
+      value: 'CUSTOMERS',
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'field',
+      value: 'CUSTOMERS.CUSTNAME',
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'field',
+      value: 'CUSTOMERS.CUSTDES',
+    });
+    const principal = () => must(db.principalByUsername('ada'));
+    expect(
+      decide(principal(), 'priority_query', { form: 'CUSTOMERS', select: 'CUSTNAME,CUSTDES' })
+        .allow,
+    ).toBe(true);
+    expect(
+      decide(principal(), 'priority_get_record', { form: 'CUSTOMERS', select: ['CUSTNAME', '*'] })
+        .allow,
+    ).toBe(false);
+    expect(
+      decide(principal(), 'priority_query', { form: 'CUSTOMERS', select: ['CUSTNAME,*'] }).allow,
+    ).toBe(false);
+    expect(
+      decide(principal(), 'priority_query', {
+        form: 'CUSTOMERS',
+        select: 'CUSTNAME,CUSTOMERS/PHONE',
+      }).allow,
+    ).toBe(false);
+    expect(
+      decide(principal(), 'priority_query', { form: 'CUSTOMERS', select: 'CUSTNAME, ' }).allow,
+    ).toBe(false);
+    expect(
+      decide(principal(), 'priority_query', {
+        form: 'CUSTOMERS',
+        filter: 'A eq 1',
+        select: 'CUSTNAME',
+      }).allow,
+    ).toBe(false);
+    const blocked = [
+      '$select=CUSTNAME&$apply=groupby((PHONE))',
+      '$select=CUSTNAME&$apply=aggregate(PHONE with sum as Total)',
+      '$select=CUSTNAME&$apply=filter(PHONE eq 1)',
+      '$select=CUSTNAME&$search=abc',
+      '$select=CUSTNAME&$select=PHONE',
+      '$select=CUSTNAME,*',
+    ];
+    for (const query of blocked) {
+      expect(
+        decide(principal(), 'priority_execute_odata_query', { entity: 'CUSTOMERS', query }).allow,
+        query,
+      ).toBe(false);
+    }
+    expect(
+      decide(principal(), 'priority_execute_odata_query', {
+        entity: 'CUSTOMERS',
+        query: '$select=CUSTNAME,CUSTDES&$top=1',
+      }).allow,
+    ).toBe(true);
+  });
+
+  it('denies $search when a column is hidden and checks a one-letter filter', () => {
+    const db = store();
+    db.importPriorityUser({
+      login: 'ada',
+      priorityUserId: '1',
+      displayName: 'עדה',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [{ form: 'CUSTOMERS', access: 'read' }],
+      fields: [
+        { form: 'CUSTOMERS', field: 'PHONE', restriction: 'hidden' },
+        { form: 'CUSTOMERS', field: 'A', restriction: 'hidden' },
+      ],
+    });
+    db.replaceApiForms(['CUSTOMERS']);
+    const id = must(db.userByUsername('ada')).id;
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    db.setScreen(id, 'CUSTOMERS', true);
+    const principal = must(db.principalByUsername('ada'));
+    expect(
+      decide(principal, 'priority_execute_odata_query', {
+        entity: 'CUSTOMERS',
+        query: '$select=CUSTNAME&$search=abc',
+      }).detail,
+    ).toBe('$search');
+    expect(
+      decide(principal, 'priority_query', { form: 'CUSTOMERS', filter: 'A eq 1' }).reason,
+    ).toBe('field_denied');
+    expect(
+      decide(principal, 'priority_execute_odata_query', {
+        entity: 'CUSTOMERS',
+        query: '$select=CUSTNAME&$select=PHONE',
+      }).reason,
+    ).toBe('query_rejected');
   });
 });

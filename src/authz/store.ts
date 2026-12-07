@@ -1618,7 +1618,10 @@ export class AuthzStore {
       ? safeDisplay(input.displayName, current.displayName || username)
       : current.displayName || safeDisplay(input.displayName, username);
     const disable = input.inactive && !current.isAdmin;
-    const keepFields = !input.fieldsKnown && current.fieldsKnown;
+    const previousHides = this.fieldCeilingFor(id);
+    const emptyAfterHides =
+      current.fieldsKnown && previousHides.length > 0 && input.fields.length === 0;
+    const keepFields = (!input.fieldsKnown && current.fieldsKnown) || emptyAfterHides;
     this.db
       .prepare(
         `UPDATE users
@@ -1733,7 +1736,10 @@ export class AuthzStore {
     const disable = inactive && !user.isAdmin;
     const pendingFieldsKnown = Number(pending.fields_known) === 1;
     const sameLogin = priorityLoginKey(previousLogin) === key;
-    const keepFields = sameLogin && !pendingFieldsKnown && user.fieldsKnown;
+    const previousHides = this.fieldCeilingFor(user.id);
+    const emptyAfterHides =
+      sameLogin && user.fieldsKnown && previousHides.length > 0 && fields.length === 0;
+    const keepFields = sameLogin && user.fieldsKnown && (!pendingFieldsKnown || emptyAfterHides);
     const revoked = priorityLoginKey(previousLogin) === key ? 0 : this.revokeUserTokens(user.id);
     this.db
       .prepare(
@@ -1787,7 +1793,7 @@ export class AuthzStore {
         const form = field.form === '*' ? '*' : field.form.toUpperCase();
         const name = field.field.toUpperCase();
         if (form !== '*' && !/^[A-Z][A-Z0-9_]{0,40}$/.test(form)) continue;
-        if (!/^[A-Z][A-Z0-9_]{1,40}$/.test(name)) continue;
+        if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(name)) continue;
         const restriction = field.restriction === 'readonly' ? 'readonly' : 'hidden';
         insertField.run(userId, form, name, restriction);
       }
@@ -2350,7 +2356,7 @@ function parseFields(value: unknown): FieldCeiling[] {
       const restriction =
         (item as { restriction?: unknown }).restriction === 'readonly' ? 'readonly' : 'hidden';
       if (form !== '*' && !/^[A-Z][A-Z0-9_]{0,40}$/.test(form)) return [];
-      if (!/^[A-Z][A-Z0-9_]{1,40}$/.test(field)) return [];
+      if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(field)) return [];
       return [{ form, field, restriction }];
     });
   } catch {

@@ -283,13 +283,15 @@ function parseQuery(
   const pairs = splitOutside(body, '&');
   if (!pairs) return null;
   const parts: string[] = [];
+  const seen = new Set<string>();
   for (const pair of pairs) {
     if (!pair) continue;
     const eq = pair.indexOf('=');
     if (eq <= 0) return null;
     const key = pair.slice(0, eq).trim().toLowerCase();
     const value = pair.slice(eq + 1).trim();
-    if (!QUERY_KEYS.has(key)) return null;
+    if (!QUERY_KEYS.has(key) || seen.has(key)) return null;
+    seen.add(key);
     if (key === '$select') {
       const names = parseSelect(value, root, forms, fields);
       if (!names) return null;
@@ -513,11 +515,14 @@ function parseExpand(value: string, forms: string[], fields: FieldRef[]): string
     const options = splitOutside(inner, ';');
     if (!options) return null;
     const builtOptions: string[] = [];
+    const seen = new Set<string>();
     for (const option of options) {
       const eq = option.indexOf('=');
       if (eq <= 0) return null;
       const key = option.slice(0, eq).trim().toLowerCase();
       const raw = option.slice(eq + 1).trim();
+      if (seen.has(key)) return null;
+      seen.add(key);
       if (key === '$select') {
         const names = parseSelect(raw, name, forms, fields);
         if (!names) return null;

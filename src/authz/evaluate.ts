@@ -147,6 +147,9 @@ export function decide(
   }
   const hidden = deniedFieldUse(args, fieldEntities, rules, meta.operation !== 'read');
   if (hidden) return { allow: false, reason: 'field_denied', detail: hidden };
+  if (rules.length > 0 && callSearches(args)) {
+    return { allow: false, reason: 'field_denied', detail: '$search' };
+  }
   const unread = unreadColumnRead(
     principal,
     tool,
@@ -291,20 +294,20 @@ function fieldsOnCall(args: unknown, fallback: string): { entity: string; name: 
   const record = args as Record<string, unknown>;
   const entity = entityOf(record, fallback);
   const texts: string[] = [];
-  for (const key of ['filter', 'orderby', '$filter', '$orderby']) {
+  for (const key of ['filter', 'orderby', 'apply', '$filter', '$orderby', '$apply']) {
     const value = record[key];
     if (typeof value === 'string' && value.trim()) texts.push(value);
   }
   if (typeof record.query === 'string') {
-    const filter = /(?:^|[?&])\$filter=([^&]+)/i.exec(record.query);
-    const order = /(?:^|[?&])\$orderby=([^&]+)/i.exec(record.query);
-    if (filter?.[1]) texts.push(safeDecode(filter[1]));
-    if (order?.[1]) texts.push(safeDecode(order[1]));
+    for (const key of ['$filter', '$orderby', '$apply']) {
+      const found = new RegExp(`(?:^|[?&])\\${key}=([^&]+)`, 'i').exec(record.query);
+      if (found?.[1]) texts.push(safeDecode(found[1]));
+    }
   }
   const names = new Set<string>();
   for (const text of texts) {
     const bare = text.replace(/'[^']*'/g, ' ').replace(/"[^"]*"/g, ' ');
-    for (const match of bare.toUpperCase().matchAll(/\b[A-Z][A-Z0-9_]{1,40}\b/g)) {
+    for (const match of bare.toUpperCase().matchAll(/\b[A-Z][A-Z0-9_]{0,40}\b/g)) {
       const name = match[0];
       if (CLAUSE_WORDS.has(name)) continue;
       names.add(name);
@@ -331,11 +334,10 @@ function explicitSelect(
   const record = args as Record<string, unknown>;
   if (hasExpand(record)) return null;
   if (tool === 'priority_execute_odata_query') {
-    const query = typeof record.query === 'string' ? record.query : '';
-    if (/\$expand=/i.test(query)) return null;
-    const match = /(?:^|[?&])\$select=([^&]+)/i.exec(query);
-    if (!match?.[1]) return null;
-    return splitColumns(safeDecode(match[1]), entityOf(record, fallback));
+    return rawSelectOnly(
+      typeof record.query === 'string' ? record.query : '',
+      entityOf(record, fallback),
+    );
   }
   const raw = record.select ?? record.$select;
   if (raw == null || raw === '') return null;
@@ -357,14 +359,50 @@ function entityOf(record: Record<string, unknown>, fallback: string): string {
   return raw.trim().toUpperCase();
 }
 
+const PLAIN_COLUMN = /^[A-Z][A-Z0-9_]{0,40}$/;
+const RAW_READ_KEYS = new Set(['$select', '$top', '$skip', '$count']);
+
+/** Never-read mode: one $select of plain columns, plus only $top, $skip, and $count. */
+function rawSelectOnly(query: string, entity: string): { entity: string; name: string }[] | null {
+  const body = query.trim().replace(/^\?/, '');
+  if (!body) return null;
+  const pairs = body.split('&');
+  const seen = new Set<string>();
+  let select: string | undefined;
+  for (const pair of pairs) {
+    if (!pair) return null;
+    const eq = pair.indexOf('=');
+    if (eq <= 0) return null;
+    const key = pair.slice(0, eq).trim().toLowerCase();
+    if (seen.has(key) || !RAW_READ_KEYS.has(key)) return null;
+    seen.add(key);
+    const value = safeDecode(pair.slice(eq + 1).trim());
+    if (key === '$select') select = value;
+    else if ((key === '$top' || key === '$skip') && !/^\d+$/.test(value)) return null;
+    else if (key === '$count' && value !== 'true' && value !== 'false') return null;
+  }
+  if (select === undefined) return null;
+  return splitColumns(select, entity);
+}
+
 function splitColumns(text: string, entity: string): { entity: string; name: string }[] | null {
-  if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(entity)) return null;
-  const names = text
-    .split(',')
-    .map((part) => part.trim().toUpperCase())
-    .filter((name) => /^[A-Z][A-Z0-9_]{0,40}$/.test(name));
+  if (!PLAIN_COLUMN.test(entity)) return null;
+  const names: string[] = [];
+  for (const part of text.split(',')) {
+    const name = part.trim().toUpperCase();
+    if (!PLAIN_COLUMN.test(name)) return null;
+    names.push(name);
+  }
   if (names.length === 0) return null;
   return names.map((name) => ({ entity, name }));
+}
+
+function callSearches(args: unknown): boolean {
+  if (!args || typeof args !== 'object') return false;
+  const record = args as Record<string, unknown>;
+  const direct = record.search ?? record.$search;
+  if (typeof direct === 'string' && direct.trim()) return true;
+  return typeof record.query === 'string' && /(?:^|[?&;])\$search=/i.test(record.query);
 }
 
 function columnExplicitlyAllowed(grants: Grant[], entity: string, field: string): boolean {
