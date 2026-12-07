@@ -35,7 +35,10 @@ export interface PriorityCeiling {
   /** False when no privilege form could be read. Every screen then stays denied. */
   formsKnown: boolean;
   fields: readonly FieldCeiling[];
-  /** False when column restrictions were not exposed. Admin hides still apply. */
+  /**
+   * False when a column-privilege form was not readable. True when it was read,
+   * including a successful empty list (no Priority column hides).
+   */
   fieldsKnown: boolean;
 }
 
@@ -56,6 +59,12 @@ export interface Principal {
    * MCP calls until an admin links them. Omitted on principals built in tests.
    */
   strictUnlinked?: boolean;
+  /**
+   * Server-wide. When true, a person whose column list was never read is treated
+   * as having no Priority column hides. Local grants and the form ceiling still apply.
+   * Omitted means off.
+   */
+  allowUnknownFields?: boolean;
 }
 
 export interface Decision {

@@ -553,7 +553,7 @@ function linkSoTokenCanBeIssued(
     syncStatus: 'ok',
     syncDetail: '',
     formsKnown: true,
-    fieldsKnown: false,
+    fieldsKnown: true,
     forms: [{ form: 'CUSTOMERS', access: 'read' }],
     fields: [],
   });

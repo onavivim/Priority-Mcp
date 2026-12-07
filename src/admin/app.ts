@@ -182,6 +182,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
           readOnly: options.readOnly !== false,
           syncDetail: store.lastSync()?.detail ?? '',
           confirmSync: c.req.query('confirm') === 'sync',
+          allowUnknownFields: store.allowUnknownFields(),
         },
       ),
     );
@@ -412,6 +413,27 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
       revoked: linked.revoked,
     });
     return c.redirect(`/users/${id}?notice=saved`, 303);
+  });
+  app.post('/users/:id/clear-stale-fields', (c) => {
+    const session = required(c);
+    const id = c.req.param('id');
+    if (c.get('form').confirm !== 'yes') {
+      throw new AuthzError(400, 'סמנו את האישור לפני ניקוי הרשימה הישנה.');
+    }
+    store.clearStaleFields(id);
+    record(store, session, 'stale_fields_cleared', { userId: id });
+    return c.redirect(`/users/${id}?notice=cleared`, 303);
+  });
+  app.post('/settings/unknown-fields', (c) => {
+    const session = required(c);
+    const form = c.get('form');
+    if (form.confirm !== 'yes') {
+      throw new AuthzError(400, 'סמנו את האישור לפני שינוי ההגדרה הזו.');
+    }
+    const enabled = form.enabled === '1';
+    store.setAllowUnknownFields(enabled);
+    record(store, session, 'unknown_fields_policy', { enabled });
+    return c.redirect('/?notice=unknown-fields', 303);
   });
   app.post('/users/:id/open-ceiling', (c) => {
     const session = required(c);
@@ -887,6 +909,7 @@ function personAccess(
         : user.fieldsStale
           ? 'stale'
           : '',
+    allowUnknownFields: store.allowUnknownFields(),
     syncLine,
     replacedRoleRule: replaced,
   };

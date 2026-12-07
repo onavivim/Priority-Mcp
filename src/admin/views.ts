@@ -17,6 +17,8 @@ const NOTICES: Record<string, string> = {
   synced: 'העדכון מפריוריטי הסתיים. הפרטים למטה.',
   copied: 'ההגדרות הועתקו. מסכים שפריוריטי לא מרשה לא הועתקו.',
   opened: 'נפתחו המסכים שפריוריטי כבר מרשה.',
+  cleared: 'רשימת העמודות הישנה נמחקה. העמודות לא ידועות עד עדכון שיצליח לקרוא אותן.',
+  'unknown-fields': 'ההגדרה של עמודות שלא נקראו נשמרה.',
 };
 
 export interface GrantPicker {
@@ -56,6 +58,7 @@ export interface PersonAccess {
   others: { id: string; label: string }[];
   pending: { login: string; displayName: string }[];
   fieldsNotice: '' | 'unknown' | 'stale';
+  allowUnknownFields: boolean;
   syncLine: string;
   replacedRoleRule: boolean;
 }
@@ -66,6 +69,7 @@ export interface HomeInfo {
   readOnly: boolean;
   syncDetail: string;
   confirmSync: boolean;
+  allowUnknownFields: boolean;
 }
 
 export interface TokenActivity {
@@ -158,6 +162,7 @@ export function dashboard(
     readOnly: true,
     syncDetail: '',
     confirmSync: false,
+    allowUnknownFields: false,
   },
 ) {
   const connection =
@@ -191,6 +196,7 @@ export function dashboard(
       <p class="muted">מי שלא מקושר לפריוריטי לא יכול לקבל מפתח. מי שכובה כאן נשאר כבוי גם אם מפעילים אותו אחר כך בפריוריטי — ההפעלה נעשית כאן.</p>
       ${syncBox}
     </section>
+    ${unknownFieldsBox(session.csrf, home.allowUnknownFields)}
     <section class="card"><h2>מה קרה לאחרונה</h2>${auditTable(recent)}</section>`,
     session,
     '/',
@@ -286,7 +292,8 @@ export function userPage(
     <div class="who"><span class="code">${esc(user.priorityLogin || user.username)}</span>${badges(user)}</div>
     <p class="muted">${esc(person.syncLine)}</p>
     ${person.readOnly ? '<p class="confirm">השרת במצב קריאה בלבד, גם אם המסך מסומן כפתוח.</p>' : ''}
-    ${fieldsNotice(person.fieldsNotice)}
+    ${fieldsNotice(person.fieldsNotice, person.allowUnknownFields)}
+    ${person.fieldsNotice === 'stale' ? clearStaleForm(session.csrf, path) : ''}
     ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}
     ${issuedBlock(issuedToken)}
     ${userConfirm(session.csrf, user, roles, permissions, tokens, confirm)}
@@ -448,6 +455,7 @@ function emptyAccess(user: UserRecord): PersonAccess {
     others: [],
     pending: [],
     fieldsNotice: '',
+    allowUnknownFields: false,
     syncLine: user.ceilingEnforced
       ? 'מקושר לפריוריטי.'
       : 'האדם הזה לא מקושר לפריוריטי. אי אפשר להנפיק מפתח, וכל קריאה חוץ מבדיקת החיבור המקומית נחסמת, גם למנהל הדף.',
@@ -455,14 +463,42 @@ function emptyAccess(user: UserRecord): PersonAccess {
   };
 }
 
-function fieldsNotice(kind: '' | 'unknown' | 'stale'): string {
+function fieldsNotice(kind: '' | 'unknown' | 'stale', allowUnknown: boolean): string {
   if (kind === 'unknown') {
-    return '<p class="error" role="alert">פריוריטי לא שיתף אילו עמודות מוסתרות. אי אפשר לשנות נתונים עד שהעדכון יצליח לקרוא אותן. צפייה עלולה להציג עמודה שמוסתרת שם.</p>';
+    if (allowUnknown) {
+      return '<p class="error" role="alert">פריוריטי לא שיתף אילו עמודות מוסתרות. בבית סומן לאפשר בכל זאת, אז אין תקרת עמודות מפריוריטי. המסכים וההסתרות שסומנו כאן עדיין חלים.</p>';
+    }
+    return '<p class="error" role="alert">פריוריטי לא שיתף אילו עמודות מוסתרות. אי אפשר לשנות נתונים. צפייה בלי רשימת עמודות נחסמת, אלא אם הבקשה בוחרת רק עמודות שסומנו כאן כמותרות.</p>';
   }
   if (kind === 'stale') {
-    return '<p class="error" role="alert">העדכון האחרון לא הצליח לקרוא עמודות מוסתרות. נשמרה הרשימה הקודמת.</p>';
+    return '<p class="error" role="alert">העדכון האחרון לא הצליח לקרוא עמודות מוסתרות. נשמרה הרשימה הקודמת, והיא עלולה לחסום עמודה שכבר לא מוסתרת בפריוריטי.</p>';
   }
   return '';
+}
+
+function clearStaleForm(csrf: string, path: string): string {
+  return `<form method="post" action="${esc(path)}/clear-stale-fields">${csrfField(csrf)}
+    <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>נקה את רשימת העמודות המוסתרות הישנה</strong><small>הרשימה תימחק. העמודות יישארו לא ידועות: אי אפשר לשנות נתונים, וצפייה בלי בחירת עמודות מותרות נחסמת, עד עדכון שיצליח לקרוא אותן.</small></span></label>
+    <p class="actions"><button type="submit">ניקוי הרשימה הישנה</button></p>
+  </form>`;
+}
+
+function unknownFieldsBox(csrf: string, enabled: boolean): string {
+  const state = enabled
+    ? '<p class="error" role="alert">הרשאות עמודות לא יובאו מפריוריטי - לאפשר בכל זאת. זה פועל עכשיו לכל האנשים: בלי רשימת עמודות מפריוריטי אין תקרת עמודות, והמסכים וההסתרות שסומנו כאן עדיין חלים.</p>'
+    : '<p>הרשאות עמודות לא יובאו מפריוריטי - לאפשר בכל זאת. זה כבוי. בלי רשימת עמודות מפריוריטי אי אפשר לשנות נתונים, וצפייה בלי בחירת עמודות מותרות נחסמת.</p>';
+  const next = enabled ? '0' : '1';
+  const label = enabled
+    ? 'לכבות, ולחסום שוב כשפריוריטי לא שיתף עמודות'
+    : 'לאפשר קריאה וכתיבה גם כשפריוריטי לא שיתף עמודות מוסתרות';
+  return `<section class="card"><h2>עמודות שלא נקראו מפריוריטי</h2>
+    ${state}
+    <form method="post" action="/settings/unknown-fields">${csrfField(csrf)}
+      <input type="hidden" name="enabled" value="${next}">
+      <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>${label}</strong><small>השינוי נרשם ביומן וחל על כל האנשים בשרת הזה.</small></span></label>
+      <p class="actions"><button type="submit">${enabled ? 'כיבוי' : 'הפעלה'}</button></p>
+    </form>
+  </section>`;
 }
 
 function linkForm(

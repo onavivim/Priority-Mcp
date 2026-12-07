@@ -114,7 +114,7 @@ function hebrewDetail(report: DirectoryReport): string {
   }
   if (report.coverage.fieldPrivileges !== 'imported') {
     parts.push(
-      'לא הצלחנו לקרוא אילו עמודות מוסתרות. רשימה קודמת נשמרת. בלי רשימה אי אפשר לשנות נתונים, וצפייה עלולה להציג עמודה מוסתרת.',
+      'לא הצלחנו לקרוא אילו עמודות מוסתרות. רשימה קודמת נשמרת אם הייתה. בלי רשימה אי אפשר לשנות נתונים, וצפייה בלי בחירת עמודות מותרות נחסמת, אלא אם בבית סומן לאפשר בכל זאת.',
     );
   }
   if (report.coverage.apiForms !== 'imported') {

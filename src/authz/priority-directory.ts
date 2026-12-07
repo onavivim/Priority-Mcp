@@ -7,8 +7,10 @@ import { priorityLoginKey } from './login-key.js';
  *
  * Priority does not publish one stable privilege API. The probe below tries
  * the form names used by the Windows client and by sites that enable those
- * screens for REST. A 404, an empty body, or columns we do not recognise is
- * recorded as not imported. It is never treated as "this person may do everything".
+ * screens for REST. A 404 or columns we do not recognise is recorded as not
+ * imported. A column form that answers 200 with an empty row list is imported
+ * as "no column hides". It is never treated as "this person may do everything"
+ * when the form could not be read.
  */
 
 export interface ODataSource {
@@ -326,6 +328,10 @@ async function readPrivileges(
 interface FieldBundle {
   known: boolean;
   truncated: boolean;
+  /** A column form answered 200 and was fully read, even if it listed nobody. */
+  readable: boolean;
+  /** A 200 body had rows we could not interpret. That is not an empty privilege list. */
+  unrecognized: boolean;
   byLogin: Map<string, { form: string; field: string; restriction: 'hidden' | 'readonly' }[]>;
 }
 
@@ -335,7 +341,13 @@ async function readFields(
   userForm: string,
   notes: DirectorySourceNote[],
 ): Promise<FieldBundle> {
-  const bundle: FieldBundle = { known: false, truncated: false, byLogin: new Map() };
+  const bundle: FieldBundle = {
+    known: false,
+    truncated: false,
+    readable: false,
+    unrecognized: false,
+    byLogin: new Map(),
+  };
   if (userForm) {
     for (const expand of USER_EXPANDS) {
       if (!expand.includes('CLMN')) continue;
@@ -376,10 +388,15 @@ async function readFields(
       });
       continue;
     }
-    if (page.rows.length === 0) continue;
+    bundle.readable = true;
+    if (page.rows.length === 0) {
+      notes.push({ name: form, status: 'used', note: 'Column form was empty.' });
+      continue;
+    }
     if (applyFieldRows(page.rows, bundle)) {
       notes.push({ name: form, status: 'used', note: 'Column restrictions.' });
     } else {
+      bundle.unrecognized = true;
       notes.push({
         name: form,
         status: 'unrecognized',
@@ -387,9 +404,11 @@ async function readFields(
       });
     }
   }
-  if (bundle.truncated) {
+  if (bundle.truncated || bundle.unrecognized) {
     bundle.known = false;
     bundle.byLogin.clear();
+  } else if (!bundle.known && bundle.readable) {
+    bundle.known = true;
   }
   return bundle;
 }
@@ -464,6 +483,10 @@ async function readForm(
     }
     if (response.status >= 400) {
       notes.push({ name: label, status: 'error', note: `HTTP ${response.status}` });
+      return undefined;
+    }
+    if (!isODataCollection(response.body)) {
+      notes.push({ name: label, status: 'unrecognized', note: 'Response was not a row list.' });
       return undefined;
     }
     rows.push(...rowsOf(response.body));
@@ -729,6 +752,15 @@ function addEntityName(names: Set<string>, item: unknown) {
   const cut = raw.split('?')[0]?.split('/').pop() ?? '';
   const name = cut.trim().toUpperCase();
   if (/^[A-Z][A-Z0-9_]{0,40}$/.test(name)) names.add(name);
+}
+
+function isODataCollection(body: unknown): boolean {
+  if (Array.isArray(body)) return true;
+  const record = asRecord(body);
+  if (!record) return false;
+  if (Array.isArray(record.value)) return true;
+  const nested = asRecord(record.d);
+  return Boolean(nested && Array.isArray(nested.results));
 }
 
 function rowsOf(body: unknown): RawRow[] {

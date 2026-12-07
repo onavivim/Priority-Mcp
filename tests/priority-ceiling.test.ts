@@ -929,10 +929,84 @@ describe('follow-up ceiling gaps', () => {
       value: 'ORDERS',
     });
     const principal = must(db.principalByUsername('ada'));
-    expect(decide(principal, 'priority_query', { form: 'ORDERS' }).allow).toBe(true);
+    expect(decide(principal, 'priority_query', { form: 'ORDERS' }).reason).toBe('fields_unknown');
+    expect(decide(principal, 'priority_query', { form: 'ORDERS', select: 'ORDNAME' }).reason).toBe(
+      'fields_unknown',
+    );
+    expect(decide(principal, 'priority_list_orders', {}, { listOnly: true }).reason).toBe(
+      'fields_unknown',
+    );
+    expect(decide(principal, 'priority_query', {}, { listOnly: true }).allow).toBe(true);
     expect(
       decide(principal, 'priority_update_record', { form: 'ORDERS', ORDNAME: 'SO1' }).reason,
     ).toBe('fields_unknown');
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'field',
+      value: 'ORDERS.ORDNAME',
+    });
+    const named = must(db.principalByUsername('ada'));
+    expect(decide(named, 'priority_query', { form: 'ORDERS', select: 'ORDNAME' }).allow).toBe(true);
+    expect(
+      decide(named, 'priority_execute_odata_query', {
+        entity: 'ORDERS',
+        query: '$select=ORDNAME',
+      }).allow,
+    ).toBe(true);
+    expect(
+      decide(named, 'priority_query', { form: 'ORDERS', select: 'ORDNAME,DETAILS' }).detail,
+    ).toBe('DETAILS');
+    expect(
+      decide(named, 'priority_query', {
+        form: 'ORDERS',
+        select: 'ORDNAME',
+        filter: "DETAILS eq 'x'",
+      }).detail,
+    ).toBe('DETAILS');
+    db.replaceUserCeiling(
+      id,
+      [
+        { form: 'ORDERS', access: 'write' },
+        { form: 'ORDERITEMS_SUBFORM', access: 'read' },
+      ],
+      [],
+    );
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'entity',
+      value: 'ORDERITEMS_SUBFORM',
+    });
+    expect(
+      decide(must(db.principalByUsername('ada')), 'priority_query', {
+        form: 'ORDERS',
+        select: 'ORDNAME',
+        expand: 'ORDERITEMS_SUBFORM',
+      }).detail,
+    ).toBe('unfiltered');
+    db.setAllowUnknownFields(true);
+    const openColumns = must(db.principalByUsername('ada'));
+    expect(openColumns.allowUnknownFields).toBe(true);
+    expect(decide(openColumns, 'priority_query', { form: 'ORDERS' }).allow).toBe(true);
+    expect(
+      decide(openColumns, 'priority_update_record', { form: 'ORDERS', ORDNAME: 'SO1' }).allow,
+    ).toBe(true);
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'deny',
+      scope: 'field',
+      value: 'ORDERS.DETAILS',
+    });
+    expect(
+      decide(must(db.principalByUsername('ada')), 'priority_query', {
+        form: 'ORDERS',
+        select: 'DETAILS',
+      }).reason,
+    ).toBe('field_denied');
   });
 
   it('denies an unlinked admin and revokes tokens when that account is promoted', () => {
@@ -1281,5 +1355,256 @@ describe('schema migration', () => {
     expect(db.listAudit({ name: 'priority_login_collision' })).toHaveLength(1);
     expect(must(db.principalByUsername('ada')).strictUnlinked).toBe(true);
     expect(must(db.principalByUsername('ADA')).strictUnlinked).toBe(true);
+  });
+
+  it('drops the previous login hides when relinking to a different person', () => {
+    const db = store();
+    db.importPriorityUser({
+      login: 'dana',
+      priorityUserId: '1',
+      displayName: 'דנה',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [{ form: 'CUSTOMERS', access: 'write' }],
+      fields: [{ form: 'CUSTOMERS', field: 'PHONE', restriction: 'hidden' }],
+    });
+    db.replaceApiForms(['CUSTOMERS']);
+    const id = must(db.userByUsername('dana')).id;
+    db.savePendingLink({
+      login: 'eve',
+      priorityUserId: '2',
+      displayName: 'חוה',
+      inactive: false,
+      syncStatus: 'partial',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: false,
+      forms: [{ form: 'CUSTOMERS', access: 'write' }],
+      fields: [],
+    });
+    db.linkPriorityUser(id, 'eve');
+    const linked = must(db.userByUsername('dana'));
+    expect(linked.priorityLogin).toBe('eve');
+    expect(linked.fieldsKnown).toBe(false);
+    expect(linked.fieldsStale).toBe(false);
+    expect(db.fieldCeilingFor(id)).toEqual([]);
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'write',
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'entity',
+      value: 'CUSTOMERS',
+    });
+    const principal = must(db.principalByUsername('dana'));
+    expect(decide(principal, 'priority_query', { form: 'CUSTOMERS', select: 'EMAIL' }).reason).toBe(
+      'fields_unknown',
+    );
+    expect(
+      decide(principal, 'priority_update_record', { form: 'CUSTOMERS', CUSTNAME: 'c1' }).reason,
+    ).toBe('fields_unknown');
+  });
+
+  it('keeps column hides when the same login is linked again and the new read failed', () => {
+    const db = store();
+    db.importPriorityUser({
+      login: 'dana',
+      priorityUserId: '1',
+      displayName: 'דנה',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [{ form: 'CUSTOMERS', access: 'read' }],
+      fields: [{ form: 'CUSTOMERS', field: 'PHONE', restriction: 'hidden' }],
+    });
+    const id = must(db.userByUsername('dana')).id;
+    db.savePendingLink({
+      login: 'dana',
+      priorityUserId: '1',
+      displayName: 'דנה',
+      inactive: false,
+      syncStatus: 'partial',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: false,
+      forms: [{ form: 'CUSTOMERS', access: 'read' }],
+      fields: [],
+    });
+    db.linkPriorityUser(id, 'DANA');
+    const linked = must(db.userByUsername('dana'));
+    expect(linked.fieldsKnown).toBe(true);
+    expect(linked.fieldsStale).toBe(true);
+    expect(db.fieldCeilingFor(id)).toEqual([
+      { form: 'CUSTOMERS', field: 'PHONE', restriction: 'hidden' },
+    ]);
+  });
+
+  it('treats an empty column form as no hides and keeps a failed read unknown', async () => {
+    const usersPage = { value: [{ USERLOGIN: 'ada', SNAME: 'עדה' }] };
+    const forms = { value: [{ USERLOGIN: 'ada', ENAME: 'CUSTOMERS', EXEC: 'Y', UPDATE: 'Y' }] };
+    const hidden = await readPriorityDirectory(
+      source({
+        '': service,
+        USERS: usersPage,
+        FORMPRIV: forms,
+        FORMCLMNPRIV: {
+          value: [{ USERLOGIN: 'ada', ENAME: 'CUSTOMERS', COLUMNNAME: 'PHONE', HIDDEN: 'Y' }],
+        },
+      }),
+    );
+    const db = store();
+    applyPriorityDirectory(db, hidden);
+    const empty = await readPriorityDirectory(
+      source({
+        '': service,
+        USERS: usersPage,
+        FORMPRIV: forms,
+        FORMCLMNPRIV: { value: [] },
+      }),
+    );
+    expect(empty.coverage.fieldPrivileges).toBe('imported');
+    applyPriorityDirectory(db, empty);
+    const id = must(db.userByUsername('ada')).id;
+    const user = must(db.userByUsername('ada'));
+    expect(user.fieldsKnown).toBe(true);
+    expect(user.fieldsStale).toBe(false);
+    expect(db.fieldCeilingFor(id)).toEqual([]);
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'write',
+    });
+    db.setScreen(id, 'CUSTOMERS', true);
+    const principal = must(db.principalByUsername('ada'));
+    expect(decide(principal, 'priority_query', { form: 'CUSTOMERS', select: 'EMAIL' }).allow).toBe(
+      true,
+    );
+    expect(
+      decide(principal, 'priority_update_record', { form: 'CUSTOMERS', CUSTNAME: 'c1' }).allow,
+    ).toBe(true);
+    const missing = await readPriorityDirectory(
+      source({ '': service, USERS: usersPage, FORMPRIV: forms, FORMCLMNPRIV: null }),
+    );
+    expect(missing.coverage.fieldPrivileges).toBe('unavailable');
+    const garbage = await readPriorityDirectory(
+      source({
+        '': service,
+        USERS: usersPage,
+        FORMPRIV: forms,
+        FORMCLMNPRIV: { value: [{ NOTE: 'not a column privilege' }] },
+      }),
+    );
+    expect(garbage.coverage.fieldPrivileges).toBe('unavailable');
+  });
+
+  it('shows the unknown-column switch and can clear a stale hide list', async () => {
+    const db = store();
+    const password = 'Columns-admin-pass-1';
+    db.upsertAdmin('admin', await hashPassword(password));
+    db.importPriorityUser({
+      login: 'ada',
+      priorityUserId: '1',
+      displayName: 'עדה',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [{ form: 'CUSTOMERS', access: 'read' }],
+      fields: [{ form: 'CUSTOMERS', field: 'PHONE', restriction: 'hidden' }],
+    });
+    db.importPriorityUser({
+      login: 'ada',
+      priorityUserId: '1',
+      displayName: 'עדה',
+      inactive: false,
+      syncStatus: 'partial',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: false,
+      forms: [{ form: 'CUSTOMERS', access: 'read' }],
+      fields: [],
+    });
+    const person = must(db.userByUsername('ada'));
+    expect(person.fieldsStale).toBe(true);
+    expect(db.allowUnknownFields()).toBe(false);
+    const app = createAdminApp(db, { secureCookie: false, readOnly: true });
+    const origin = 'http://127.0.0.1:8787';
+    const login = await app.request(`${origin}/login`);
+    const loginHtml = await login.text();
+    const loginCsrf = loginHtml.match(/name="csrf" value="([^"]+)"/)?.[1] ?? '';
+    const loginCookie =
+      login.headers
+        .getSetCookie()
+        .find((value) => value.startsWith('priority_admin_login_csrf='))
+        ?.split(';')[0] ?? '';
+    const signed = await app.request(`${origin}/login`, {
+      method: 'POST',
+      headers: { origin, cookie: loginCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ csrf: loginCsrf, username: 'admin', password }),
+    });
+    const session =
+      signed.headers
+        .getSetCookie()
+        .find((value) => value.startsWith('priority_admin_session='))
+        ?.split(';')[0] ?? '';
+    const home = await app.request(`${origin}/`, { headers: { cookie: session } });
+    const homeHtml = await home.text();
+    expect(homeHtml).toContain('הרשאות עמודות לא יובאו מפריוריטי - לאפשר בכל זאת');
+    expect(homeHtml).toContain('זה כבוי');
+    const csrf = homeHtml.match(/name="csrf" value="([^"]+)"/)?.[1] ?? '';
+    const turnedOn = await app.request(`${origin}/settings/unknown-fields`, {
+      method: 'POST',
+      headers: { origin, cookie: session, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ csrf, enabled: '1', confirm: 'yes' }),
+    });
+    expect(turnedOn.status).toBe(303);
+    expect(db.allowUnknownFields()).toBe(true);
+    expect(db.listAudit({ name: 'unknown_fields_policy' })).toHaveLength(1);
+    const page = await app.request(`${origin}/users/${person.id}`, {
+      headers: { cookie: session },
+    });
+    const html = await page.text();
+    expect(html).toContain('נקה את רשימת העמודות המוסתרות הישנה');
+    const pageCsrf = html.match(/name="csrf" value="([^"]+)"/)?.[1] ?? '';
+    const cleared = await app.request(`${origin}/users/${person.id}/clear-stale-fields`, {
+      method: 'POST',
+      headers: { origin, cookie: session, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ csrf: pageCsrf, confirm: 'yes' }),
+    });
+    expect(cleared.status).toBe(303);
+    const after = must(db.userByUsername('ada'));
+    expect(after.fieldsKnown).toBe(false);
+    expect(after.fieldsStale).toBe(false);
+    expect(db.fieldCeilingFor(person.id)).toEqual([]);
+    expect(db.listAudit({ name: 'stale_fields_cleared' })).toHaveLength(1);
+    expect(() => db.clearStaleFields(person.id)).toThrow(/ישנה/);
   });
 });

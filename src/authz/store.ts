@@ -704,7 +704,36 @@ export class AuthzStore {
         users_imported INTEGER NOT NULL DEFAULT 0,
         coverage_json TEXT NOT NULL DEFAULT ''
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS mcp_policy (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        allow_unknown_fields INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
     `);
+    this.db.exec('INSERT OR IGNORE INTO mcp_policy (id, allow_unknown_fields) VALUES (1, 0)');
+  }
+
+  /** Off unless an admin turns it on. Applies to every person on this server. */
+  allowUnknownFields(): boolean {
+    const row = this.db.prepare('SELECT allow_unknown_fields FROM mcp_policy WHERE id=1').get() as
+      | Row
+      | undefined;
+    return Number(row?.allow_unknown_fields ?? 0) === 1;
+  }
+
+  setAllowUnknownFields(on: boolean) {
+    this.db.prepare('UPDATE mcp_policy SET allow_unknown_fields=? WHERE id=1').run(on ? 1 : 0);
+  }
+
+  /**
+   * Drop a hide list that survived a failed column re-read.
+   * Columns become unknown again: writes stay closed, and unfiltered reads stay closed
+   * unless the server-wide switch is on.
+   */
+  clearStaleFields(userId: string) {
+    const user = this.requireUser(userId);
+    if (!user.fieldsStale) throw new AuthzError(400, 'אין רשימת עמודות ישנה לנקות.');
+    this.db.prepare('DELETE FROM priority_field_ceiling WHERE user_id=?').run(userId);
+    this.db.prepare('UPDATE users SET fields_known=0, fields_stale=0 WHERE id=?').run(userId);
   }
 
   /** Older databases reject a print grant because the scope CHECK was created without it. */
@@ -1703,7 +1732,8 @@ export class AuthzStore {
     const inactive = Number(pending.inactive) === 1;
     const disable = inactive && !user.isAdmin;
     const pendingFieldsKnown = Number(pending.fields_known) === 1;
-    const keepFields = !pendingFieldsKnown && user.fieldsKnown;
+    const sameLogin = priorityLoginKey(previousLogin) === key;
+    const keepFields = sameLogin && !pendingFieldsKnown && user.fieldsKnown;
     const revoked = priorityLoginKey(previousLogin) === key ? 0 : this.revokeUserTokens(user.id);
     this.db
       .prepare(
@@ -2221,6 +2251,7 @@ export class AuthzStore {
       priorityLogin: user.priorityLogin,
       ceiling: user.ceilingEnforced ? this.loadCeiling(user) : undefined,
       strictUnlinked: !user.ceilingEnforced,
+      allowUnknownFields: this.allowUnknownFields(),
     };
   }
 
