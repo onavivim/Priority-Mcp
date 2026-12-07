@@ -46,7 +46,11 @@ if (config.mcpTransport === 'stdio') {
   let sessionAuth: ReturnType<typeof stdioSession> | undefined;
   if (authzStore) {
     try {
-      sessionAuth = stdioSession(authzStore, config.priorityAuthzStdioUser);
+      sessionAuth = stdioSession(
+        authzStore,
+        config.priorityAuthzStdioUser,
+        config.priorityReadOnly,
+      );
     } catch (error) {
       logger.error(error instanceof Error ? error.message : 'stdio identity rejected');
       authzStore.close();

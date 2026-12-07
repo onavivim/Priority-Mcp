@@ -19,15 +19,15 @@ export const clientScript = `(function () {
       var node = nodeId ? document.getElementById(nodeId) : null;
       var text = node ? (node.textContent || '').trim() : '';
       if (!text || !navigator.clipboard || !navigator.clipboard.writeText) {
-        button.textContent = 'Select the token and copy it';
+        button.textContent = 'סמנו את המפתח והעתיקו';
         return;
       }
       navigator.clipboard.writeText(text).then(
         function () {
-          button.textContent = 'Copied';
+          button.textContent = 'הועתק';
         },
         function () {
-          button.textContent = 'Select the token and copy it';
+          button.textContent = 'סמנו את המפתח והעתיקו';
         },
       );
     });

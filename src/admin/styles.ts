@@ -18,7 +18,7 @@ export const styles = `
   --side: #1b2b28;
   --side-ink: #f4f1ea;
   --shadow: 0 1px 2px rgba(28, 36, 48, 0.04), 0 8px 24px rgba(28, 36, 48, 0.04);
-  font-family: system-ui, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  font-family: "Segoe UI", "Arial Hebrew", "Noto Sans Hebrew", Arial, sans-serif;
   color: var(--ink);
   background: var(--paper);
   line-height: 1.5;
@@ -31,7 +31,7 @@ button, input, select, textarea { font: inherit; color: inherit }
 button, .btn { cursor: pointer }
 code, .code, .ltr { direction: ltr; unicode-bidi: isolate; font-family: ui-monospace, "Cascadia Mono", "Segoe UI Mono", monospace }
 .skip {
-  position: absolute; left: 12px; top: -40px; background: #fff; padding: 8px 12px; z-index: 2;
+  position: absolute; inset-inline-start: 12px; top: -40px; background: #fff; padding: 8px 12px; z-index: 2;
 }
 .skip:focus { top: 12px }
 
@@ -75,6 +75,7 @@ p { margin: 0 0 10px }
 .counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px }
 .count { display: block; text-decoration: none; color: inherit }
 .count strong { display: block; font-size: 28px; letter-spacing: -0.03em }
+.count strong.status { font-size: 20px; line-height: 1.3 }
 
 .outcome { background: var(--accent-soft); border: 1px solid #c6e4d8; border-radius: 16px; padding: 16px 18px; margin: 16px 0 }
 .outcome h2 { margin-bottom: 4px }

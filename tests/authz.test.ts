@@ -285,6 +285,7 @@ describe('tokens, audit, and stdio identity', () => {
       passwordHash: null,
     });
     expect(store.authenticateToken('pmcp_not-a-real-token-value')).toBeUndefined();
+    linkSoTokenCanBeIssued(store, user);
     const issued = store.issueToken(user.id, 'laptop', now + 1_000);
     expect(store.authenticateToken(issued.token)?.username).toBe('ada');
     now += 5_000;
@@ -388,6 +389,7 @@ describe('HTTP tokens and live tool filtering', () => {
       scope: 'access',
       value: 'read',
     });
+    linkSoTokenCanBeIssued(store, user);
     const issued = store.issueToken(user.id, 'client', null);
     const fake = { list: vi.fn() } as unknown as PriorityClient;
     const runtime = await startHttpServer(
@@ -451,6 +453,8 @@ describe('HTTP tokens and live tool filtering', () => {
       isAdmin: false,
       passwordHash: null,
     });
+    linkSoTokenCanBeIssued(store, user);
+    store.replaceApiForms(['CUSTOMERS', 'LOGPART']);
     store.grant({
       subjectType: 'user',
       subjectId: user.id,
@@ -536,3 +540,21 @@ describe('HTTP tokens and live tool filtering', () => {
     expect(JSON.stringify(audit)).not.toContain('pmcp_abcdefghijklmnopqrstuvwxyz');
   });
 });
+
+function linkSoTokenCanBeIssued(
+  store: AuthzStore,
+  user: { username: string; displayName: string },
+) {
+  store.importPriorityUser({
+    login: user.username,
+    priorityUserId: '1',
+    displayName: user.displayName || user.username,
+    inactive: false,
+    syncStatus: 'ok',
+    syncDetail: '',
+    formsKnown: true,
+    fieldsKnown: false,
+    forms: [{ form: 'CUSTOMERS', access: 'read' }],
+    fields: [],
+  });
+}

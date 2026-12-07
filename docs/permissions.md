@@ -27,7 +27,7 @@ Screen names are decoded and canonicalized before the check. Encoded names (`%43
 
 ## Shared Priority API user
 
-Every granted call still runs as the one Priority API user configured on the server (`PRIORITY_PAT` or `PRIORITY_USERNAME` / `PRIORITY_PASSWORD`). This layer does not create Priority users and cannot see Priority's own screen permissions. A bug or a missing grant here would let a caller do anything that API user can do.
+Every granted call still runs as the one Priority API user configured on the server (`PRIORITY_PAT` or `PRIORITY_USERNAME` / `PRIORITY_PASSWORD`). People do not log in to Priority, and their passwords are never stored. The admin UI can import the user list, and whatever form and column privileges that API user can read, and treat them as a ceiling: an allow in this UI cannot open a screen or column Priority did not grant. A screen that was not in the sync, or a sync that did not return privileges, stays denied. See [what the import can and cannot read](priority-user-import.md).
 
 Give that Priority user only the forms, fields, and actions the most privileged MCP role needs. Keep it out of Priority's administrator group. Leave `PRIORITY_READ_ONLY=true` until a role actually needs writes. Treat the API password like a master key: file mode `0600`, not in git, not in the admin UI.
 
@@ -51,7 +51,7 @@ Every tool call, resource read, prompt fetch, rejected HTTP bearer token, and ad
 
 ## Admin UI
 
-A second process, its own port, its own login. Grants are stored locally. Field lookup can read Priority metadata when this process has the same Priority env vars; it never shows the API password.
+A second process, its own port, its own login. The pages are Hebrew and right to left (`lang="he"` `dir="rtl"`). Grants are stored locally. A sync reads Priority with the same env vars; it never shows the API password and never asks for anyone else's.
 
 ```sh
 npm ci --ignore-scripts
@@ -61,12 +61,12 @@ npm run admin:start
 
 `admin:setup` creates the first admin in `data/authz.sqlite` (mode `0600` on Linux). If `PRIORITY_ADMIN_PASSWORD` is unset it prints a generated password once. The username defaults to `admin` (`PRIORITY_ADMIN_USER`).
 
-The UI listens on `127.0.0.1:8787` unless you set `PRIORITY_ADMIN_HOST` and `PRIORITY_ADMIN_PORT`. Pages are English and left to right (`lang="en"` `dir="ltr"`). Hebrew display names and role names are shown as entered, in their own direction, inside that layout. Labels, help, and errors are English. Each role and person page lists the tools `decide()` would allow for those grants, and says a category is refused only when no tool in it has its required levels. A hidden column with no form name blocks printing on every form. Suggested setups are applied to roles only. Forms and columns are picked from a list this server already knows, with a human label in front of the Priority code. A suggested setup writes the same grant rows you could add one by one. Revoking a token, removing a permission, removing a role, and disabling a person each ask for a second confirmation in the page. Sign-in uses a scrypt password, an HttpOnly cookie, CSRF, and a login rate limit. Styles and the small page script are served by this process (`/assets/app.css`, `/assets/app.js`); the content security policy allows `script-src 'self'` and no other script host. Set `PRIORITY_ADMIN_SECURE=1` when a TLS proxy terminates HTTPS in front of it.
+The UI listens on `127.0.0.1:8787` unless you set `PRIORITY_ADMIN_HOST` and `PRIORITY_ADMIN_PORT`. Labels, help, and errors on the pages are Hebrew. Display names may still mix Hebrew and Latin; those values keep their own direction. The home page shows whether this process can reach Priority, how many people exist, and the latest audit rows. **עדכון אנשים מפריוריטי** reads users through the service account. A non-admin who is not linked to a Priority login is denied and cannot be issued a token. Sync does not attach that login to an admin, to an account with a password, or to an account that already has a token; those links are confirmed on the person's page. Each linked person gets screen toggles that cannot exceed the imported ceiling, a one-click `pmcp_` token (shown once, revocable, with last-used time), and copy-from-another-person / apply-template actions. A person switched off because Priority marked them inactive stays off until someone turns them on here. Access levels, print, and single-tool grants stay under **אפשרויות נוספות**. Suggested setups are applied to templates (the stored roles) only. Revoking a token, removing a permission, removing a template, disabling a person, and running a sync each ask for a second confirmation. Sign-in uses a scrypt password, an HttpOnly cookie, CSRF, and a login rate limit. Styles and the small page script are served by this process (`/assets/app.css`, `/assets/app.js`); the content security policy allows `script-src 'self'` and no other script host. Set `PRIORITY_ADMIN_SECURE=1` when a TLS proxy terminates HTTPS in front of it. `PRIORITY_SYNC_MINUTES` (5–1440, unset means off) repeats the same sync from the admin process.
 
-Suggested first role, "sales reader":
+Suggested first use:
 
-1. Create a role. On its page, either use a suggested setup or allow access `read` and screen `CUSTOMERS` (and each other form or subform that role may open).
-2. Create a user, assign the role, issue a token, and copy it once.
+1. Open the home page and run **עדכון אנשים מפריוריטי**.
+2. Open a person, turn on only the screens they need, and issue a token. Copy it once.
 3. Point the MCP client at HTTP with `Authorization: Bearer pmcp_…`.
 
 A bookkeeping role allows `read`, `accounting`, and, only for the person who posts, `irreversible`, plus each form those tools read. An accounting or import tool needs that category and its own operation (`read`, `write`, or `irreversible`). Look up records is not required for a tool whose operation is change. An import clerk allows `read`, `write`, and `import`. Closing a file also needs `irreversible`. Lowering `PRIORITY_AUDIT_RETAIN_DAYS`, or setting it to `0`, on a database that already has a longer retention does not shorten that retention and does not stop startup. The process logs that it is keeping the stored value.

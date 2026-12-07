@@ -928,6 +928,19 @@ describe('rebuilt OData is what Priority receives', () => {
       scope: 'entity',
       value: 'LOGPART',
     });
+    store.importPriorityUser({
+      login: 'ada',
+      priorityUserId: '1',
+      displayName: 'Ada',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [{ form: 'LOGPART', access: 'read' }],
+      fields: [],
+    });
+    store.replaceApiForms(['LOGPART', 'CUSTPERSONNEL_SUBFORM']);
     store.grant({
       subjectType: 'user',
       subjectId: user.id,

@@ -3,20 +3,31 @@ import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { knownFields, knownForms } from '../authz/entities.js';
+import { effectiveGrants } from '../authz/evaluate.js';
 import { ipInNetwork, isIpAddress } from '../authz/ip.js';
 import { hashPassword } from '../authz/password.js';
+import type { ODataSource } from '../authz/priority-directory.js';
+import { readPriorityDirectory } from '../authz/priority-directory.js';
+import { applyPriorityDirectory } from '../authz/priority-sync.js';
 import type { AdminSession, AuthzStore, UserRecord } from '../authz/store.js';
+import type { Grant } from '../authz/types.js';
 import { AuthzError } from '../authz/types.js';
 import { AdminAuth, equalSecret } from './auth.js';
 import { clientScript } from './client.js';
-import { describeOutcome, starterById } from './copy.js';
+import { COMMON_FORMS, heFieldChoice, heFormChoice, heRoleSummary, starterById } from './copy.js';
 import { fetchFieldNames } from './metadata.js';
+import { prioritySourceFromEnv } from './priority-source.js';
 import { styles } from './styles.js';
 import * as views from './views.js';
 
 export interface AdminOptions {
   secureCookie: boolean;
   trustedProxies?: readonly string[];
+  readOnly?: boolean;
+  /** When omitted, the home page says Priority is not configured and does not call the network. */
+  probe?: () => Promise<{ state: 'ok' | 'down' | 'unconfigured'; detail: string }>;
+  /** When omitted, sync uses PRIORITY_PAT / PRIORITY_SERVICE_ROOT from the environment. */
+  directory?: ODataSource;
 }
 
 const SESSION = 'priority_admin_session';
@@ -59,7 +70,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     bodyLimit({
       maxSize: 32 * 1024,
       onError: () => {
-        throw new AuthzError(400, 'Form is too large.');
+        throw new AuthzError(400, 'הטופס גדול מדי.');
       },
     }),
   );
@@ -70,23 +81,23 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
       await next();
       return;
     }
-    if (c.req.method !== 'POST') throw new AuthzError(403, 'Method not allowed.');
+    if (c.req.method !== 'POST') throw new AuthzError(403, 'אי אפשר לשלוח את הטופס ככה.');
     if (!sameOriginSubmission(c)) {
-      throw new AuthzError(403, 'Cross-site submission blocked.');
+      throw new AuthzError(403, 'השליחה נחסמה כי היא לא הגיעה מהדף הזה.');
     }
     if (
       c.req.header('content-type')?.split(';')[0]?.trim() !== 'application/x-www-form-urlencoded'
     ) {
-      throw new AuthzError(400, 'Submit the form from this site.');
+      throw new AuthzError(400, 'שלחו את הטופס מהדף הזה.');
     }
     const form: Record<string, string> = Object.create(null);
     for (const [key, value] of new URLSearchParams(await c.req.text())) {
-      if (Object.hasOwn(form, key)) throw new AuthzError(400, 'Duplicate form field.');
+      if (Object.hasOwn(form, key)) throw new AuthzError(400, 'שדה בטופס הופיע פעמיים.');
       form[key] = value;
     }
     const csrf = c.req.path === '/login' ? getCookie(c, LOGIN_CSRF) : session?.csrf;
     if (!csrf || !form.csrf || !equalSecret(form.csrf, csrf)) {
-      throw new AuthzError(403, 'Form expired. Reload the page and try again.');
+      throw new AuthzError(403, 'הטופס פג. רעננו את הדף ונסו שוב.');
     }
     c.set('form', form);
     await next();
@@ -114,7 +125,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
       !form.password ||
       form.password.length > 128
     ) {
-      return c.html(views.loginPage(form.csrf, 'Enter a valid username and password.'), 400);
+      return c.html(views.loginPage(form.csrf, 'הקלידו שם משתמש וסיסמה תקינים.'), 400);
     }
     try {
       const peer = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)
@@ -130,7 +141,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     } catch (error) {
       if (!(error instanceof AuthzError) || ![401, 429].includes(error.status)) throw error;
       if (error.status === 429) c.header('Retry-After', '900');
-      return c.html(views.loginPage(form.csrf, error.message), error.status);
+      return c.html(views.loginPage(form.csrf, loginError(error.message)), error.status);
     }
   });
 
@@ -154,22 +165,59 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     return c.redirect('/login', 303);
   });
 
-  app.get('/', (c) => {
+  app.get('/', async (c) => {
     const session = required(c);
+    const probed = options.probe
+      ? await options.probe().catch(() => ({ state: 'down' as const, detail: '' }))
+      : undefined;
     return c.html(
       views.dashboard(
         session,
         store.counts(),
         store.listAudit({ limit: 8 }),
         c.req.query('notice'),
+        {
+          connection: probed?.state ?? 'unconfigured',
+          connectionDetail: probed?.detail ?? '',
+          readOnly: options.readOnly !== false,
+          syncDetail: store.lastSync()?.detail ?? '',
+          confirmSync: c.req.query('confirm') === 'sync',
+        },
       ),
     );
+  });
+
+  app.post('/sync', async (c) => {
+    const session = required(c);
+    const source = options.directory ?? prioritySourceFromEnv();
+    if (!source) throw new AuthzError(400, 'החיבור לפריוריטי לא הוגדר בשרת.');
+    let result: ReturnType<typeof applyPriorityDirectory>;
+    try {
+      result = applyPriorityDirectory(store, await readPriorityDirectory(source));
+    } catch (error) {
+      if (error instanceof AuthzError) throw error;
+      throw new AuthzError(500, 'העדכון מפריוריטי נכשל. נסו שוב בעוד רגע.');
+    }
+    record(store, session, 'priority_sync', {
+      status: result.status,
+      created: result.created,
+      updated: result.updated,
+      skipped: result.skipped.length,
+    });
+    return c.redirect('/?notice=synced', 303);
   });
 
   app.get('/users', (c) => {
     const session = required(c);
     return c.html(
-      views.usersPage(session, store.listUsers(), roleNamesByUser(store), c.req.query('notice')),
+      views.usersPage(
+        session,
+        store.listUsers(),
+        roleNamesByUser(store),
+        c.req.query('notice'),
+        undefined,
+        store.tokenActivity(),
+      ),
     );
   });
   app.post('/users', async (c) => {
@@ -195,6 +243,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
           roleNamesByUser(store),
           undefined,
           error.message,
+          store.tokenActivity(),
         ),
         error.status,
       );
@@ -205,7 +254,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     const session = required(c);
     const user = store.userById(c.req.param('id'));
     if (!user) throw new AuthzError(404, 'User not found.');
-    return c.html(await showUser(store, session, user, c));
+    return c.html(await showUser(store, session, user, c, options.readOnly !== false));
   });
   app.post('/users/:id/state', (c) => {
     const session = required(c);
@@ -249,7 +298,15 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     } catch (error) {
       if (!(error instanceof AuthzError)) throw error;
       return c.html(
-        await showUser(store, session, user, c, undefined, error.message),
+        await showUser(
+          store,
+          session,
+          user,
+          c,
+          options.readOnly !== false,
+          undefined,
+          error.message,
+        ),
         error.status,
       );
     }
@@ -278,7 +335,15 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     } catch (error) {
       if (!(error instanceof AuthzError)) throw error;
       return c.html(
-        await showUser(store, session, user, c, undefined, error.message),
+        await showUser(
+          store,
+          session,
+          user,
+          c,
+          options.readOnly !== false,
+          undefined,
+          error.message,
+        ),
         error.status,
       );
     }
@@ -287,7 +352,67 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
       tokenId: issued.id,
       prefix: issued.prefix,
     });
-    return c.html(await showUser(store, session, user, c, issued.token));
+    return c.html(
+      await showUser(store, session, user, c, options.readOnly !== false, issued.token),
+    );
+  });
+  app.post('/users/:id/screens', async (c) => {
+    const session = required(c);
+    const id = c.req.param('id');
+    const form = c.get('form');
+    store.setScreen(id, form.form ?? '', form.allowed === '1');
+    record(store, session, 'screen_set', {
+      userId: id,
+      form: form.form,
+      allowed: form.allowed === '1',
+    });
+    return c.redirect(`/users/${id}?notice=saved`, 303);
+  });
+  app.post('/users/:id/fields', async (c) => {
+    const session = required(c);
+    const id = c.req.param('id');
+    const form = c.get('form');
+    store.setFieldHidden(id, form.form ?? '', form.field ?? '', form.hidden !== '0');
+    record(store, session, 'field_set', {
+      userId: id,
+      form: form.form,
+      field: form.field,
+      hidden: form.hidden !== '0',
+    });
+    return c.redirect(`/users/${id}?notice=saved`, 303);
+  });
+  app.post('/users/:id/copy', async (c) => {
+    const session = required(c);
+    const id = c.req.param('id');
+    const copied = store.copyAccess(c.get('form').fromUser ?? '', id);
+    record(store, session, 'access_copied', {
+      userId: id,
+      fromUser: c.get('form').fromUser,
+      copied: copied.copied,
+      skipped: copied.skipped.length,
+    });
+    return c.redirect(`/users/${id}?notice=copied`, 303);
+  });
+  app.post('/users/:id/link', (c) => {
+    const session = required(c);
+    const id = c.req.param('id');
+    const form = c.get('form');
+    if (form.confirm !== 'yes') {
+      throw new AuthzError(400, 'סמנו את האישור לפני הקישור.');
+    }
+    store.linkPriorityUser(id, form.priorityLogin ?? '');
+    record(store, session, 'priority_user_linked', {
+      userId: id,
+      priorityLogin: form.priorityLogin,
+    });
+    return c.redirect(`/users/${id}?notice=saved`, 303);
+  });
+  app.post('/users/:id/open-ceiling', (c) => {
+    const session = required(c);
+    const id = c.req.param('id');
+    const opened = store.allowWithinCeiling(id);
+    record(store, session, 'ceiling_opened', { userId: id, opened });
+    return c.redirect(`/users/${id}?notice=opened`, 303);
   });
 
   app.post('/tokens/:id/revoke', (c) => {
@@ -295,7 +420,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     const id = c.req.param('id');
     const token = store.tokenById(id);
     store.revokeToken(id);
-    record(store, session, 'token_revoked', { tokenId: id });
+    record(store, session, 'token_revoked', { tokenId: id, userId: token?.userId ?? '' });
     return c.redirect(
       token ? `/users/${token.userId}?notice=revoked` : '/users?notice=revoked',
       303,
@@ -433,7 +558,7 @@ function roleSummaries(store: AuthzStore): Record<string, string> {
   return Object.fromEntries(
     store
       .listRoles()
-      .map((role) => [role.id, describeOutcome(store.permissionsFor('role', role.id)).headline]),
+      .map((role) => [role.id, heRoleSummary(store.permissionsFor('role', role.id))]),
   );
 }
 
@@ -446,23 +571,27 @@ async function showUser(
   session: AdminSession,
   user: UserRecord,
   c: QueryContext,
+  readOnly: boolean,
   issuedToken?: string,
   error?: string,
 ) {
   const roles = store.rolesForUser(user.id);
+  const roleGrants = roles.flatMap((role) => store.permissionsFor('role', role.id));
+  const permissions = store.permissionsFor('user', user.id);
   return views.userPage(
     session,
     user,
     roles,
     store.listRoles(),
-    store.permissionsFor('user', user.id),
+    permissions,
     store.listTokens(user.id),
     await pickerFor(c.req.query('fieldsFor'), c.req.query('kind'), c.req.query('q')),
-    roles.flatMap((role) => store.permissionsFor('role', role.id)),
+    roleGrants,
     issuedToken,
     issuedToken ? undefined : c.req.query('notice'),
     error,
     confirmFrom(c),
+    personAccess(store, user, roleGrants, permissions, readOnly),
   );
 }
 
@@ -501,7 +630,7 @@ function saveGrant(
 ): 'saved' | 'starter' {
   if (form.starter) {
     if (subjectType !== 'role') {
-      throw new AuthzError(400, 'A suggested setup can only be added to a role.');
+      throw new AuthzError(400, 'אפשר להחיל הגדרה מוכנה רק על תבנית.');
     }
     const pack = starterById(form.starter);
     if (!pack) throw new AuthzError(400, 'That setup is not available.');
@@ -598,6 +727,13 @@ export function clientAddress(
   return normalized;
 }
 
+function loginError(message: string): string {
+  if (/unknown username or password/i.test(message)) return 'שם המשתמש או הסיסמה לא נכונים.';
+  const wait = /retry in (\d+) seconds/i.exec(message);
+  if (wait) return `יותר מדי ניסיונות כניסה. נסו שוב בעוד ${wait[1]} שניות.`;
+  return message;
+}
+
 function required(c: { get: (key: 'session') => AdminSession | undefined }): AdminSession {
   const session = c.get('session');
   if (!session) throw new AuthzError(401, 'Sign in required.');
@@ -622,9 +758,11 @@ function record(
   name: string,
   args: Record<string, unknown>,
 ) {
+  const userId = typeof args.userId === 'string' ? args.userId : '';
   store.audit({
     userId: session.userId,
     username: session.username,
+    priorityLogin: userId ? (store.userById(userId)?.priorityLogin ?? '') : '',
     transport: 'admin',
     kind: 'admin',
     name,
@@ -634,4 +772,109 @@ function record(
     status: 'ok',
     durationMs: 0,
   });
+}
+
+function personAccess(
+  store: AuthzStore,
+  user: UserRecord,
+  roleGrants: Grant[],
+  permissions: Grant[],
+  readOnly: boolean,
+): views.PersonAccess {
+  const replaced = permissions.some(
+    (grant) =>
+      grant.effect === 'allow' &&
+      roleGrants.some(
+        (role) =>
+          role.effect === 'deny' &&
+          role.scope === grant.scope &&
+          role.value.toUpperCase() === grant.value.toUpperCase(),
+      ),
+  );
+  const merged = effectiveGrants({
+    id: user.id,
+    username: user.username,
+    displayName: user.displayName,
+    isAdmin: user.isAdmin,
+    disabled: false,
+    roleGrants,
+    userGrants: permissions,
+  });
+  const allowed = new Set(
+    merged
+      .filter((grant) => grant.scope === 'entity' && grant.effect === 'allow')
+      .map((grant) => grant.value),
+  );
+  const denied = new Set(
+    merged
+      .filter((grant) => grant.scope === 'entity' && grant.effect === 'deny')
+      .map((grant) => grant.value),
+  );
+  const ceilingForms = user.ceilingEnforced ? store.formCeilingFor(user.id) : [];
+  const ceilingFields = user.ceilingEnforced ? store.fieldCeilingFor(user.id) : [];
+  const names = [...new Set([...ceilingForms.map((form) => form.form), ...COMMON_FORMS])];
+  const screens = names.map((form) => {
+    const cap = ceilingForms.find((item) => item.form === form);
+    const locked = user.ceilingEnforced && (!user.formsKnown || !cap);
+    const note = !user.ceilingEnforced
+      ? 'לא מקושר לפריוריטי'
+      : !user.formsKnown
+        ? 'פריוריטי לא שיתף אילו מסכים פתוחים'
+        : !cap
+          ? 'אין גישה בפריוריטי'
+          : cap.access === 'write'
+            ? 'בפריוריטי אפשר גם לשנות'
+            : 'בפריוריטי אפשר רק לראות';
+    const open = allowed.has(form) && !denied.has(form) && !denied.has('*');
+    return { form, label: heFormChoice(form), allowed: open && !locked, locked, note };
+  });
+  const columns = new Map<string, { form: string; field: string }>();
+  for (const field of ['PRICE', 'COST']) {
+    columns.set(`LOGPART.${field}`, { form: 'LOGPART', field });
+    columns.set(`CUSTOMERS.${field}`, { form: 'CUSTOMERS', field });
+  }
+  for (const field of ceilingFields) {
+    if (field.form === '*') continue;
+    columns.set(`${field.form}.${field.field}`, { form: field.form, field: field.field });
+  }
+  const fields = [...columns.values()].map((item) => {
+    const cap = ceilingFields.find(
+      (field) => field.field === item.field && (field.form === item.form || field.form === '*'),
+    );
+    const locked = Boolean(cap);
+    const hiddenByGrant = merged.some(
+      (grant) =>
+        grant.scope === 'field' &&
+        grant.effect === 'deny' &&
+        (grant.value === `${item.form}.${item.field}` ||
+          grant.value === item.field ||
+          grant.value === 'sensitive-cost-price'),
+    );
+    return {
+      form: item.form,
+      field: item.field,
+      label: heFieldChoice(`${item.form}.${item.field}`),
+      hidden: locked || hiddenByGrant,
+      locked,
+    };
+  });
+  const syncLine = !user.ceilingEnforced
+    ? 'האדם הזה לא מקושר לפריוריטי. אי אפשר להנפיק מפתח, וכל קריאה נחסמת, עד שמקשרים אותו.'
+    : user.syncStatus === 'failed' || user.syncStatus === 'never' || !user.formsKnown
+      ? 'אין תמונה מלאה של ההרשאות בפריוריטי, ולכן המסכים נשארים סגורים.'
+      : ceilingForms.length === 0
+        ? 'בפריוריטי לא נמצאה לאדם הזה גישה לאף מסך, ולכן אי אפשר לפתוח כלום.'
+        : user.syncDetail || 'ההרשאות הוגבלו לפי מה שפתוח בפריוריטי.';
+  return {
+    readOnly,
+    screens: user.ceilingEnforced ? screens : [],
+    fields: user.ceilingEnforced ? fields : [],
+    others: store
+      .listUsers()
+      .filter((item) => item.id !== user.id)
+      .map((item) => ({ id: item.id, label: item.displayName || item.username })),
+    pending: user.ceilingEnforced ? [] : store.listPendingLinks(),
+    syncLine,
+    replacedRoleRule: replaced,
+  };
 }

@@ -1,4 +1,5 @@
 import { classify, requiredLevels } from './catalog.js';
+import { ceilingDecision, ceilingFieldRules } from './ceiling.js';
 import { entitiesForCall, toolTouch } from './entities.js';
 import {
   deniedFieldUse,
@@ -44,11 +45,12 @@ export function decide(
   principal: Principal,
   tool: string,
   args: unknown,
-  options?: { listOnly?: boolean },
+  options?: { listOnly?: boolean; readOnly?: boolean },
 ): Decision {
   const grants = effectiveGrants(principal);
   const meta = classify(tool);
   const listOnly = options?.listOnly === true;
+  const readOnly = options?.readOnly === true;
 
   if (
     grants.some(
@@ -74,6 +76,9 @@ export function decide(
       ),
     );
   if (!accessAllow) return { allow: false, reason: 'default_deny' };
+  if (readOnly && meta.operation !== 'read') {
+    return { allow: false, reason: 'read_only', detail: meta.operation };
+  }
 
   const touch = toolTouch(tool);
   const resolved = entitiesForCall(tool, args, listOnly);
@@ -86,12 +91,23 @@ export function decide(
       return { allow: false, reason: 'entity_required' };
     }
   }
+  if (principal.strictUnlinked && !localHealthcheck(tool, args, listOnly)) {
+    return { allow: false, reason: 'priority_unlinked' };
+  }
+  if (unsyncedCeiling(principal) && !localHealthcheck(tool, args, listOnly)) {
+    return { allow: false, reason: 'priority_unsynced', detail: resolved.entities[0] ?? tool };
+  }
   for (const form of resolved.entities) {
     if (!entityAllowed(grants, form))
       return { allow: false, reason: 'entity_denied', detail: form };
+    const capped = ceilingDecision(principal.ceiling, form, meta.operation, readOnly);
+    if (capped) return capped;
   }
   const fieldEntities = resolved.entities.filter((form) => form !== '*');
-  const rules = fieldRulesFromGrants(grants);
+  const rules = [
+    ...fieldRulesFromGrants(grants),
+    ...ceilingFieldRules(principal.ceiling, meta.operation !== 'read'),
+  ];
   for (const field of resolved.fields) {
     if (fieldHiddenFor(field.name, [field.entity, ...fieldEntities], rules)) {
       return { allow: false, reason: 'field_denied', detail: field.name };
@@ -142,12 +158,34 @@ function printCovers(grants: Grant[], form: string): boolean {
   );
 }
 
-export function canListTool(principal: Principal, tool: string): boolean {
-  return decide(principal, tool, undefined, { listOnly: true }).allow;
+export function canListTool(
+  principal: Principal,
+  tool: string,
+  options?: { readOnly?: boolean },
+): boolean {
+  return decide(principal, tool, undefined, { listOnly: true, readOnly: options?.readOnly }).allow;
 }
 
 export function entityVisible(principal: Principal, name: string): boolean {
-  return entityAllowed(effectiveGrants(principal), name);
+  if (!entityAllowed(effectiveGrants(principal), name)) return false;
+  return !ceilingDecision(principal.ceiling, name, 'read', false);
+}
+
+/**
+ * priority_healthcheck with the defaults only reports this process.
+ * checkBackend and diagnostics talk to Priority, so they stay behind the ceiling.
+ */
+function localHealthcheck(tool: string, args: unknown, listOnly: boolean): boolean {
+  if (tool !== 'priority_healthcheck') return false;
+  if (listOnly || args == null || typeof args !== 'object') return true;
+  const record = args as { checkBackend?: unknown; diagnostics?: unknown };
+  return record.checkBackend !== true && record.diagnostics !== true;
+}
+
+function unsyncedCeiling(principal: Principal): boolean {
+  const ceiling = principal.ceiling;
+  if (!ceiling?.enforced) return false;
+  return ceiling.syncStatus === 'failed' || ceiling.syncStatus === 'never' || !ceiling.formsKnown;
 }
 
 export function hasUsableEntityGrant(principal: Principal): boolean {

@@ -215,6 +215,105 @@ export function starterById(id: string): StarterPack | undefined {
   return STARTERS.find((pack) => pack.id === id);
 }
 
+const HE_FORMS: Record<string, string> = {
+  CUSTOMERS: 'לקוחות',
+  SUPPLIERS: 'ספקים',
+  LOGPART: 'פריטים',
+  PART: 'כרטיס פריט',
+  ORDERS: 'הזמנות לקוח',
+  PORDERS: 'הזמנות רכש',
+  AINVOICES: 'חשבוניות',
+  PINVOICES: 'חשבוניות ספק',
+  TINVOICES: 'קבלות',
+  CINVOICES: 'חשבוניות מרכזות',
+  EINVOICES: 'חשבוניות יצוא',
+  OBLIGO: 'יתרת לקוח',
+  OPENINVOICES: 'תעודות משלוח פתוחות',
+  WAREHOUSES: 'מחסנים',
+  IMPFILES: 'תיקי יבוא',
+  CUSTOMSITEMS: 'פריטי מכס',
+  ACCOUNTS: 'חשבונות',
+  ACCOUNTS_PAYABLE: 'יתרות ספקים',
+  ACCOUNTS_RECEIVABLE: 'כרטיסי לקוחות',
+  COMPANIES: 'חברות',
+  COUNTRIES: 'מדינות',
+  DOCUMENTS_D: 'תעודות משלוח',
+  DOCUMENTS_J: 'שחרור מפיקוח',
+  DOCUMENTS_P: 'קליטת סחורה',
+  PARTBALANCE_SUBFORM: 'מלאי לפי מחסן',
+  ORDERITEMS_SUBFORM: 'שורות הזמנה',
+  PORDERITEMS_SUBFORM: 'שורות הזמנת רכש',
+  AINVOICEITEMS_SUBFORM: 'שורות חשבונית',
+  PINVOICEITEMS_SUBFORM: 'שורות חשבונית ספק',
+  OBLIGO_FNCITEMS_SUBFORM: 'תנועות פתוחות',
+  EXTFILES_SUBFORM: 'קבצים מצורפים',
+  PARTEXTFILE_SUBFORM: 'קבצים של פריט',
+  CUSTPERSONNEL_SUBFORM: 'אנשי קשר',
+  IMPFILEITEMS_SUBFORM: 'שורות תיק יבוא',
+  TPAYMENT_SUBFORM: 'שורות קבלה',
+};
+
+const HE_FIELDS: Record<string, string> = {
+  PRICE: 'מחיר',
+  TOTPRICE: 'מחיר כולל',
+  QPRICE: 'מחיר לפי כמות',
+  DISPRICE: 'מחיר אחרי הנחה',
+  COST: 'עלות',
+  UCOST: 'עלות ליחידה',
+  COSTQUANT: 'כמות לעלות',
+  AGENTNAME: 'סוכן',
+  CUSTNAME: 'מספר לקוח',
+  CUSTDES: 'שם לקוח',
+  PARTNAME: 'מק״ט',
+  PARTDES: 'תיאור פריט',
+  SUPNAME: 'מספר ספק',
+  SUPDES: 'שם ספק',
+  PHONE: 'טלפון',
+  EMAIL: 'דוא״ל',
+  WARHSNAME: 'מחסן',
+  BALANCE: 'כמות במלאי',
+};
+
+export function heFormLabel(code: string): string {
+  if (code === '*') return 'כל המסכים';
+  const key = code.toUpperCase();
+  if (HE_FORMS[key]) return HE_FORMS[key];
+  if (key.endsWith('_SUBFORM')) return 'שורות במסך';
+  return key;
+}
+
+export function heFormChoice(code: string): string {
+  if (code === '*') return 'כל המסכים (*)';
+  const key = code.toUpperCase();
+  const label = heFormLabel(key);
+  if (label === key) return key;
+  return `${label} (${key})`;
+}
+
+export function heFieldChoice(value: string): string {
+  const raw = value.trim();
+  if (raw.toLowerCase() === 'sensitive-cost-price') return 'עמודות המחיר והעלות';
+  if (raw.toUpperCase() === '*PRICE') return 'כל עמודה שמסתיימת ב-PRICE';
+  if (raw.toUpperCase() === '*COST') return 'כל עמודה שמסתיימת ב-COST';
+  const dot = raw.indexOf('.');
+  if (dot > 0) {
+    const form = raw.slice(0, dot);
+    const field = raw.slice(dot + 1).toUpperCase();
+    const label = HE_FIELDS[field] ?? field;
+    return `${label} במסך ${heFormLabel(form)}`;
+  }
+  return HE_FIELDS[raw.toUpperCase()] ?? raw;
+}
+
+export function heRoleSummary(grants: Grant[]): string {
+  if (grants.length === 0) return 'עדיין אין הרשאות';
+  const forms = grants
+    .filter((grant) => grant.scope === 'entity' && grant.effect === 'allow')
+    .map((grant) => heFormChoice(grant.value));
+  if (forms.length === 0) return 'הוגדרו הרשאות, בלי מסך פתוח';
+  return forms.slice(0, 4).join(', ');
+}
+
 export function formLabel(code: string): string {
   if (code === '*') return 'Every form';
   const key = code.toUpperCase();

@@ -119,6 +119,18 @@ describe('admin UI', () => {
     });
     expect(created.status).toBe(303);
     const userUrl = new URL(created.headers.get('location') ?? '', origin);
+    store.importPriorityUser({
+      login: 'ada',
+      priorityUserId: '1',
+      displayName: 'Ada',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: false,
+      forms: [{ form: 'CUSTOMERS', access: 'read' }],
+      fields: [],
+    });
     const userPage = await app.request(userUrl, { headers: { cookie: session } });
     const userHtml = await userPage.text();
     const issued = await app.request(`${origin}${userUrl.pathname}/tokens`, {
@@ -185,7 +197,7 @@ describe('admin UI', () => {
       }),
     });
     expect(response.status).toBe(403);
-    expect(await response.text()).toContain('Cross-site submission blocked');
+    expect(await response.text()).toContain('לא הגיעה מהדף הזה');
   });
 
   it('rejects Origin null on a cross-site fetch', async () => {
@@ -207,7 +219,7 @@ describe('admin UI', () => {
       }),
     });
     expect(response.status).toBe(403);
-    expect(await response.text()).toContain('Cross-site submission blocked');
+    expect(await response.text()).toContain('לא הגיעה מהדף הזה');
   });
 
   it('rejects a cross-site post', async () => {
@@ -230,14 +242,14 @@ describe('admin UI', () => {
     expect(response.status).toBe(403);
   });
 
-  it('serves English left-to-right pages and keeps a same-origin script', async () => {
+  it('serves Hebrew right-to-left pages and keeps a same-origin script', async () => {
     const { store, app } = boot();
     open.push(store);
     const login = await app.request(`${origin}/login`);
     const loginHtml = await login.text();
-    assertEnglish(loginHtml);
+    assertHebrew(loginHtml);
     expect(loginHtml).toContain('name="csrf" value="');
-    expect(loginHtml).toContain('Sign in');
+    expect(loginHtml).toContain('כניסה');
     expect(loginHtml).toContain('src="/assets/app.js"');
     const csp = login.headers.get('content-security-policy') ?? '';
     expect(csp).toContain("script-src 'self'");
@@ -253,14 +265,14 @@ describe('admin UI', () => {
       const response = await app.request(`${origin}${path}`, { headers: { cookie: session } });
       const html = await response.text();
       expect(response.status).toBe(200);
-      assertEnglish(html);
+      assertHebrew(html);
       assertPostCsrf(html);
     }
     const roles = await app.request(`${origin}/roles`, { headers: { cookie: session } });
-    expect(await roles.text()).toContain('No roles yet');
+    expect(await roles.text()).toContain('אין עדיין תבניות');
   });
 
-  it('shows Hebrew names in an LTR page and escapes user-supplied text', async () => {
+  it('shows Hebrew names in the RTL page and escapes user-supplied text', async () => {
     const { store, app } = boot();
     open.push(store);
     const role = store.createRole('מחסן', '<script>alert(1)</script>');
@@ -306,12 +318,27 @@ describe('admin UI', () => {
       scope: 'field',
       value: 'sensitive-cost-price',
     });
+    store.importPriorityUser({
+      login: 'dana',
+      priorityUserId: '2',
+      displayName: 'דנה כהן',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: false,
+      forms: [
+        { form: 'LOGPART', access: 'read' },
+        { form: 'CUSTOMERS', access: 'read' },
+      ],
+      fields: [],
+    });
     store.issueToken(person.id, '<img src=x onerror=alert(1)>', null);
 
     const session = await signIn(app);
     const roles = await app.request(`${origin}/roles`, { headers: { cookie: session } });
     const rolesHtml = await roles.text();
-    assertEnglish(rolesHtml);
+    assertHebrew(rolesHtml);
     expect(rolesHtml).toContain('מחסן');
     expect(rolesHtml).toContain('dir="auto"');
     expect(rolesHtml).toContain('&lt;script&gt;');
@@ -321,25 +348,25 @@ describe('admin UI', () => {
       headers: { cookie: session },
     });
     const roleHtml = await rolePage.text();
-    assertEnglish(roleHtml);
+    assertHebrew(roleHtml);
     assertPostCsrf(roleHtml);
-    expect(roleHtml).toContain('Parts / Items (LOGPART)');
-    expect(roleHtml).toContain('Customers (CUSTOMERS)');
-    expect(roleHtml).toContain('All price and cost columns');
-    expect(roleHtml).toContain('Cannot print any form');
+    expect(roleHtml).toContain('פריטים (LOGPART)');
+    expect(roleHtml).toContain('לקוחות (CUSTOMERS)');
+    expect(roleHtml).toContain('עמודות המחיר והעלות');
+    expect(roleHtml).toContain('אי אפשר להדפיס');
     expect(roleHtml).not.toContain('includes a hidden field');
-    expect(roleHtml).toContain('Use this setup');
+    expect(roleHtml).toContain('השתמשו בהגדרה הזו');
 
     const userPage = await app.request(`${origin}/users/${person.id}`, {
       headers: { cookie: session },
     });
     const userHtml = await userPage.text();
-    assertEnglish(userHtml);
+    assertHebrew(userHtml);
     assertPostCsrf(userHtml);
     expect(userHtml).toContain('דנה כהן');
     expect(userHtml).toContain('&lt;img');
     expect(userHtml).not.toContain('<img src=x');
-    expect(userHtml).toContain('replaces the role&#39;s rule');
+    expect(userHtml).toContain('החריג האישי מחליף את כלל התבנית');
     expect(userHtml).not.toContain('Cannot see All price and cost columns');
     expect(userHtml).toContain('confirm=token');
     expect(userHtml).toContain('confirm=disable');
@@ -350,7 +377,7 @@ describe('admin UI', () => {
       { headers: { cookie: session } },
     );
     const confirmHtml = await confirm.text();
-    expect(confirmHtml).toContain('Revoke this token?');
+    expect(confirmHtml).toContain('לבטל את המפתח?');
     expect(confirmHtml).toContain('/revoke');
     expect(confirmHtml).toContain('name="csrf" value="');
   });
@@ -514,7 +541,7 @@ describe('admin UI', () => {
       body: new URLSearchParams({ csrf: hidden(html, 'csrf'), starter: 'warehouse-reader' }),
     });
     expect(posted.status).toBe(400);
-    expect(await posted.text()).toContain('only be added to a role');
+    expect(await posted.text()).toContain('רק על תבנית');
     expect(store.permissionsFor('user', person.id)).toHaveLength(0);
     expect(store.permissionsFor('role', role.id)).toHaveLength(0);
 
@@ -523,7 +550,7 @@ describe('admin UI', () => {
       headers: { cookie: session },
     });
     const disabledHtml = await disabled.text();
-    expect(disabledHtml).toContain('Disabled — cannot use any tool');
+    expect(disabledHtml).toContain('החשבון כבוי');
     expect(disabledHtml).not.toContain('What this person can do');
   });
 });
@@ -755,11 +782,10 @@ function toolsDecideAllows(grants: Grant[]): string[] {
   return names.sort();
 }
 
-function assertEnglish(html: string) {
-  expect(html).toContain('lang="en" dir="ltr"');
-  expect(html).not.toContain('dir="rtl"');
-  expect(html).not.toContain('ניהול');
-  expect(html).not.toContain('lang="he"');
+function assertHebrew(html: string) {
+  expect(html).toContain('lang="he"');
+  expect(html).toContain('dir="rtl"');
+  expect(html).not.toContain('lang="en"');
 }
 
 function assertPostCsrf(html: string) {
