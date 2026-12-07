@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createAdminApp } from '../src/admin/app.js';
 import { decide } from '../src/authz/evaluate.js';
 import { fieldRulesFor } from '../src/authz/field-guard.js';
+import { prepareRawOData } from '../src/authz/odata-query.js';
 import { hashPassword } from '../src/authz/password.js';
 import { readPriorityDirectory } from '../src/authz/priority-directory.js';
 import type { ODataSource } from '../src/authz/priority-directory.js';
@@ -1620,6 +1621,56 @@ describe('schema migration', () => {
     expect(() => db.clearStaleFields(person.id)).toThrow(/ישנה/);
   });
 
+  it('treats a short column page whose count is larger as an incomplete read', async () => {
+    const usersPage = { value: [{ USERLOGIN: 'ada', SNAME: 'עדה' }] };
+    const forms = { value: [{ USERLOGIN: 'ada', ENAME: 'CUSTOMERS', EXEC: 'Y' }] };
+    const phone = {
+      value: [{ USERLOGIN: 'ada', ENAME: 'CUSTOMERS', COLUMNNAME: 'PHONE', HIDDEN: 'Y' }],
+    };
+    const db = store();
+    applyPriorityDirectory(
+      db,
+      await readPriorityDirectory(
+        source({ '': service, USERS: usersPage, FORMPRIV: forms, FORMCLMNPRIV: phone }),
+      ),
+    );
+    const short = await readPriorityDirectory(
+      source({
+        '': service,
+        USERS: usersPage,
+        FORMPRIV: forms,
+        FORMCLMNPRIV: {
+          value: [{ USERLOGIN: 'ada', ENAME: 'CUSTOMERS', COLUMNNAME: 'EMAIL', HIDDEN: 'Y' }],
+          '@odata.count': 50,
+        },
+      }),
+    );
+    expect(short.coverage.fieldPrivileges).toBe('unavailable');
+    applyPriorityDirectory(db, short);
+    const user = must(db.userByUsername('ada'));
+    expect(user.fieldsStale).toBe(true);
+    expect(db.fieldCeilingFor(user.id)).toEqual([
+      { form: 'CUSTOMERS', field: 'PHONE', restriction: 'hidden' },
+    ]);
+    const exact = await readPriorityDirectory(
+      source({
+        '': service,
+        USERS: usersPage,
+        FORMPRIV: forms,
+        FORMCLMNPRIV: {
+          value: [{ USERLOGIN: 'ada', ENAME: 'CUSTOMERS', COLUMNNAME: 'EMAIL', HIDDEN: 'Y' }],
+          '@odata.count': 1,
+        },
+      }),
+    );
+    expect(exact.coverage.fieldPrivileges).toBe('imported');
+    applyPriorityDirectory(db, exact);
+    expect(must(db.userByUsername('ada')).fieldsStale).toBe(false);
+    expect(db.fieldCeilingFor(user.id)).toEqual([
+      { form: 'CUSTOMERS', field: 'EMAIL', restriction: 'hidden' },
+    ]);
+  });
+
   it('keeps a first empty column read as no hides', async () => {
     const report = await readPriorityDirectory(
       source({
@@ -1777,6 +1828,27 @@ describe('schema migration', () => {
     expect(
       decide(principal(), 'priority_query', {
         form: 'CUSTOMERS',
+        select: 'CUSTNAME',
+        filter: 'CUSTNAME eq "PHONE"',
+      }).allow,
+    ).toBe(false);
+    expect(
+      decide(principal(), 'priority_query', {
+        form: 'CUSTOMERS',
+        select: 'CUSTNAME',
+        filter: "CUSTNAME eq 'PHONE'",
+      }).allow,
+    ).toBe(true);
+    expect(
+      decide(principal(), 'priority_query', {
+        form: 'CUSTOMERS',
+        select: 'CUSTNAME',
+        filter: "CUSTNAME eq 'O''PHONE'",
+      }).allow,
+    ).toBe(true);
+    expect(
+      decide(principal(), 'priority_query', {
+        form: 'CUSTOMERS',
         filter: 'A eq 1',
         select: 'CUSTNAME',
       }).allow,
@@ -1840,6 +1912,29 @@ describe('schema migration', () => {
     expect(
       decide(principal, 'priority_query', { form: 'CUSTOMERS', filter: 'A eq 1' }).reason,
     ).toBe('field_denied');
+    expect(
+      decide(principal, 'priority_query', { form: 'CUSTOMERS', filter: 'CUSTNAME eq "PHONE"' })
+        .reason,
+    ).toBe('field_denied');
+    const encoded = [
+      '?%24search=a',
+      '?%2524search=a',
+      '?$sear%63h=a',
+      '? $search=a',
+      '?$expand=CUSTOMERS(%24search=a)',
+    ];
+    for (const query of encoded) {
+      const prepared = prepareRawOData('CUSTOMERS', query, undefined);
+      expect(prepared.ok, query).toBe(false);
+      expect(
+        decide(principal, 'priority_execute_odata_query', { entity: 'CUSTOMERS', query }).reason,
+        query,
+      ).toBe('query_rejected');
+    }
+    expect(
+      decide(principal, 'priority_query', { form: 'CUSTOMERS', expand: 'CUSTOMERS($search=abc)' })
+        .detail,
+    ).toBe('$search');
     expect(
       decide(principal, 'priority_execute_odata_query', {
         entity: 'CUSTOMERS',

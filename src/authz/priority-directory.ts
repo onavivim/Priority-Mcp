@@ -471,6 +471,7 @@ async function readForm(
   let pages = 0;
   let complete = true;
   let unreliable = false;
+  let declaredTotal: number | undefined;
   while (next && pages < PAGE_CAP && rows.length < ROW_CAP) {
     pages += 1;
     let response: { status: number; body: unknown };
@@ -494,8 +495,8 @@ async function readForm(
       return undefined;
     }
     if (parsed.rawLength !== parsed.rows.length) unreliable = true;
-    if (parsed.rows.length === 0 && parsed.declared !== undefined && parsed.declared > 0) {
-      unreliable = true;
+    if (parsed.declared !== undefined) {
+      declaredTotal = Math.max(declaredTotal ?? 0, parsed.declared);
     }
     if (parsed.rows.length === 0 && parsed.next) unreliable = true;
     rows.push(...parsed.rows);
@@ -506,6 +507,7 @@ async function readForm(
       break;
     }
     if (!link) {
+      if (declaredTotal !== undefined && declaredTotal > rows.length) unreliable = true;
       next = undefined;
       break;
     }

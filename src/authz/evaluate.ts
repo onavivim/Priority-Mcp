@@ -147,7 +147,7 @@ export function decide(
   }
   const hidden = deniedFieldUse(args, fieldEntities, rules, meta.operation !== 'read');
   if (hidden) return { allow: false, reason: 'field_denied', detail: hidden };
-  if (rules.length > 0 && callSearches(args)) {
+  if (rules.length > 0 && resolved.searches) {
     return { allow: false, reason: 'field_denied', detail: '$search' };
   }
   const unread = unreadColumnRead(
@@ -158,6 +158,9 @@ export function decide(
     listOnly,
     resolved.entities,
     grants,
+    resolved.fields,
+    resolved.options,
+    resolved.canonicalQuery,
   );
   if (unread) return unread;
   if (!listOnly && printBlocked(tool, args, fieldEntities, grants, rules)) {
@@ -240,6 +243,9 @@ function unreadColumnRead(
   listOnly: boolean,
   entities: string[],
   grants: Grant[],
+  callFields: { entity: string; name: string }[],
+  options: readonly string[] | undefined,
+  canonicalQuery: string | undefined,
 ): Decision | undefined {
   const ceiling = principal.ceiling;
   if (!ceiling?.enforced || ceiling.fieldsKnown || principal.allowUnknownFields) return undefined;
@@ -251,9 +257,17 @@ function unreadColumnRead(
     if (listOnly && COLUMN_SELECT_TOOLS.has(tool)) return undefined;
     return { allow: false, reason: 'fields_unknown', detail: 'unfiltered' };
   }
-  const selected = explicitSelect(tool, args, business[0] ?? '');
+  const selected =
+    tool === 'priority_execute_odata_query'
+      ? selectedFromCanonical(options, callFields, business[0] ?? '', canonicalQuery)
+      : explicitSelect(tool, args, business[0] ?? '');
   if (!selected) return { allow: false, reason: 'fields_unknown', detail: 'unfiltered' };
   const named = [...selected];
+  for (const field of callFields) {
+    if (!named.some((column) => column.entity === field.entity && column.name === field.name)) {
+      named.push(field);
+    }
+  }
   for (const field of fieldsOnCall(args, business[0] ?? '')) {
     if (!named.some((column) => column.entity === field.entity && column.name === field.name)) {
       named.push(field);
@@ -298,15 +312,9 @@ function fieldsOnCall(args: unknown, fallback: string): { entity: string; name: 
     const value = record[key];
     if (typeof value === 'string' && value.trim()) texts.push(value);
   }
-  if (typeof record.query === 'string') {
-    for (const key of ['$filter', '$orderby', '$apply']) {
-      const found = new RegExp(`(?:^|[?&])\\${key}=([^&]+)`, 'i').exec(record.query);
-      if (found?.[1]) texts.push(safeDecode(found[1]));
-    }
-  }
   const names = new Set<string>();
   for (const text of texts) {
-    const bare = text.replace(/'[^']*'/g, ' ').replace(/"[^"]*"/g, ' ');
+    const bare = stripODataLiterals(text);
     for (const match of bare.toUpperCase().matchAll(/\b[A-Z][A-Z0-9_]{0,40}\b/g)) {
       const name = match[0];
       if (CLAUSE_WORDS.has(name)) continue;
@@ -317,12 +325,24 @@ function fieldsOnCall(args: unknown, fallback: string): { entity: string; name: 
   return [...names].map((name) => ({ entity, name }));
 }
 
-function safeDecode(value: string): string {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
+/** OData literals are single-quoted. `''` is one quote. Double quotes are not literals. */
+function stripODataLiterals(text: string): string {
+  let bare = '';
+  let quoted = false;
+  for (let index = 0; index < text.length; index++) {
+    const ch = text[index] ?? '';
+    if (ch === "'") {
+      if (quoted && text[index + 1] === "'") {
+        index++;
+        continue;
+      }
+      quoted = !quoted;
+      bare += ' ';
+      continue;
+    }
+    bare += quoted ? ' ' : ch;
   }
+  return bare;
 }
 
 function explicitSelect(
@@ -333,12 +353,6 @@ function explicitSelect(
   if (!args || typeof args !== 'object') return null;
   const record = args as Record<string, unknown>;
   if (hasExpand(record)) return null;
-  if (tool === 'priority_execute_odata_query') {
-    return rawSelectOnly(
-      typeof record.query === 'string' ? record.query : '',
-      entityOf(record, fallback),
-    );
-  }
   const raw = record.select ?? record.$select;
   if (raw == null || raw === '') return null;
   const text = Array.isArray(raw)
@@ -362,27 +376,23 @@ function entityOf(record: Record<string, unknown>, fallback: string): string {
 const PLAIN_COLUMN = /^[A-Z][A-Z0-9_]{0,40}$/;
 const RAW_READ_KEYS = new Set(['$select', '$top', '$skip', '$count']);
 
-/** Never-read mode: one $select of plain columns, plus only $top, $skip, and $count. */
-function rawSelectOnly(query: string, entity: string): { entity: string; name: string }[] | null {
-  const body = query.trim().replace(/^\?/, '');
-  if (!body) return null;
-  const pairs = body.split('&');
-  const seen = new Set<string>();
-  let select: string | undefined;
-  for (const pair of pairs) {
-    if (!pair) return null;
-    const eq = pair.indexOf('=');
-    if (eq <= 0) return null;
-    const key = pair.slice(0, eq).trim().toLowerCase();
-    if (seen.has(key) || !RAW_READ_KEYS.has(key)) return null;
-    seen.add(key);
-    const value = safeDecode(pair.slice(eq + 1).trim());
-    if (key === '$select') select = value;
-    else if ((key === '$top' || key === '$skip') && !/^\d+$/.test(value)) return null;
-    else if (key === '$count' && value !== 'true' && value !== 'false') return null;
+/** Never-read mode uses the options prepareRawOData kept, not the raw string. */
+function selectedFromCanonical(
+  options: readonly string[] | undefined,
+  fields: { entity: string; name: string }[],
+  fallback: string,
+  canonicalQuery: string | undefined,
+): { entity: string; name: string }[] | null {
+  if (!options || options.filter((key) => key === '$select').length !== 1) return null;
+  if (options.some((key) => !RAW_READ_KEYS.has(key))) return null;
+  if (canonicalQuery?.includes('*')) return null;
+  if (fields.length === 0) return null;
+  const entity = fallback.toUpperCase();
+  if (!PLAIN_COLUMN.test(entity)) return null;
+  for (const field of fields) {
+    if (!PLAIN_COLUMN.test(field.name) || field.entity.toUpperCase() !== entity) return null;
   }
-  if (select === undefined) return null;
-  return splitColumns(select, entity);
+  return fields.map((field) => ({ entity: field.entity.toUpperCase(), name: field.name }));
 }
 
 function splitColumns(text: string, entity: string): { entity: string; name: string }[] | null {
@@ -395,14 +405,6 @@ function splitColumns(text: string, entity: string): { entity: string; name: str
   }
   if (names.length === 0) return null;
   return names.map((name) => ({ entity, name }));
-}
-
-function callSearches(args: unknown): boolean {
-  if (!args || typeof args !== 'object') return false;
-  const record = args as Record<string, unknown>;
-  const direct = record.search ?? record.$search;
-  if (typeof direct === 'string' && direct.trim()) return true;
-  return typeof record.query === 'string' && /(?:^|[?&;])\$search=/i.test(record.query);
 }
 
 function columnExplicitlyAllowed(grants: Grant[], entity: string, field: string): boolean {

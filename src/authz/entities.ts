@@ -233,6 +233,10 @@ export function entitiesForCall(
   needsArgument: boolean;
   rejected?: string;
   fields: FieldRef[];
+  searches?: boolean;
+  options?: readonly string[];
+  /** Canonical query that would be forwarded. Absent when this call has none. */
+  canonicalQuery?: string;
 } {
   const empty = {
     entities: [] as string[],
@@ -253,6 +257,9 @@ export function entitiesForCall(
       unmapped: false,
       needsArgument: false,
       fields: prepared.fields,
+      searches: prepared.searches,
+      options: prepared.options,
+      canonicalQuery: prepared.query,
     };
   }
   if (name === 'priority_resolve_entity' && !listOnly) {
@@ -323,6 +330,7 @@ export function entitiesForCall(
     unmapped,
     needsArgument: false,
     fields: [...expands.fields, ...clauses.fields],
+    searches: expands.searches,
   };
 }
 
@@ -364,36 +372,45 @@ export function knownFields(form?: string): string[] {
 function readFields(
   paths: string[],
   args: unknown,
-): { names: string[]; fields: FieldRef[]; rejected?: string } {
+): { names: string[]; fields: FieldRef[]; searches: boolean; rejected?: string } {
   const found: string[] = [];
   const fields: FieldRef[] = [];
+  let searches = false;
   for (const path of paths) {
     const read = collectNames(valueAt(args, path));
-    if (read.rejected) return { names: [], fields: [], rejected: read.rejected };
+    if (read.rejected) return { names: [], fields: [], searches: false, rejected: read.rejected };
     found.push(...read.names);
     fields.push(...read.fields);
+    searches = searches || read.searches;
   }
-  return { names: found, fields };
+  return { names: found, fields, searches };
 }
 
-function collectNames(value: unknown): { names: string[]; fields: FieldRef[]; rejected?: string } {
+function collectNames(value: unknown): {
+  names: string[];
+  fields: FieldRef[];
+  searches: boolean;
+  rejected?: string;
+} {
   if (typeof value === 'string' && value.trim()) {
     const described = describeExpand(value);
-    if (!described) return { names: [], fields: [], rejected: 'name' };
-    return { names: described.forms, fields: described.fields };
+    if (!described) return { names: [], fields: [], searches: false, rejected: 'name' };
+    return { names: described.forms, fields: described.fields, searches: described.searches };
   }
   if (Array.isArray(value)) {
     const names: string[] = [];
     const fields: FieldRef[] = [];
+    let searches = false;
     for (const item of value) {
       const read = collectNames(item);
-      if (read.rejected) return { names: [], fields: [], rejected: read.rejected };
+      if (read.rejected) return { names: [], fields: [], searches: false, rejected: read.rejected };
       names.push(...read.names);
       fields.push(...read.fields);
+      searches = searches || read.searches;
     }
-    return { names, fields };
+    return { names, fields, searches };
   }
-  return { names: [], fields: [] };
+  return { names: [], fields: [], searches: false };
 }
 
 function subformKeys(

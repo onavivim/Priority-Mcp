@@ -80,6 +80,10 @@ export interface PreparedOData {
   query?: string;
   forms: string[];
   fields: FieldRef[];
+  /** True when the canonical query contains $search, including inside $expand. */
+  searches: boolean;
+  /** Top-level options in the canonical query, such as `$select`. */
+  options: string[];
 }
 
 export interface RejectedOData {
@@ -157,17 +161,19 @@ export function parseEntityPath(raw: string): { forms: string[]; key?: string } 
 }
 
 /** Expand item, including nested `$expand` / `$select` / `$filter`. Bare names stay valid. */
-export function describeExpand(raw: string): { forms: string[]; fields: FieldRef[] } | null {
-  const decoded = decodeRepeated(raw.trim());
-  if (decoded === null || barePercent(decoded) || nonAsciiOutside(decoded)) return null;
-  if (!decoded.includes('(')) {
-    const path = parseEntityPath(decoded);
-    return path ? { forms: path.forms, fields: [] } : null;
+export function describeExpand(
+  raw: string,
+): { forms: string[]; fields: FieldRef[]; searches: boolean } | null {
+  if (raw !== raw.trim()) return null;
+  if (!raw.includes('(')) {
+    const path = parseEntityPath(raw);
+    return path ? { forms: path.forms, fields: [], searches: false } : null;
   }
   const forms: string[] = [];
   const fields: FieldRef[] = [];
-  if (!parseExpand(decoded, forms, fields)) return null;
-  return { forms, fields };
+  const flags: QueryFlags = { searches: false, options: [] };
+  if (!parseExpand(raw, forms, fields, flags)) return null;
+  return { forms, fields, searches: flags.searches };
 }
 
 const CLAUSE_KEYS = new Set(['FILTER', 'SELECT', 'ORDERBY']);
@@ -233,19 +239,13 @@ export function prepareRawOData(
     } else recordKey = key;
   }
   let parsedQuery = '';
-  if (query?.trim()) {
-    const decoded = decodeRepeated(query.trim().replace(/^\?/, '?'));
-    if (
-      decoded === null ||
-      decoded.includes('#') ||
-      barePercent(decoded) ||
-      nonAsciiOutside(decoded)
-    ) {
-      return { ok: false, detail: 'query' };
-    }
-    const body = decoded.startsWith('?') ? decoded.slice(1) : decoded;
-    const built = parseQuery(body, root, extraForms, fields);
-    if (!built) return { ok: false, detail: 'query' };
+  const flags: QueryFlags = { searches: false, options: [] };
+  if (query !== undefined && query !== '') {
+    if (query !== query.trim() || query.includes('#')) return { ok: false, detail: 'query' };
+    const body = query.startsWith('?') ? query.slice(1) : query;
+    if (body !== body.trim()) return { ok: false, detail: 'query' };
+    const built = parseQuery(body, root, extraForms, fields, flags);
+    if (built === null) return { ok: false, detail: 'query' };
     parsedQuery = built;
     root = forms[0];
   }
@@ -264,7 +264,37 @@ export function prepareRawOData(
     query: parsedQuery ? `?${parsedQuery}` : undefined,
     forms: [...new Set(forms)],
     fields,
+    searches: flags.searches,
+    options: flags.options,
   };
+}
+
+interface QueryFlags {
+  searches: boolean;
+  options: string[];
+}
+
+/** A system option name. Encoded, repeated, or padded keys are rejected. */
+function optionKey(rawKey: string): string | null {
+  if (rawKey !== rawKey.trim() || rawKey.includes('%') || /\s/.test(rawKey)) return null;
+  const decoded = decodeRepeated(rawKey);
+  if (decoded === null || decoded.toLowerCase() !== rawKey.toLowerCase()) return null;
+  return rawKey.toLowerCase();
+}
+
+/** Decode a value. The key is never decoded here. */
+function optionValue(raw: string): string | null {
+  if (raw !== raw.trim()) return null;
+  const decoded = decodeRepeated(raw);
+  if (
+    decoded === null ||
+    decoded.includes('#') ||
+    barePercent(decoded) ||
+    nonAsciiOutside(decoded)
+  ) {
+    return null;
+  }
+  return decoded;
 }
 
 function queryMentionsExpand(query: string, form: string): boolean {
@@ -278,20 +308,32 @@ function parseQuery(
   root: string,
   forms: string[],
   fields: FieldRef[],
+  flags: QueryFlags,
 ): string | null {
   if (!body) return '';
+  if (body !== body.trim()) return null;
   const pairs = splitOutside(body, '&');
   if (!pairs) return null;
   const parts: string[] = [];
   const seen = new Set<string>();
   for (const pair of pairs) {
-    if (!pair) continue;
+    if (!pair) return null;
     const eq = pair.indexOf('=');
     if (eq <= 0) return null;
-    const key = pair.slice(0, eq).trim().toLowerCase();
-    const value = pair.slice(eq + 1).trim();
-    if (!QUERY_KEYS.has(key) || seen.has(key)) return null;
+    const key = optionKey(pair.slice(0, eq));
+    const rawPiece = pair.slice(eq + 1);
+    if (!key || rawPiece !== rawPiece.trim() || !QUERY_KEYS.has(key) || seen.has(key)) return null;
     seen.add(key);
+    flags.options.push(key);
+    if (key === '$search') flags.searches = true;
+    if (key === '$expand') {
+      const clause = parseExpand(rawPiece, forms, fields, flags);
+      if (!clause) return null;
+      parts.push(`$expand=${encodeURIComponent(clause)}`);
+      continue;
+    }
+    const value = optionValue(rawPiece);
+    if (value === null) return null;
     if (key === '$select') {
       const names = parseSelect(value, root, forms, fields);
       if (!names) return null;
@@ -303,10 +345,6 @@ function parseQuery(
       const clause = parseOrderby(value, root, forms, fields);
       if (!clause) return null;
       parts.push(`$orderby=${encodeURIComponent(clause)}`);
-    } else if (key === '$expand') {
-      const clause = parseExpand(value, forms, fields);
-      if (!clause) return null;
-      parts.push(`$expand=${encodeURIComponent(clause)}`);
     } else if (key === '$apply' || key === '$search') {
       if (key === '$apply' && !allowedApply(value)) return null;
       if (!parseExpression(value, root, forms, fields)) return null;
@@ -495,7 +533,12 @@ function tokenize(value: string): string[] {
   return tokens;
 }
 
-function parseExpand(value: string, forms: string[], fields: FieldRef[]): string | null {
+function parseExpand(
+  value: string,
+  forms: string[],
+  fields: FieldRef[],
+  flags: QueryFlags,
+): string | null {
   const items = splitOutside(value, ',');
   if (!items || items.some((item) => !item.trim())) return null;
   const rebuilt: string[] = [];
@@ -519,10 +562,20 @@ function parseExpand(value: string, forms: string[], fields: FieldRef[]): string
     for (const option of options) {
       const eq = option.indexOf('=');
       if (eq <= 0) return null;
-      const key = option.slice(0, eq).trim().toLowerCase();
-      const raw = option.slice(eq + 1).trim();
-      if (seen.has(key)) return null;
+      const key = optionKey(option.slice(0, eq));
+      const rawPiece = option.slice(eq + 1);
+      if (!key || rawPiece !== rawPiece.trim() || !QUERY_KEYS.has(key) || seen.has(key))
+        return null;
       seen.add(key);
+      if (key === '$search') flags.searches = true;
+      if (key === '$expand') {
+        const nested = parseExpand(rawPiece, forms, fields, flags);
+        if (!nested) return null;
+        builtOptions.push(`$expand=${nested}`);
+        continue;
+      }
+      const raw = optionValue(rawPiece);
+      if (raw === null) return null;
       if (key === '$select') {
         const names = parseSelect(raw, name, forms, fields);
         if (!names) return null;
@@ -534,10 +587,6 @@ function parseExpand(value: string, forms: string[], fields: FieldRef[]): string
         const clause = parseOrderby(raw, name, forms, fields);
         if (!clause) return null;
         builtOptions.push(`$orderby=${clause}`);
-      } else if (key === '$expand') {
-        const nested = parseExpand(raw, forms, fields);
-        if (!nested) return null;
-        builtOptions.push(`$expand=${nested}`);
       } else if (key === '$top' || key === '$skip') {
         if (!/^\d+$/.test(raw)) return null;
         builtOptions.push(`${key}=${raw}`);
