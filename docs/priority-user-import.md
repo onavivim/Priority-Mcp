@@ -36,15 +36,15 @@ These stay outside the ceiling. The safe behaviour is deny, not a guess.
 
 ## Manual permissions
 
-Some licenses do not expose `FORMPRIV` (404) or the other privilege forms (400). The sync then has users and the API form list, but no per-person screen list, so every screen stays denied. The home page switch **מצב הרשאות ידני - הרשאות המסכים לא יובאו מפריוריטי** replaces that missing list with grants an admin sets here. It is off by default. Turning it on or off is written to the audit log with the admin username and the time.
+Some licenses do not expose `FORMPRIV` (404) or the other privilege forms (400). The sync then has users and the API form list, but no per-person screen list, so every screen stays denied. The home page switch **מצב הרשאות ידני - הרשאות המסכים לא יובאו מפריוריטי** replaces that missing list with grants an admin sets here. It is off by default. Turning it on or off is written to the audit log with the admin username, the time, and the previous and new value.
 
-While it is on, for a linked person with no imported screen list:
+While it is on, for a linked person with no imported screen list, effective access is the template grants plus that person's own grants, minus every hide. A hide always wins, including a hide on the template when the person is also allowed that column. Anything not granted stays closed.
 
-1. Open the person and turn on only the screens they need, and each subform separately. `ORDERS` does not include `ORDERITEMS_SUBFORM`. Or build a template (תבנית) with those screens and hides and apply it to several people. Editing the template updates everyone who has it. A hide on the template stays even if the person is also allowed that column.
+1. On the person page each screen starts closed. Open the name to see its subforms and the columns that can be hidden, then turn on only the screens they need, and each subform separately. `ORDERS` does not include `ORDERITEMS_SUBFORM`. Or build a template (תבנית) with those screens and hides and apply it to several people from **החלה על כמה אנשים**. Creating, editing, deleting, and assigning a template are audited. Editing the template updates everyone who has it.
 2. A screen the API user cannot read stays locked. Priority still enforces the API user's own access.
-3. Columns on a granted screen are returned unless you hide them on the person page. A hidden column is removed from results and cannot be selected.
-4. `PRIORITY_READ_ONLY` still denies every write. An unlinked person is still denied.
-5. Denials (a screen that was not granted, a write, a hidden column) are appended to the audit log and shown under **יומן**.
+3. Columns on a granted screen are returned unless you hide them on the person page or on the template. A hidden column is removed from results and cannot be selected. On the customer card the picker includes יתרת לקוח (`CUSTBALANCE`), מסגרת אשראי (`MAX_CREDIT`), and מחיר (`PRICE`).
+4. `PRIORITY_READ_ONLY` still denies every write. An unlinked person is still denied. The personal `pmcp_` key is issued from **מפתח אישי** on the person's page, shown once, revocable, and the page shows when it was last used.
+5. Denials (a screen that was not granted, a write, a hidden column) are appended to the audit log and shown under **יומן**. **רק חסימות** keeps the denied rows. Filter by person and date. The row names who, when, the tool, the screen or column, and the reason in Hebrew.
 
 Encoded query keys, duplicate options, `$search` against a hidden column, and `$apply` that names a hidden column stay denied.
 

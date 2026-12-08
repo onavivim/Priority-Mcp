@@ -604,7 +604,7 @@ function applyTemplateForm(
 
 function screenSection(csrf: string, path: string, user: UserRecord, access: PersonAccess): string {
   const manualNote = access.manualPermissions
-    ? 'מצב ידני: אפשר לסמן מסך שה-API עצמו יכול לקרוא, ותת-מסך בנפרד. סימון מסך לא פותח את תת-המסכים שלו.'
+    ? 'כל מסך מתחיל סגור. לחצו על השם כדי לראות את התת-מסכים ואת העמודות. סימון מסך לא פותח את התת-מסכים.'
     : 'אפשר לסמן רק מסך שכבר פתוח לאדם הזה בפריוריטי. מסך נעול נשאר סגור גם אם מנסים לאפשר אותו.';
   if (!user.ceilingEnforced) {
     return `<section class="card"><h2>מסכים</h2>
@@ -629,22 +629,33 @@ function screenForms(csrf: string, path: string, screens: ScreenToggle[]): strin
   return screens
     .map((screen) => {
       const locked = screen.locked ? ' disabled' : '';
-      const children = screen.children?.length
-        ? `<div class="stack">${screenForms(csrf, path, screen.children)}</div>`
-        : '';
-      const columns = screen.columns?.length ? fieldForms(csrf, path, screen.columns) : '';
-      return `<div class="stack"><form method="post" action="${esc(path)}/screens" class="choice">${csrfField(csrf)}
+      const toggle = `<form method="post" action="${esc(path)}/screens" class="choice">${csrfField(csrf)}
         <input type="hidden" name="form" value="${esc(screen.form)}">
         <input type="hidden" name="allowed" value="${screen.allowed ? '0' : '1'}">
         <span><strong>${esc(screen.label)}</strong><small>${esc(screen.note)}</small></span>
         <button class="secondary" type="submit"${locked}>${screen.allowed ? 'פתוח' : 'סגור'}</button>
-      </form>${children}${columns}</div>`;
+      </form>`;
+      const children = screen.children?.length
+        ? `<div class="stack">${screenForms(csrf, path, screen.children)}</div>`
+        : '';
+      const columns = screen.columns?.length
+        ? fieldForms(
+            csrf,
+            path,
+            screen.columns,
+            'לחצו כדי להסתיר. עמודה מוסתרת לא תופיע אצל העובד, גם אם המסך פתוח.',
+          )
+        : '';
+      if (!children && !columns) return `<div class="stack">${toggle}</div>`;
+      const summary = children && columns ? 'תת-מסכים ועמודות' : children ? 'תת-מסכים' : 'עמודות';
+      return `<div class="stack screen">${toggle}<details><summary>${summary}</summary>${children}${columns}</details></div>`;
     })
     .join('');
 }
 
-function fieldForms(csrf: string, path: string, fields: FieldToggle[]): string {
-  return `<h3>עמודות</h3><p class="muted">עמודה שפריוריטי מסתיר אי אפשר להציג כאן.</p>${fields
+function fieldForms(csrf: string, path: string, fields: FieldToggle[], hint?: string): string {
+  const line = hint ?? 'עמודה שפריוריטי מסתיר אי אפשר להציג כאן.';
+  return `<h3>עמודות</h3><p class="muted">${line}</p>${fields
     .map((field) => {
       const locked = field.locked ? ' disabled' : '';
       return `<form method="post" action="${esc(path)}/fields" class="choice">${csrfField(csrf)}
@@ -924,8 +935,15 @@ const AUDIT_ACTIONS: Record<string, string> = {
   priority_update_record: 'שינוי רשומה',
   screen_set: 'שונה מסך',
   field_set: 'שונתה עמודה',
+  template_screen: 'שונה מסך בתבנית',
+  template_field: 'שונתה עמודה בתבנית',
+  template_assigned: 'הוחלה תבנית על אנשים',
+  template_deleted: 'נמחקה תבנית',
+  unknown_fields_policy: 'עמודות שלא נקראו',
+  stale_fields_cleared: 'נוקתה רשימת עמודות ישנה',
   access_copied: 'הועתקו הגדרות',
   ceiling_opened: 'נפתחו מסכים לפי פריוריטי',
+  priority_user_linked: 'קושר אדם לפריוריטי',
   help_auth: 'מפתח שנדחה',
 };
 
@@ -933,6 +951,7 @@ const AUDIT_REASONS: Record<string, string> = {
   allow: 'הותר',
   admin: 'שונה כאן',
   login_succeeded: 'נכנס',
+  login_failed: 'הכניסה לא הצליחה',
   invalid_token: 'המפתח לא התקבל',
   field_denied: 'עמודה חסומה',
   tool_denied: 'הפעולה חסומה',
@@ -941,11 +960,43 @@ const AUDIT_REASONS: Record<string, string> = {
   entity_denied: 'המסך לא מותר',
   priority_ceiling: 'חסום לפי פריוריטי',
   priority_unsynced: 'אין תמונת הרשאות עדכנית',
-  api_form_disabled: 'המסך לא פתוח ל-API',
-  api_forms_unknown: 'רשימת מסכי ה-API לא נקראה',
+  api_form_disabled: 'המסך לא זמין בחיבור לפריוריטי',
+  api_forms_unknown: 'רשימת המסכים מפריוריטי לא נקראה',
   read_only: 'השרת במצב קריאה בלבד',
   user_disabled: 'האדם כבוי',
+  fields_unknown: 'העמודות לא ידועות',
+  priority_unlinked: 'האדם לא מקושר לפריוריטי',
+  query_rejected: 'השאילתה לא נבדקה',
+  rate_limited: 'יותר מדי בקשות',
+  print_blocked: 'ההדפסה חסומה',
+  entity_required: 'הקריאה לא ציינה מסך מותר',
+  entity_unmapped: 'הפעולה לא משויכת למסך',
 };
+
+const AUDIT_DETAILS: Record<string, string> = {
+  write: 'שינוי',
+  update: 'שינוי',
+  create: 'יצירה',
+  delete: 'מחיקה',
+  irreversible: 'פעולה שאי אפשר לבטל',
+  read: 'צפייה',
+  unfiltered: 'בלי בחירת עמודות',
+  $search: 'חיפוש חופשי',
+};
+
+function auditDetail(detail: string): string {
+  const raw = detail.trim();
+  if (!raw) return '';
+  if (AUDIT_DETAILS[raw]) return AUDIT_DETAILS[raw];
+  if (raw.includes('.')) return heFieldChoice(raw);
+  if (/^[A-Z][A-Z0-9_]*$/.test(raw)) {
+    const form = heFormChoice(raw);
+    if (form !== raw) return form;
+    const field = heFieldChoice(raw);
+    if (field !== raw) return field;
+  }
+  return raw;
+}
 
 function auditWhat(name: string): string {
   return AUDIT_ACTIONS[name] ?? name;
@@ -969,12 +1020,11 @@ function auditTable(rows: AuditRecord[]): string {
           : row.priorityLogin && row.priorityLogin !== row.username
             ? `${text(row.username)} <span class="muted code">${esc(row.priorityLogin)}</span>`
             : text(row.username);
-      const code = label === row.name ? '' : `<div class="code">${esc(row.name)}</div>`;
       return `<tr>
         <td data-label="מתי">${esc(formatWhen(row.at))}</td>
         <td data-label="מי">${who}</td>
-        <td data-label="מה קרה"><strong>${esc(label)}</strong>${code}</td>
-        <td data-label="תוצאה">${esc(auditResult(row.decision, row.reason))}${row.detail ? `<div class="muted code">${esc(row.detail)}</div>` : ''}</td>
+        <td data-label="מה קרה"><strong>${esc(label)}</strong></td>
+        <td data-label="תוצאה">${esc(auditResult(row.decision, row.reason))}${row.detail ? `<div class="muted">${esc(auditDetail(row.detail))}</div>` : ''}</td>
       </tr>`;
     })
     .join('');

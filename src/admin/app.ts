@@ -997,7 +997,7 @@ function personAccess(
     const note = !user.ceilingEnforced
       ? 'לא מקושר לפריוריטי'
       : manual && !locked
-        ? 'מצב ידני: נפתח רק בסימון. תת-מסך לא נפתח עם המסך.'
+        ? 'סגור עד שתפתחו אותו כאן. תת-מסך נפתח בנפרד.'
         : !user.formsKnown
           ? 'פריוריטי לא שיתף אילו מסכים פתוחים'
           : !cap

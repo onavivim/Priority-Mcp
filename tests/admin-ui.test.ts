@@ -157,7 +157,7 @@ describe('admin UI', () => {
     expect(againHtml).toContain('pmcp_');
 
     const audit = await app.request(`${origin}/audit`, { headers: { cookie: session } });
-    expect(await audit.text()).toContain('token_issued');
+    expect(await audit.text()).toContain('הונפק מפתח');
 
     const tokenId = store.listTokens(store.userByUsername('ada')?.id ?? '')[0]?.id ?? '';
     const revoked = await app.request(`${origin}/tokens/${tokenId}/revoke`, {

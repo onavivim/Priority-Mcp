@@ -1262,6 +1262,10 @@ describe('schema migration', () => {
     const user = db.userByUsername('ada');
     expect(user?.ceilingEnforced).toBe(false);
     expect(user?.syncStatus).toBe('legacy');
+    expect(db.manualPermissions()).toBe(false);
+    const policy = db.db.prepare('PRAGMA table_info(mcp_policy)').all() as Array<{ name?: string }>;
+    expect(policy.some((column) => column.name === 'manual_permissions')).toBe(true);
+    expect(policy.some((column) => column.name === 'allow_unknown_fields')).toBe(true);
     const principal = db.authenticateToken(raw);
     expect(principal?.username).toBe('ada');
     expect(principal?.strictUnlinked).toBe(true);
@@ -2431,5 +2435,174 @@ describe('manual permissions', () => {
     expect(decide(must(db.principalById(id)), 'priority_query', { form: 'CUSTOMERS' }).reason).toBe(
       'entity_denied',
     );
+  });
+
+  it('shows a closed screen list, applies one template to two people, and lists blocked calls in Hebrew', async () => {
+    const { db, id } = linked();
+    db.importPriorityUser({
+      login: 'noa',
+      priorityUserId: '2',
+      displayName: 'נועה',
+      inactive: false,
+      syncStatus: 'partial',
+      syncDetail: '',
+      formsKnown: false,
+      fieldsKnown: false,
+      forms: [],
+      fields: [],
+    });
+    const other = must(db.userByUsername('noa')).id;
+    db.grant({
+      subjectType: 'user',
+      subjectId: other,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    const password = 'Manual-admin-pass-1';
+    db.upsertAdmin('admin', await hashPassword(password));
+    const app = createAdminApp(db, { secureCookie: false, readOnly: true });
+    const origin = 'http://127.0.0.1:8787';
+    const login = await app.request(`${origin}/login`);
+    const loginHtml = await login.text();
+    const loginCsrf = loginHtml.match(/name="csrf" value="([^"]+)"/)?.[1] ?? '';
+    const loginCookie =
+      login.headers
+        .getSetCookie()
+        .find((value) => value.startsWith('priority_admin_login_csrf='))
+        ?.split(';')[0] ?? '';
+    const signed = await app.request(`${origin}/login`, {
+      method: 'POST',
+      headers: { origin, cookie: loginCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ csrf: loginCsrf, username: 'admin', password }),
+    });
+    const session =
+      signed.headers
+        .getSetCookie()
+        .find((value) => value.startsWith('priority_admin_session='))
+        ?.split(';')[0] ?? '';
+    const home = await app.request(`${origin}/`, { headers: { cookie: session } });
+    const homeHtml = await home.text();
+    const csrf = homeHtml.match(/name="csrf" value="([^"]+)"/)?.[1] ?? '';
+    const post = (path: string, fields: Record<string, string> | URLSearchParams) =>
+      app.request(`${origin}${path}`, {
+        method: 'POST',
+        headers: { origin, cookie: session, 'content-type': 'application/x-www-form-urlencoded' },
+        body: fields instanceof URLSearchParams ? fields : new URLSearchParams({ csrf, ...fields }),
+      });
+    expect(
+      (await post('/settings/manual-permissions', { enabled: '1', confirm: 'yes' })).status,
+    ).toBe(303);
+
+    const person = await app.request(`${origin}/users/${id}`, { headers: { cookie: session } });
+    const personHtml = await person.text();
+    expect(personHtml).toContain('lang="he"');
+    expect(personHtml).toContain('dir="rtl"');
+    expect(personHtml).toContain('מפתח אישי');
+    expect(personHtml).toContain('כל מסך מתחיל סגור');
+    const customers = personHtml.slice(personHtml.indexOf('לקוחות (CUSTOMERS)'));
+    expect(customers.startsWith('לקוחות (CUSTOMERS)')).toBe(true);
+    const group = customers.slice(0, customers.indexOf('פריטים (LOGPART)'));
+    expect(group).toContain('<details><summary>תת-מסכים ועמודות</summary>');
+    expect(group).not.toContain('<details open');
+    expect(group).toContain('אנשי קשר');
+    expect(group).toContain('יתרת לקוח');
+    expect(group).toContain('מסגרת אשראי');
+    expect(group).toContain('>סגור<');
+    expect(personHtml).not.toContain('API');
+
+    const created = await post('/roles', { name: 'מכירות', description: 'בלי מחירים' });
+    expect(created.status).toBe(303);
+    const rolePath = created.headers.get('location')?.replace(/\?.*$/, '') ?? '';
+    expect(rolePath.startsWith('/roles/')).toBe(true);
+    expect((await post(`${rolePath}/screens`, { form: 'CUSTOMERS', allowed: '1' })).status).toBe(
+      303,
+    );
+    expect(
+      (await post(`${rolePath}/screens`, { form: 'CUSTPERSONNEL_SUBFORM', allowed: '1' })).status,
+    ).toBe(303);
+    expect(
+      (await post(`${rolePath}/fields`, { form: 'CUSTOMERS', field: 'PHONE', hidden: '1' })).status,
+    ).toBe(303);
+    const assign = new URLSearchParams();
+    assign.set('csrf', csrf);
+    assign.append('userId', id);
+    assign.append('userId', other);
+    expect((await post(`${rolePath}/assign`, assign)).status).toBe(303);
+    for (const personId of [id, other]) {
+      const who = must(db.principalById(personId));
+      expect(decide(who, 'priority_query', { form: 'CUSTOMERS' }).allow).toBe(true);
+      expect(decide(who, 'priority_query', { form: 'AINVOICES' }).reason).toBe('entity_denied');
+      expect(decide(who, 'priority_query', { form: 'CUSTOMERS', select: 'PHONE' }).reason).toBe(
+        'field_denied',
+      );
+    }
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'field',
+      value: 'CUSTOMERS.PHONE',
+    });
+    expect(
+      decide(must(db.principalById(id)), 'priority_query', {
+        form: 'CUSTOMERS',
+        select: 'PHONE',
+      }).reason,
+    ).toBe('field_denied');
+
+    const issued = await post(`/users/${id}/tokens`, { label: 'מפתח גישה' });
+    const issuedHtml = await issued.text();
+    expect(issuedHtml).toContain('העתיקו את המפתח עכשיו');
+    expect(issuedHtml).toContain('pmcp_');
+    expect(issuedHtml).toContain('עדיין לא השתמשו');
+    const token = issuedHtml.match(/id="issued-token">([^<]+)</)?.[1] ?? '';
+    expect(db.authenticateToken(token)?.username).toBe('ada');
+    const used = await app.request(`${origin}/users/${id}`, { headers: { cookie: session } });
+    const usedHtml = await used.text();
+    expect(usedHtml).not.toContain('id="issued-token"');
+    expect(usedHtml).toContain('שימוש אחרון');
+    expect(usedHtml).not.toContain('עדיין לא השתמשו');
+
+    expect(
+      beginToolCall(
+        { store: db, userId: id, transport: 'http', readOnly: true },
+        'priority_query',
+        {
+          form: 'AINVOICES',
+        },
+      ).continue,
+    ).toBe(false);
+    expect(
+      beginToolCall(
+        { store: db, userId: id, transport: 'http', readOnly: true },
+        'priority_update_record',
+        { form: 'CUSTOMERS', CUSTNAME: 'c1' },
+      ).continue,
+    ).toBe(false);
+    const day = new Date().toISOString().slice(0, 10);
+    const log = await app.request(`${origin}/audit?decision=deny&username=ada&day=${day}`, {
+      headers: { cookie: session },
+    });
+    const logHtml = await log.text();
+    expect(logHtml).toContain('שאילתה');
+    expect(logHtml).toContain('המסך לא מותר');
+    expect(logHtml).toContain('חשבוניות (AINVOICES)');
+    expect(logHtml).toContain('שינוי רשומה');
+    expect(logHtml).toContain('השרת במצב קריאה בלבד');
+    expect(logHtml).toContain('>שינוי<');
+    const otherDay = await app.request(
+      `${origin}/audit?decision=deny&username=ada&day=2000-01-01`,
+      {
+        headers: { cookie: session },
+      },
+    );
+    expect(await otherDay.text()).toContain('אין כאן פעילות עדיין');
+    const templates = await app.request(`${origin}/audit?name=template_assigned`, {
+      headers: { cookie: session },
+    });
+    const templateHtml = await templates.text();
+    expect(templateHtml).toContain('הוחלה תבנית על אנשים');
+    expect(templateHtml).not.toContain('>template_assigned<');
   });
 });
