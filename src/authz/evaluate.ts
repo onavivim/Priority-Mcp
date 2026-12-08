@@ -47,6 +47,20 @@ export function effectiveGrants(principal: Principal): Grant[] {
   return [...map.values()];
 }
 
+/** Column hides from every template and from the person. An allow does not cancel a hide. */
+export function fieldDenyGrants(principal: Principal): Grant[] {
+  const seen = new Set<string>();
+  const out: Grant[] = [];
+  for (const grant of [...principal.roleGrants, ...principal.userGrants]) {
+    if (grant.effect !== 'deny' || grant.scope !== 'field') continue;
+    const value = normalizeFieldGrant(grant.value);
+    if (seen.has(value)) continue;
+    seen.add(value);
+    out.push({ effect: 'deny', scope: 'field', value });
+  }
+  return out;
+}
+
 export function decide(
   principal: Principal,
   tool: string,
@@ -141,6 +155,7 @@ export function decide(
   const fieldEntities = resolved.entities.filter((form) => form !== '*');
   const rules = [
     ...fieldRulesFromGrants(grants),
+    ...fieldRulesFromGrants(fieldDenyGrants(principal)),
     ...ceilingFieldRules(principal.ceiling, meta.operation !== 'read'),
   ];
   for (const field of resolved.fields) {

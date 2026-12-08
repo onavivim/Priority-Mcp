@@ -2,7 +2,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { CATALOG_TOOLS } from './catalog.js';
 import { ceilingFieldRules } from './ceiling.js';
 import { entitiesForCall } from './entities.js';
-import { effectiveGrants, entityVisible } from './evaluate.js';
+import { effectiveGrants, entityVisible, fieldDenyGrants } from './evaluate.js';
 import { type FieldRule, fieldHidden, fieldRulesFromGrants } from './fields.js';
 import { outputKeyHidden } from './output-fields.js';
 import type { Principal } from './types.js';
@@ -34,6 +34,7 @@ export function redactSecrets(text: string): string {
 function rulesFor(principal: Principal): FieldRule[] {
   return [
     ...fieldRulesFromGrants(effectiveGrants(principal)),
+    ...fieldRulesFromGrants(fieldDenyGrants(principal)),
     ...ceilingFieldRules(principal.ceiling, false),
   ];
 }

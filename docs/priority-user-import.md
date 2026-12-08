@@ -40,7 +40,7 @@ Some licenses do not expose `FORMPRIV` (404) or the other privilege forms (400).
 
 While it is on, for a linked person with no imported screen list:
 
-1. Open the person and turn on only the screens they need, and each subform separately. `ORDERS` does not include `ORDERITEMS_SUBFORM`.
+1. Open the person and turn on only the screens they need, and each subform separately. `ORDERS` does not include `ORDERITEMS_SUBFORM`. Or build a template (תבנית) with those screens and hides and apply it to several people. Editing the template updates everyone who has it. A hide on the template stays even if the person is also allowed that column.
 2. A screen the API user cannot read stays locked. Priority still enforces the API user's own access.
 3. Columns on a granted screen are returned unless you hide them on the person page. A hidden column is removed from results and cannot be selected.
 4. `PRIORITY_READ_ONLY` still denies every write. An unlinked person is still denied.

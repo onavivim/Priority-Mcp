@@ -1219,9 +1219,13 @@ export class AuthzStore {
     name?: string;
     decision?: string;
     before?: number;
+    from?: number;
+    until?: number;
     limit?: number;
   }): AuditRecord[] {
     const limit = Math.min(200, Math.max(1, filter.limit ?? 50));
+    const from = filter.from ?? 0;
+    const until = filter.until ?? 0;
     return (
       this.db
         .prepare(
@@ -1229,6 +1233,8 @@ export class AuthzStore {
            WHERE (? = '' OR username = ?)
              AND (? = '' OR name = ?)
              AND (? = '' OR decision = ?)
+             AND (? = 0 OR at >= ?)
+             AND (? = 0 OR at < ?)
              AND (? IS NULL OR id < ?)
            ORDER BY id DESC
            LIMIT ?`,
@@ -1240,6 +1246,10 @@ export class AuthzStore {
           filter.name ?? '',
           filter.decision ?? '',
           filter.decision ?? '',
+          from,
+          from,
+          until,
+          until,
           filter.before ?? null,
           filter.before ?? null,
           limit,
@@ -1963,6 +1973,63 @@ export class AuthzStore {
         },
       ]),
     );
+  }
+
+  setRoleScreen(roleId: string, form: string, allowed: boolean) {
+    if (!this.roleById(roleId)) throw new AuthzError(404, 'Role not found.');
+    const value = form.trim().toUpperCase();
+    if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(value)) {
+      throw new AuthzError(400, 'שם המסך לא תקין.');
+    }
+    this.removeSubjectGrant('role', roleId, 'allow', 'entity', value);
+    if (allowed) {
+      this.grant({
+        subjectType: 'role',
+        subjectId: roleId,
+        effect: 'allow',
+        scope: 'entity',
+        value,
+      });
+    }
+  }
+
+  setRoleField(roleId: string, form: string, field: string, hidden: boolean) {
+    if (!this.roleById(roleId)) throw new AuthzError(404, 'Role not found.');
+    const value = `${form.trim().toUpperCase()}.${field.trim().toUpperCase()}`;
+    this.removeSubjectGrant('role', roleId, 'deny', 'field', value);
+    if (hidden) {
+      this.grant({
+        subjectType: 'role',
+        subjectId: roleId,
+        effect: 'deny',
+        scope: 'field',
+        value,
+      });
+    }
+  }
+
+  deleteRole(roleId: string) {
+    if (!this.roleById(roleId)) throw new AuthzError(404, 'Role not found.');
+    this.db.prepare('DELETE FROM user_roles WHERE role_id=?').run(roleId);
+    this.db
+      .prepare("DELETE FROM permissions WHERE subject_type='role' AND subject_id=?")
+      .run(roleId);
+    this.db.prepare('DELETE FROM roles WHERE id=?').run(roleId);
+  }
+
+  private removeSubjectGrant(
+    subjectType: 'role' | 'user',
+    subjectId: string,
+    effect: 'allow' | 'deny',
+    scope: Grant['scope'],
+    value: string,
+  ) {
+    this.db
+      .prepare(
+        `DELETE FROM permissions
+         WHERE subject_type=? AND subject_id=? AND effect=? AND scope=? AND value=?`,
+      )
+      .run(subjectType, subjectId, effect, scope, value);
   }
 
   setScreen(userId: string, form: string, allowed: boolean) {

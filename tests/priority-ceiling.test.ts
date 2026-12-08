@@ -2363,4 +2363,73 @@ describe('manual permissions', () => {
     const log = await app.request(`${origin}/audit`, { headers: { cookie: session } });
     expect(await log.text()).toContain('מצב הרשאות ידני');
   });
+
+  it('keeps a template hide even when the person is allowed that column, and updates everyone', () => {
+    const { db, id } = linked();
+    db.importPriorityUser({
+      login: 'noa',
+      priorityUserId: '2',
+      displayName: 'נועה',
+      inactive: false,
+      syncStatus: 'partial',
+      syncDetail: '',
+      formsKnown: false,
+      fieldsKnown: false,
+      forms: [],
+      fields: [],
+    });
+    const other = must(db.userByUsername('noa')).id;
+    db.grant({
+      subjectType: 'user',
+      subjectId: other,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    const role = db.createRole('מכירות', 'מסכים לדוגמה');
+    db.setRoleScreen(role.id, 'CUSTOMERS', true);
+    db.setRoleScreen(role.id, 'CUSTPERSONNEL_SUBFORM', true);
+    db.setRoleField(role.id, 'CUSTOMERS', 'PHONE', true);
+    db.setUserRole(id, role.id, true);
+    db.setUserRole(other, role.id, true);
+    db.setManualPermissions(true);
+    for (const person of [id, other]) {
+      const who = must(db.principalById(person));
+      expect(decide(who, 'priority_query', { form: 'CUSTOMERS' }).allow).toBe(true);
+      expect(decide(who, 'priority_query', { form: 'CUSTOMERS', select: 'PHONE' }).reason).toBe(
+        'field_denied',
+      );
+    }
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'field',
+      value: 'CUSTOMERS.PHONE',
+    });
+    expect(
+      decide(must(db.principalById(id)), 'priority_query', {
+        form: 'CUSTOMERS',
+        select: 'PHONE',
+      }).reason,
+    ).toBe('field_denied');
+    db.setRoleScreen(role.id, 'CUSTOMERS', false);
+    expect(decide(must(db.principalById(id)), 'priority_query', { form: 'CUSTOMERS' }).reason).toBe(
+      'entity_denied',
+    );
+    expect(
+      decide(must(db.principalById(other)), 'priority_query', { form: 'CUSTOMERS' }).reason,
+    ).toBe('entity_denied');
+    db.setRoleScreen(role.id, 'CUSTOMERS', true);
+    expect(
+      decide(must(db.principalById(id)), 'priority_execute_odata_query', {
+        entity: 'CUSTOMERS',
+        query: '?$expand=CUSTPERSONNEL_SUBFORM',
+      }).allow,
+    ).toBe(true);
+    db.deleteRole(role.id);
+    expect(decide(must(db.principalById(id)), 'priority_query', { form: 'CUSTOMERS' }).reason).toBe(
+      'entity_denied',
+    );
+  });
 });

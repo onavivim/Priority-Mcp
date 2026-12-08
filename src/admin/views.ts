@@ -42,6 +42,8 @@ export interface ScreenToggle {
   allowed: boolean;
   locked: boolean;
   note: string;
+  children?: ScreenToggle[];
+  columns?: FieldToggle[];
 }
 
 export interface FieldToggle {
@@ -307,7 +309,7 @@ export function userPage(
     ${person.replacedRoleRule ? '<p class="ok">החריג האישי מחליף את כלל התבנית בפריט הזה.</p>' : ''}
     ${linkForm(session.csrf, path, user, person.pending)}
     ${screens}
-    <section class="card"><h2>מפתח חיבור</h2>
+    <section class="card"><h2>מפתח אישי</h2>
       ${
         user.ceilingEnforced
           ? `<p class="muted">לוחצים פעם אחת, מעתיקים, ומדביקים אצל העובד. המפתח לא יוצג שוב. אין כאן סיסמה של פריוריטי.</p>
@@ -374,7 +376,7 @@ export function rolesPage(
   return shell(
     'תבניות',
     `<h1>תבניות</h1>
-    <p class="lede">תבנית היא תפקיד, למשל מחסן או הנהלת חשבונות. בוחרים אותה לאדם, והמסכים עדיין לא ייפתחו מעבר למה שפריוריטי מרשה לו.</p>
+    <p class="lede">תבנית היא חבילה של מסכים, תת-מסכים והסתרות. משייכים אותה לכמה אנשים. שינוי בתבנית מתעדכן אצל כולם. הסתרת עמודה תמיד גוברת.</p>
     ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}
     <section class="card"><h2>תבנית חדשה</h2>
       <form method="post" action="/roles">${csrfField(session.csrf)}
@@ -406,6 +408,8 @@ export function rolePage(
   flash?: string,
   error?: string,
   confirm?: ConfirmRequest,
+  tree: ScreenToggle[] = [],
+  people: { id: string; label: string; assigned: boolean }[] = [],
 ) {
   const path = `/roles/${role.id}`;
   return shell(
@@ -416,6 +420,13 @@ export function rolePage(
     ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}
     ${grantConfirm(session.csrf, path, permissions, confirm)}
     ${roleSummary(permissions)}
+    ${tree.length ? `<section class="card"><h2>מסכים ועמודות בתבנית</h2><p class="muted">פתיחת מסך לא פותחת את התת-מסכים. הסתרת עמודה חלה על כל מי שהתבנית משויכת אליו, גם אם לאדם יש חריג שמרשה את העמודה.</p>${screenForms(session.csrf, path, tree)}</section>` : ''}
+    ${people.length ? applyTemplateForm(session.csrf, path, people) : ''}
+    <form method="post" action="${esc(path)}/delete" class="card">${csrfField(session.csrf)}
+      <h2>מחיקת התבנית</h2>
+      <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>למחוק את ${text(role.name)}</strong><small>השיוך יוסר מכל האנשים. ההסתרות והמסכים של התבנית לא יישארו.</small></span></label>
+      <p class="actions"><button class="warn" type="submit">מחיקה</button></p>
+    </form>
     ${starterBlock(session.csrf, path, permissions.length === 0)}
     <details class="card"><summary>אפשרויות נוספות</summary>
       ${advancedGrant(session.csrf, `${path}/permissions`, path, picker)}
@@ -430,15 +441,17 @@ export function rolePage(
 export function auditPage(
   session: { username: string; csrf: string },
   rows: AuditRecord[],
-  filter: { username: string; name: string; decision: string },
+  filter: { username: string; name: string; decision: string; day: string },
   flash?: string,
 ) {
   return shell(
     'יומן',
-    `<h1>יומן</h1>
-    <p class="lede">מי עשה מה, ואם זה הותר. השורות רק מתווספות. סיסמאות ומפתחות לא נשמרים כאן.</p>
+    `    <h1>יומן</h1>
+    <p class="lede">מי ניסה מה, ומתי. חסימה של חשבונית או של שינוי מופיעה כאן. השורות רק מתווספות.</p>
+    <p class="actions"><a class="btn secondary" href="/audit?decision=deny">רק חסימות</a></p>
     <form method="get" action="/audit" class="row">
       <p><label class="field" for="filter-user">אדם</label><input id="filter-user" name="username" value="${esc(filter.username)}"></p>
+      <p><label class="field" for="filter-day">תאריך</label><input id="filter-day" name="day" type="date" value="${esc(filter.day)}"></p>
       <p><label class="field" for="filter-name">פעולה</label><input id="filter-name" name="name" value="${esc(filter.name)}" class="ltr" placeholder="השאירו ריק להכל"></p>
       <p><label class="field" for="filter-decision">תוצאה</label><select id="filter-decision" name="decision">
         <option value="">הכל</option>
@@ -570,6 +583,25 @@ function linkForm(
   </section>`;
 }
 
+function applyTemplateForm(
+  csrf: string,
+  path: string,
+  people: { id: string; label: string; assigned: boolean }[],
+): string {
+  const boxes = people
+    .map(
+      (person) =>
+        `<label class="choice"><input type="checkbox" name="userId" value="${esc(person.id)}" ${person.assigned ? 'checked' : ''}><span><strong>${text(person.label)}</strong><small>${person.assigned ? 'התבנית כבר משויכת' : 'עדיין בלי התבנית'}</small></span></label>`,
+    )
+    .join('');
+  return `<form method="post" action="${esc(path)}/assign" class="card">${csrfField(csrf)}
+    <h2>החלה על כמה אנשים</h2>
+    <p class="muted">סימון משייך את התבנית. ביטול הסימון מסיר אותה. שינוי בתבנית אחר כך מתעדכן אצל כולם.</p>
+    ${boxes}
+    <p class="actions"><button type="submit">שמירת השיוך</button></p>
+  </form>`;
+}
+
 function screenSection(csrf: string, path: string, user: UserRecord, access: PersonAccess): string {
   const manualNote = access.manualPermissions
     ? 'מצב ידני: אפשר לסמן מסך שה-API עצמו יכול לקרוא, ותת-מסך בנפרד. סימון מסך לא פותח את תת-המסכים שלו.'
@@ -585,10 +617,11 @@ function screenSection(csrf: string, path: string, user: UserRecord, access: Per
       <p class="empty">אין מסכים שאפשר לפתוח. או שפריוריטי לא שיתף את ההרשאות, או שלאדם הזה אין שם גישה למסכים.</p>
     </section>`;
   }
+  const nestedColumns = access.screens.some((screen) => (screen.columns?.length ?? 0) > 0);
   return `<section class="card"><h2>מסכים</h2>
     <p class="muted">${manualNote}</p>
     ${screenForms(csrf, path, access.screens)}
-    ${access.fields.length ? fieldForms(csrf, path, access.fields) : ''}
+    ${!nestedColumns && access.fields.length ? fieldForms(csrf, path, access.fields) : ''}
   </section>`;
 }
 
@@ -596,12 +629,16 @@ function screenForms(csrf: string, path: string, screens: ScreenToggle[]): strin
   return screens
     .map((screen) => {
       const locked = screen.locked ? ' disabled' : '';
-      return `<form method="post" action="${esc(path)}/screens" class="choice">${csrfField(csrf)}
+      const children = screen.children?.length
+        ? `<div class="stack">${screenForms(csrf, path, screen.children)}</div>`
+        : '';
+      const columns = screen.columns?.length ? fieldForms(csrf, path, screen.columns) : '';
+      return `<div class="stack"><form method="post" action="${esc(path)}/screens" class="choice">${csrfField(csrf)}
         <input type="hidden" name="form" value="${esc(screen.form)}">
         <input type="hidden" name="allowed" value="${screen.allowed ? '0' : '1'}">
         <span><strong>${esc(screen.label)}</strong><small>${esc(screen.note)}</small></span>
         <button class="secondary" type="submit"${locked}>${screen.allowed ? 'פתוח' : 'סגור'}</button>
-      </form>`;
+      </form>${children}${columns}</div>`;
     })
     .join('');
 }
@@ -937,7 +974,7 @@ function auditTable(rows: AuditRecord[]): string {
         <td data-label="מתי">${esc(formatWhen(row.at))}</td>
         <td data-label="מי">${who}</td>
         <td data-label="מה קרה"><strong>${esc(label)}</strong>${code}</td>
-        <td data-label="תוצאה">${esc(auditResult(row.decision, row.reason))}</td>
+        <td data-label="תוצאה">${esc(auditResult(row.decision, row.reason))}${row.detail ? `<div class="muted code">${esc(row.detail)}</div>` : ''}</td>
       </tr>`;
     })
     .join('');
