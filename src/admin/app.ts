@@ -183,6 +183,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
           syncDetail: store.lastSync()?.detail ?? '',
           confirmSync: c.req.query('confirm') === 'sync',
           allowUnknownFields: store.allowUnknownFields(),
+          manualPermissions: store.manualPermissions(),
         },
       ),
     );
@@ -435,6 +436,22 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     store.setAllowUnknownFields(enabled);
     record(store, session, 'unknown_fields_policy', { old: previous, new: enabled });
     return c.redirect('/?notice=unknown-fields', 303);
+  });
+  app.post('/settings/manual-permissions', (c) => {
+    const session = required(c);
+    const form = c.get('form');
+    if (form.confirm !== 'yes') {
+      throw new AuthzError(400, 'סמנו את האישור לפני שינוי מצב ההרשאות הידני.');
+    }
+    const previous = store.manualPermissions();
+    const enabled = form.enabled === '1';
+    store.setManualPermissions(enabled);
+    record(store, session, 'manual_permissions', {
+      old: previous,
+      new: enabled,
+      username: session.username,
+    });
+    return c.redirect('/?notice=manual-permissions', 303);
   });
   app.post('/users/:id/open-ceiling', (c) => {
     const session = required(c);
@@ -841,26 +858,37 @@ function personAccess(
   );
   const ceilingForms = user.ceilingEnforced ? store.formCeilingFor(user.id) : [];
   const ceilingFields = user.ceilingEnforced ? store.fieldCeilingFor(user.id) : [];
+  const manual = store.manualPermissions() && user.ceilingEnforced && !user.formsKnown;
+  const apiForms = new Set(store.apiFormNames() ?? []);
   const names = [...new Set([...ceilingForms.map((form) => form.form), ...COMMON_FORMS])];
   const screens = names.map((form) => {
     const cap = ceilingForms.find((item) => item.form === form);
-    const locked = user.ceilingEnforced && (!user.formsKnown || !cap);
+    const locked = manual
+      ? !(form.endsWith('_SUBFORM') || apiForms.has(form))
+      : user.ceilingEnforced && (!user.formsKnown || !cap);
     const note = !user.ceilingEnforced
       ? 'לא מקושר לפריוריטי'
-      : !user.formsKnown
-        ? 'פריוריטי לא שיתף אילו מסכים פתוחים'
-        : !cap
-          ? 'אין גישה בפריוריטי'
-          : cap.access === 'write'
-            ? 'בפריוריטי אפשר גם לשנות'
-            : 'בפריוריטי אפשר רק לראות';
+      : manual && !locked
+        ? 'מצב ידני: נפתח רק בסימון. תת-מסך לא נפתח עם המסך.'
+        : !user.formsKnown
+          ? 'פריוריטי לא שיתף אילו מסכים פתוחים'
+          : !cap
+            ? 'אין גישה בפריוריטי'
+            : cap.access === 'write'
+              ? 'בפריוריטי אפשר גם לשנות'
+              : 'בפריוריטי אפשר רק לראות';
     const open = allowed.has(form) && !denied.has(form) && !denied.has('*');
     return { form, label: heFormChoice(form), allowed: open && !locked, locked, note };
   });
   const columns = new Map<string, { form: string; field: string }>();
+  const customerFields = manual
+    ? ['PRICE', 'COST', 'CUSTBALANCE', 'MAX_CREDIT']
+    : ['PRICE', 'COST'];
+  for (const field of customerFields) {
+    columns.set(`CUSTOMERS.${field}`, { form: 'CUSTOMERS', field });
+  }
   for (const field of ['PRICE', 'COST']) {
     columns.set(`LOGPART.${field}`, { form: 'LOGPART', field });
-    columns.set(`CUSTOMERS.${field}`, { form: 'CUSTOMERS', field });
   }
   for (const field of ceilingFields) {
     if (field.form === '*') continue;
@@ -889,11 +917,13 @@ function personAccess(
   });
   const syncLine = !user.ceilingEnforced
     ? 'האדם הזה לא מקושר לפריוריטי. אי אפשר להנפיק מפתח, וכל קריאה חוץ מבדיקת החיבור המקומית נחסמת, גם למנהל הדף.'
-    : user.syncStatus === 'failed' || user.syncStatus === 'never' || !user.formsKnown
-      ? 'אין תמונה מלאה של ההרשאות בפריוריטי, ולכן המסכים נשארים סגורים.'
-      : ceilingForms.length === 0
-        ? 'בפריוריטי לא נמצאה לאדם הזה גישה לאף מסך, ולכן אי אפשר לפתוח כלום.'
-        : user.syncDetail || 'ההרשאות הוגבלו לפי מה שפתוח בפריוריטי.';
+    : manual
+      ? 'מצב הרשאות ידני: פריוריטי לא שיתף את המסכים. סמנו כאן כל מסך וכל תת-מסך בנפרד.'
+      : user.syncStatus === 'failed' || user.syncStatus === 'never' || !user.formsKnown
+        ? 'אין תמונה מלאה של ההרשאות בפריוריטי, ולכן המסכים נשארים סגורים.'
+        : ceilingForms.length === 0
+          ? 'בפריוריטי לא נמצאה לאדם הזה גישה לאף מסך, ולכן אי אפשר לפתוח כלום.'
+          : user.syncDetail || 'ההרשאות הוגבלו לפי מה שפתוח בפריוריטי.';
   return {
     readOnly,
     screens: user.ceilingEnforced ? screens : [],
@@ -911,6 +941,7 @@ function personAccess(
           ? 'stale'
           : '',
     allowUnknownFields: store.allowUnknownFields(),
+    manualPermissions: manual,
     syncLine,
     replacedRoleRule: replaced,
   };

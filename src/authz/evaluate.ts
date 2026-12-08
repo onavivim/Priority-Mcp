@@ -86,8 +86,10 @@ export function decide(
     return { allow: false, reason: 'read_only', detail: meta.operation };
   }
   const allowUnknownFields = principal.allowUnknownFields === true;
+  const manualScreens = manualScreenCeiling(principal);
   if (
     principal.ceiling?.enforced &&
+    !manualScreens &&
     (meta.operation === 'write' || meta.operation === 'irreversible') &&
     !ceilingAllowsWrite(principal.ceiling, allowUnknownFields)
   ) {
@@ -132,6 +134,7 @@ export function decide(
       meta.operation,
       readOnly,
       allowUnknownFields,
+      manualScreens,
     );
     if (capped) return capped;
   }
@@ -216,7 +219,14 @@ export function canListTool(
 
 export function entityVisible(principal: Principal, name: string): boolean {
   if (!entityAllowed(effectiveGrants(principal), name)) return false;
-  return !ceilingDecision(principal.ceiling, name, 'read', false);
+  return !ceilingDecision(
+    principal.ceiling,
+    name,
+    'read',
+    false,
+    principal.allowUnknownFields === true,
+    manualScreenCeiling(principal),
+  );
 }
 
 /**
@@ -249,6 +259,7 @@ function unreadColumnRead(
 ): Decision | undefined {
   const ceiling = principal.ceiling;
   if (!ceiling?.enforced || ceiling.fieldsKnown || principal.allowUnknownFields) return undefined;
+  if (principal.manualPermissions) return undefined;
   if (operation !== 'read') return undefined;
   if (localHealthcheck(tool, args, listOnly)) return undefined;
   const business = entities.filter((form) => form !== '*');
@@ -445,7 +456,17 @@ function localHealthcheck(tool: string, args: unknown, listOnly: boolean): boole
 function unsyncedCeiling(principal: Principal): boolean {
   const ceiling = principal.ceiling;
   if (!ceiling?.enforced) return false;
-  return ceiling.syncStatus === 'failed' || ceiling.syncStatus === 'never' || !ceiling.formsKnown;
+  if (ceiling.syncStatus === 'failed' || ceiling.syncStatus === 'never') return true;
+  return !ceiling.formsKnown && !principal.manualPermissions;
+}
+
+/** Linked person, manual mode, and Priority never sent a screen list. */
+function manualScreenCeiling(principal: Principal): boolean {
+  return (
+    principal.manualPermissions === true &&
+    principal.ceiling?.enforced === true &&
+    principal.ceiling.formsKnown === false
+  );
 }
 
 export function hasUsableEntityGrant(principal: Principal): boolean {

@@ -34,6 +34,20 @@ These stay outside the ceiling. The safe behaviour is deny, not a guess.
 - **Anything not in the snapshot.** An unknown screen, a failed sync, or a linked user who disappeared from a complete user list is denied. Paging that stops early does not mark missing people as removed. If a privilege or column read itself stops early (more than 2000 rows or 20 pages), the whole ceiling from that sync is discarded and access stays closed.
 - **Turning someone back on.** If Priority marks a person inactive, the local account is switched off (an admin account is left on). A later sync that shows them active again does not switch them back on. An admin turns them on from this page.
 
+## Manual permissions
+
+Some licenses do not expose `FORMPRIV` (404) or the other privilege forms (400). The sync then has users and the API form list, but no per-person screen list, so every screen stays denied. The home page switch **מצב הרשאות ידני - הרשאות המסכים לא יובאו מפריוריטי** replaces that missing list with grants an admin sets here. It is off by default. Turning it on or off is written to the audit log with the admin username and the time.
+
+While it is on, for a linked person with no imported screen list:
+
+1. Open the person and turn on only the screens they need, and each subform separately. `ORDERS` does not include `ORDERITEMS_SUBFORM`.
+2. A screen the API user cannot read stays locked. Priority still enforces the API user's own access.
+3. Columns on a granted screen are returned unless you hide them on the person page. A hidden column is removed from results and cannot be selected.
+4. `PRIORITY_READ_ONLY` still denies every write. An unlinked person is still denied.
+5. Denials (a screen that was not granted, a write, a hidden column) are appended to the audit log and shown under **יומן**.
+
+Encoded query keys, duplicate options, `$search` against a hidden column, and `$apply` that names a hidden column stay denied.
+
 ## How the ceiling is applied
 
 Local grants are unchanged in shape (`allow` / `deny` on access, screen, column, print, tool). For a user linked to Priority:

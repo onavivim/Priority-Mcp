@@ -19,6 +19,7 @@ const NOTICES: Record<string, string> = {
   opened: 'נפתחו המסכים שפריוריטי כבר מרשה.',
   cleared: 'רשימת העמודות הישנה נמחקה. העמודות לא ידועות עד עדכון שיצליח לקרוא אותן.',
   'unknown-fields': 'ההגדרה של עמודות שלא נקראו נשמרה.',
+  'manual-permissions': 'מצב ההרשאות הידני נשמר.',
 };
 
 export interface GrantPicker {
@@ -59,6 +60,7 @@ export interface PersonAccess {
   pending: { login: string; displayName: string }[];
   fieldsNotice: '' | 'unknown' | 'stale';
   allowUnknownFields: boolean;
+  manualPermissions: boolean;
   syncLine: string;
   replacedRoleRule: boolean;
 }
@@ -70,6 +72,7 @@ export interface HomeInfo {
   syncDetail: string;
   confirmSync: boolean;
   allowUnknownFields: boolean;
+  manualPermissions: boolean;
 }
 
 export interface TokenActivity {
@@ -163,6 +166,7 @@ export function dashboard(
     syncDetail: '',
     confirmSync: false,
     allowUnknownFields: false,
+    manualPermissions: false,
   },
 ) {
   const connection =
@@ -196,6 +200,8 @@ export function dashboard(
       <p class="muted">מי שלא מקושר לפריוריטי לא יכול לקבל מפתח. מי שכובה כאן נשאר כבוי גם אם מפעילים אותו אחר כך בפריוריטי — ההפעלה נעשית כאן.</p>
       ${syncBox}
     </section>
+    ${home.manualPermissions ? '<p class="error" role="alert">מצב הרשאות ידני פועל. הרשאות המסכים לא יובאו מפריוריטי. כל מסך וכל תת-מסך נפתח רק אם סימנתם אותו לאדם. עמודה שלא הוסתרה כאן גלויה. שינוי נתונים עדיין חסום כשהשרת במצב קריאה בלבד.</p>' : ''}
+    ${manualPermissionsBox(session.csrf, home.manualPermissions)}
     ${unknownFieldsBox(session.csrf, home.allowUnknownFields)}
     <section class="card"><h2>מה קרה לאחרונה</h2>${auditTable(recent)}</section>`,
     session,
@@ -292,7 +298,8 @@ export function userPage(
     <div class="who"><span class="code">${esc(user.priorityLogin || user.username)}</span>${badges(user)}</div>
     <p class="muted">${esc(person.syncLine)}</p>
     ${person.readOnly ? '<p class="confirm">השרת במצב קריאה בלבד, גם אם המסך מסומן כפתוח.</p>' : ''}
-    ${fieldsNotice(person.fieldsNotice, person.allowUnknownFields)}
+    ${person.manualPermissions ? '<p class="error" role="alert">מצב הרשאות ידני פועל. סמנו כל מסך וכל תת-מסך בנפרד. תת-מסך לא נפתח יחד עם המסך הראשי.</p>' : ''}
+    ${fieldsNotice(person.fieldsNotice, person.allowUnknownFields, person.manualPermissions)}
     ${person.fieldsNotice === 'stale' ? clearStaleForm(session.csrf, path) : ''}
     ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}
     ${issuedBlock(issuedToken)}
@@ -456,6 +463,7 @@ function emptyAccess(user: UserRecord): PersonAccess {
     pending: [],
     fieldsNotice: '',
     allowUnknownFields: false,
+    manualPermissions: false,
     syncLine: user.ceilingEnforced
       ? 'מקושר לפריוריטי.'
       : 'האדם הזה לא מקושר לפריוריטי. אי אפשר להנפיק מפתח, וכל קריאה חוץ מבדיקת החיבור המקומית נחסמת, גם למנהל הדף.',
@@ -463,7 +471,14 @@ function emptyAccess(user: UserRecord): PersonAccess {
   };
 }
 
-function fieldsNotice(kind: '' | 'unknown' | 'stale', allowUnknown: boolean): string {
+function fieldsNotice(
+  kind: '' | 'unknown' | 'stale',
+  allowUnknown: boolean,
+  manual = false,
+): string {
+  if (kind === 'unknown' && manual) {
+    return '<p class="confirm" role="status">מצב הרשאות ידני: עמודות של מסך שפתחתם גלויות, אלא אם הסתרתם אותן כאן.</p>';
+  }
   if (kind === 'unknown') {
     if (allowUnknown) {
       return '<p class="error" role="alert">פריוריטי לא שיתף אילו עמודות מוסתרות. בבית סומן לאפשר בכל זאת, אז אין תקרת עמודות מפריוריטי. המסכים וההסתרות שסומנו כאן עדיין חלים.</p>';
@@ -481,6 +496,24 @@ function clearStaleForm(csrf: string, path: string): string {
     <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>נקה את רשימת העמודות המוסתרות הישנה</strong><small>הרשימה תימחק. העמודות יישארו לא ידועות: אי אפשר לשנות נתונים, וצפייה בלי בחירת עמודות מותרות נחסמת, עד עדכון שיצליח לקרוא אותן.</small></span></label>
     <p class="actions"><button type="submit">ניקוי הרשימה הישנה</button></p>
   </form>`;
+}
+
+function manualPermissionsBox(csrf: string, enabled: boolean): string {
+  const state = enabled
+    ? '<p class="error" role="alert">מצב הרשאות ידני - הרשאות המסכים לא יובאו מפריוריטי. זה פועל עכשיו.</p>'
+    : '<p>מצב הרשאות ידני - הרשאות המסכים לא יובאו מפריוריטי. זה כבוי. בלי רשימת מסכים מפריוריטי אי אפשר לפתוח מסך.</p>';
+  const next = enabled ? '0' : '1';
+  const label = enabled
+    ? 'לכבות את מצב ההרשאות הידני'
+    : 'להפעיל מצב הרשאות ידני כשפריוריטי לא שיתף את המסכים';
+  return `<section class="card"><h2>מצב הרשאות ידני - הרשאות המסכים לא יובאו מפריוריטי</h2>
+    ${state}
+    <form method="post" action="/settings/manual-permissions">${csrfField(csrf)}
+      <input type="hidden" name="enabled" value="${next}">
+      <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>${label}</strong><small>השינוי נרשם ביומן, עם מי שינה ומתי, וחל על כל האנשים המקושרים שפריוריטי לא שיתף עבורם מסכים.</small></span></label>
+      <p class="actions"><button type="submit">${enabled ? 'כיבוי' : 'הפעלה'}</button></p>
+    </form>
+  </section>`;
 }
 
 function unknownFieldsBox(csrf: string, enabled: boolean): string {
@@ -538,6 +571,9 @@ function linkForm(
 }
 
 function screenSection(csrf: string, path: string, user: UserRecord, access: PersonAccess): string {
+  const manualNote = access.manualPermissions
+    ? 'מצב ידני: אפשר לסמן מסך שה-API עצמו יכול לקרוא, ותת-מסך בנפרד. סימון מסך לא פותח את תת-המסכים שלו.'
+    : 'אפשר לסמן רק מסך שכבר פתוח לאדם הזה בפריוריטי. מסך נעול נשאר סגור גם אם מנסים לאפשר אותו.';
   if (!user.ceilingEnforced) {
     return `<section class="card"><h2>מסכים</h2>
       <p class="empty">קודם מעדכנים את האנשים מפריוריטי. בלי זה אי אפשר לדעת אילו מסכים פתוחים לו שם, ולכן לא פותחים כאן כלום אוטומטית.</p>
@@ -550,7 +586,7 @@ function screenSection(csrf: string, path: string, user: UserRecord, access: Per
     </section>`;
   }
   return `<section class="card"><h2>מסכים</h2>
-    <p class="muted">אפשר לסמן רק מסך שכבר פתוח לאדם הזה בפריוריטי. מסך נעול נשאר סגור גם אם מנסים לאפשר אותו.</p>
+    <p class="muted">${manualNote}</p>
     ${screenForms(csrf, path, access.screens)}
     ${access.fields.length ? fieldForms(csrf, path, access.fields) : ''}
   </section>`;
@@ -846,6 +882,9 @@ const AUDIT_ACTIONS: Record<string, string> = {
   permission_granted: 'נוספה הרשאה',
   permission_revoked: 'הוסרה הרשאה',
   priority_sync: 'עדכון מפריוריטי',
+  manual_permissions: 'מצב הרשאות ידני',
+  priority_query: 'שאילתה',
+  priority_update_record: 'שינוי רשומה',
   screen_set: 'שונה מסך',
   field_set: 'שונתה עמודה',
   access_copied: 'הועתקו הגדרות',

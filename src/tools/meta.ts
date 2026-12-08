@@ -50,8 +50,14 @@ export function projectPriorityUser(
   hosted: unknown;
   source: string;
 } {
+  const named =
+    typeof tenant?.userName === 'string'
+      ? tenant.userName
+      : typeof loginName === 'string'
+        ? loginName
+        : null;
   return {
-    userName: tenant?.userName ?? loginName ?? null,
+    userName: named,
     company: tenant?.company ?? config.company ?? null,
     environment: tenant?.tabini ?? config.environment ?? null,
     tenantId: tenant?.tenantID ?? null,
@@ -209,10 +215,9 @@ Priority permission.`,
       }
       try {
         const raw = await client.request<unknown>('GetLoginName()');
-        loginName =
-          typeof raw === 'string'
-            ? raw
-            : ((raw as Record<string, unknown> | undefined)?.value as string | undefined);
+        const value =
+          raw && typeof raw === 'object' ? (raw as Record<string, unknown>).value : undefined;
+        loginName = typeof raw === 'string' ? raw : typeof value === 'string' ? value : undefined;
       } catch {
         /* older Priority: function not available */
       }

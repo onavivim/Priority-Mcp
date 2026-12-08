@@ -2048,6 +2048,12 @@ describe('subform path and current user', () => {
       hosted: false,
       source: 'GetTenantDetails()',
     });
+    expect(
+      projectPriorityUser({ userName: 7, company: 'demo' }, { value: 3 } as never, {
+        company: 'demo',
+        environment: 'tab',
+      }).userName,
+    ).toBeNull();
     const db = store();
     db.importPriorityUser({
       login: 'ada',
@@ -2093,5 +2099,268 @@ describe('subform path and current user', () => {
     const body = JSON.stringify(redacted);
     expect(body).toContain('[hidden]');
     expect(body).not.toContain('5550199');
+  });
+});
+
+describe('manual permissions', () => {
+  function linked(fieldsKnown = false, formsKnown = false) {
+    const db = store();
+    db.importPriorityUser({
+      login: 'ada',
+      priorityUserId: '1',
+      displayName: 'עדה',
+      inactive: false,
+      syncStatus: 'partial',
+      syncDetail: '',
+      formsKnown,
+      fieldsKnown,
+      forms: formsKnown ? [{ form: 'CUSTOMERS', access: 'read' }] : [],
+      fields: [],
+    });
+    db.replaceApiForms(['CUSTOMERS', 'LOGPART', 'ORDERS', 'AINVOICES', 'USERS']);
+    const id = must(db.userByUsername('ada')).id;
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'write',
+    });
+    return { db, id };
+  }
+
+  it('stays denied until manual mode is on, then grants only the named screens and subforms', () => {
+    const { db, id } = linked();
+    const off = must(db.principalByUsername('ada'));
+    expect(decide(off, 'priority_query', { form: 'CUSTOMERS' }).reason).toBe('priority_unsynced');
+    db.setManualPermissions(true);
+    const bare = must(db.principalByUsername('ada'));
+    expect(bare.manualPermissions).toBe(true);
+    expect(decide(bare, 'priority_query', { form: 'CUSTOMERS' }).reason).toBe('entity_denied');
+    db.setScreen(id, 'CUSTOMERS', true);
+    const customers = must(db.principalByUsername('ada'));
+    expect(decide(customers, 'priority_query', { form: 'CUSTOMERS' }).allow).toBe(true);
+    expect(decide(customers, 'priority_query', { form: 'AINVOICES' }).reason).toBe('entity_denied');
+    expect(
+      decide(
+        customers,
+        'priority_update_record',
+        { form: 'CUSTOMERS', CUSTNAME: 'c1' },
+        {
+          readOnly: true,
+        },
+      ).reason,
+    ).toBe('read_only');
+    expect(
+      decide(customers, 'priority_update_record', { form: 'CUSTOMERS', CUSTNAME: 'c1' }).allow,
+    ).toBe(true);
+    expect(
+      decide(customers, 'priority_execute_odata_query', {
+        entity: "CUSTOMERS('C1')/ORDERITEMS_SUBFORM",
+        query: '?$select=CUSTNAME',
+      }).reason,
+    ).toBe('entity_denied');
+    expect(
+      decide(customers, 'priority_execute_odata_query', {
+        entity: 'CUSTOMERS',
+        query: '?$select=CUSTNAME&$expand=ORDERITEMS_SUBFORM',
+      }).reason,
+    ).toBe('entity_denied');
+    expect(
+      decide(customers, 'priority_execute_odata_query', {
+        entity: 'CUSTOMERS',
+        key: 'C1/ORDERITEMS_SUBFORM',
+        query: '?$select=CUSTNAME',
+      }).reason,
+    ).toBe('entity_denied');
+    db.setScreen(id, 'ORDERITEMS_SUBFORM', true);
+    const withLines = must(db.principalByUsername('ada'));
+    expect(
+      decide(withLines, 'priority_execute_odata_query', {
+        entity: "CUSTOMERS('C1')/ORDERITEMS_SUBFORM",
+        query: '?$select=CUSTNAME',
+      }).allow,
+    ).toBe(true);
+    expect(
+      decide(withLines, 'priority_execute_odata_query', {
+        entity: 'CUSTOMERS',
+        query: '?$select=CUSTNAME&$expand=ORDERITEMS_SUBFORM',
+      }).allow,
+    ).toBe(true);
+    db.grant({
+      subjectType: 'user',
+      subjectId: id,
+      effect: 'deny',
+      scope: 'field',
+      value: 'CUSTOMERS.PHONE',
+    });
+    const hidden = must(db.principalByUsername('ada'));
+    expect(decide(hidden, 'priority_query', { form: 'CUSTOMERS', select: 'PHONE' }).reason).toBe(
+      'field_denied',
+    );
+    expect(decide(hidden, 'priority_query', { form: 'CUSTOMERS' }).allow).toBe(true);
+    expect(
+      decide(hidden, 'priority_execute_odata_query', {
+        entity: 'CUSTOMERS',
+        query: '?$select=CUSTNAME&$search=abc',
+      }).detail,
+    ).toBe('$search');
+    expect(
+      decide(hidden, 'priority_execute_odata_query', {
+        entity: 'CUSTOMERS',
+        query: '?$apply=groupby((PHONE))',
+      }).reason,
+    ).toBe('field_denied');
+    for (const query of [
+      '?%24expand=ORDERITEMS_SUBFORM',
+      '?%24select=CUSTNAME',
+      '?$select=CUSTNAME&$select=PHONE',
+    ]) {
+      expect(
+        decide(hidden, 'priority_execute_odata_query', { entity: 'CUSTOMERS', query }).reason,
+        query,
+      ).toBe('query_rejected');
+    }
+    const redacted = redactToolResult(
+      {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ value: [{ CUSTNAME: 'c1', PHONE: '03-5550199' }] }),
+          },
+        ],
+      },
+      hidden,
+      'priority_query',
+      { form: 'CUSTOMERS' },
+    );
+    const body = JSON.stringify(redacted);
+    expect(body).toContain('[hidden]');
+    expect(body).not.toContain('5550199');
+    const blocked = beginToolCall(
+      { store: db, userId: id, transport: 'http', readOnly: true },
+      'priority_query',
+      { form: 'AINVOICES' },
+    );
+    expect(blocked.continue).toBe(false);
+    const wrote = beginToolCall(
+      { store: db, userId: id, transport: 'http', readOnly: true },
+      'priority_update_record',
+      { form: 'CUSTOMERS', CUSTNAME: 'c1' },
+    );
+    expect(wrote.continue).toBe(false);
+    const audit = db.listAudit({ username: 'ada' });
+    expect(
+      audit.some((row) => row.name === 'priority_query' && row.reason === 'entity_denied'),
+    ).toBe(true);
+    expect(audit.some((row) => row.reason === 'read_only' && row.decision === 'deny')).toBe(true);
+    const stranger = db.createUser({
+      username: 'guest',
+      displayName: 'אורח',
+      isAdmin: false,
+      passwordHash: null,
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: stranger.id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    db.grant({
+      subjectType: 'user',
+      subjectId: stranger.id,
+      effect: 'allow',
+      scope: 'entity',
+      value: 'CUSTOMERS',
+    });
+    expect(
+      decide(must(db.principalByUsername('guest')), 'priority_query', { form: 'CUSTOMERS' }).reason,
+    ).toBe('priority_unlinked');
+    expect(() => db.setScreen(id, 'SUPPLIERS', true)).toThrow(/פריוריטי/);
+  });
+
+  it('does not replace an imported screen list', () => {
+    const { db, id } = linked(true, true);
+    db.setManualPermissions(true);
+    expect(() => db.setScreen(id, 'AINVOICES', true)).toThrow(/פריוריטי/);
+    db.setScreen(id, 'CUSTOMERS', true);
+    const principal = must(db.principalByUsername('ada'));
+    expect(decide(principal, 'priority_query', { form: 'CUSTOMERS' }).allow).toBe(true);
+    expect(decide(principal, 'priority_query', { form: 'ORDERS' }).reason).not.toBe('allow');
+  });
+
+  it('adds the manual switch on a database that predates it', () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'priority-mcp-')), 'authz.sqlite');
+    const legacy = new DatabaseSync(path);
+    legacy.exec(`
+      CREATE TABLE mcp_policy (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        allow_unknown_fields INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO mcp_policy (id, allow_unknown_fields) VALUES (1, 1);
+    `);
+    legacy.close();
+    const db = new AuthzStore(path);
+    open.push(db);
+    expect(db.allowUnknownFields()).toBe(true);
+    expect(db.manualPermissions()).toBe(false);
+    db.setManualPermissions(true);
+    expect(db.manualPermissions()).toBe(true);
+    const fresh = store();
+    expect(fresh.manualPermissions()).toBe(false);
+  });
+
+  it('shows the Hebrew switch and records who turned it on', async () => {
+    const db = store();
+    const password = 'Manual-admin-pass-1';
+    db.upsertAdmin('admin', await hashPassword(password));
+    const app = createAdminApp(db, { secureCookie: false, readOnly: true });
+    const origin = 'http://127.0.0.1:8787';
+    const login = await app.request(`${origin}/login`);
+    const loginHtml = await login.text();
+    const loginCsrf = loginHtml.match(/name="csrf" value="([^"]+)"/)?.[1] ?? '';
+    const loginCookie =
+      login.headers
+        .getSetCookie()
+        .find((value) => value.startsWith('priority_admin_login_csrf='))
+        ?.split(';')[0] ?? '';
+    const signed = await app.request(`${origin}/login`, {
+      method: 'POST',
+      headers: { origin, cookie: loginCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ csrf: loginCsrf, username: 'admin', password }),
+    });
+    const session =
+      signed.headers
+        .getSetCookie()
+        .find((value) => value.startsWith('priority_admin_session='))
+        ?.split(';')[0] ?? '';
+    const home = await app.request(`${origin}/`, { headers: { cookie: session } });
+    const homeHtml = await home.text();
+    expect(homeHtml).toContain('מצב הרשאות ידני - הרשאות המסכים לא יובאו מפריוריטי');
+    expect(homeHtml).toContain('זה כבוי');
+    const csrf = homeHtml.match(/name="csrf" value="([^"]+)"/)?.[1] ?? '';
+    const turned = await app.request(`${origin}/settings/manual-permissions`, {
+      method: 'POST',
+      headers: { origin, cookie: session, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ csrf, enabled: '1', confirm: 'yes' }),
+    });
+    expect(turned.status).toBe(303);
+    const row = db.listAudit({ name: 'manual_permissions' })[0];
+    expect(row?.username).toBe('admin');
+    expect(row?.argumentsJson).toContain('"old":false');
+    expect(row?.argumentsJson).toContain('"new":true');
+    const again = await app.request(`${origin}/`, { headers: { cookie: session } });
+    const onHtml = await again.text();
+    expect(onHtml).toContain('מצב הרשאות ידני פועל');
+    const log = await app.request(`${origin}/audit`, { headers: { cookie: session } });
+    expect(await log.text()).toContain('מצב הרשאות ידני');
   });
 });

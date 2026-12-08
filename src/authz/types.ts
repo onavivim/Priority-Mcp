@@ -65,6 +65,12 @@ export interface Principal {
    * Omitted means off.
    */
   allowUnknownFields?: boolean;
+  /**
+   * Server-wide. When true, a linked person whose screen list was never imported
+   * is limited by explicit admin grants instead of that missing list.
+   * Omitted means off.
+   */
+  manualPermissions?: boolean;
 }
 
 export interface Decision {

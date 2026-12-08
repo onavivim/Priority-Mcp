@@ -15,11 +15,27 @@ export function ceilingDecision(
   operation: AccessOperation,
   readOnly: boolean,
   allowUnknownFields = false,
+  manualScreens = false,
 ): Decision | undefined {
   if (!ceiling?.enforced) return undefined;
   const name = form.toUpperCase();
-  if (ceiling.syncStatus === 'failed' || ceiling.syncStatus === 'never' || !ceiling.formsKnown) {
+  if (ceiling.syncStatus === 'failed' || ceiling.syncStatus === 'never') {
     return { allow: false, reason: 'priority_unsynced', detail: name || ceiling.syncStatus };
+  }
+  if (!ceiling.formsKnown) {
+    if (!manualScreens) {
+      return { allow: false, reason: 'priority_unsynced', detail: name || ceiling.syncStatus };
+    }
+    const subform = name.endsWith('_SUBFORM');
+    if (!subform) {
+      if (!ceiling.apiForms) return { allow: false, reason: 'api_forms_unknown', detail: name };
+      if (!ceiling.apiForms.has(name))
+        return { allow: false, reason: 'api_form_disabled', detail: name };
+    }
+    if (WRITE_OPS.has(operation) && readOnly) {
+      return { allow: false, reason: 'read_only', detail: name };
+    }
+    return undefined;
   }
   const subform = name.endsWith('_SUBFORM');
   if (!subform) {

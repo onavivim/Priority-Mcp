@@ -706,10 +706,26 @@ export class AuthzStore {
       ) STRICT;
       CREATE TABLE IF NOT EXISTS mcp_policy (
         id INTEGER PRIMARY KEY CHECK (id = 1),
-        allow_unknown_fields INTEGER NOT NULL DEFAULT 0
+        allow_unknown_fields INTEGER NOT NULL DEFAULT 0,
+        manual_permissions INTEGER NOT NULL DEFAULT 0
       ) STRICT;
     `);
-    this.db.exec('INSERT OR IGNORE INTO mcp_policy (id, allow_unknown_fields) VALUES (1, 0)');
+    const policyColumns = this.db.prepare('PRAGMA table_info(mcp_policy)').all() as Array<{
+      name?: string;
+    }>;
+    if (!policyColumns.some((column) => column.name === 'allow_unknown_fields')) {
+      this.db.exec(
+        'ALTER TABLE mcp_policy ADD COLUMN allow_unknown_fields INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!policyColumns.some((column) => column.name === 'manual_permissions')) {
+      this.db.exec(
+        'ALTER TABLE mcp_policy ADD COLUMN manual_permissions INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    this.db.exec(
+      'INSERT OR IGNORE INTO mcp_policy (id, allow_unknown_fields, manual_permissions) VALUES (1, 0, 0)',
+    );
   }
 
   /** Off unless an admin turns it on. Applies to every person on this server. */
@@ -722,6 +738,23 @@ export class AuthzStore {
 
   setAllowUnknownFields(on: boolean) {
     this.db.prepare('UPDATE mcp_policy SET allow_unknown_fields=? WHERE id=1').run(on ? 1 : 0);
+  }
+
+  /** Off unless an admin turns it on. Screen grants then replace a missing Priority list. */
+  manualPermissions(): boolean {
+    const row = this.db.prepare('SELECT manual_permissions FROM mcp_policy WHERE id=1').get() as
+      | Row
+      | undefined;
+    return Number(row?.manual_permissions ?? 0) === 1;
+  }
+
+  setManualPermissions(on: boolean) {
+    this.db.prepare('UPDATE mcp_policy SET manual_permissions=? WHERE id=1').run(on ? 1 : 0);
+  }
+
+  /** Manual screen list applies only when Priority never sent one for this person. */
+  private manualScreensFor(user: UserRecord): boolean {
+    return this.manualPermissions() && user.ceilingEnforced && !user.formsKnown;
   }
 
   /**
@@ -2122,7 +2155,14 @@ export class AuthzStore {
       if (grant.value === '*') {
         throw new AuthzError(400, 'אי אפשר לפתוח את כל המסכים. בפריוריטי כל מסך נבדק בנפרד.');
       }
-      const blocked = ceilingDecision(ceiling, grant.value, 'read', false);
+      const blocked = ceilingDecision(
+        ceiling,
+        grant.value,
+        'read',
+        false,
+        false,
+        this.manualScreensFor(user),
+      );
       if (blocked) {
         throw new AuthzError(400, 'המסך הזה סגור לאדם הזה בפריוריטי, אי אפשר לפתוח אותו כאן.');
       }
@@ -2136,7 +2176,14 @@ export class AuthzStore {
       }
     }
     if (grant.scope === 'print' && grant.value !== '*') {
-      const blocked = ceilingDecision(ceiling, grant.value, 'read', false);
+      const blocked = ceilingDecision(
+        ceiling,
+        grant.value,
+        'read',
+        false,
+        false,
+        this.manualScreensFor(user),
+      );
       if (blocked) {
         throw new AuthzError(400, 'אפשר להדפיס רק מסך שהאדם יכול לפתוח בפריוריטי.');
       }
@@ -2258,6 +2305,7 @@ export class AuthzStore {
       ceiling: user.ceilingEnforced ? this.loadCeiling(user) : undefined,
       strictUnlinked: !user.ceilingEnforced,
       allowUnknownFields: this.allowUnknownFields(),
+      manualPermissions: this.manualPermissions(),
     };
   }
 
