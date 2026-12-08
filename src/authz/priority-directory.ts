@@ -7,8 +7,10 @@ import { priorityLoginKey } from './login-key.js';
  *
  * Priority does not publish one stable privilege API. The probe below tries
  * the form names used by the Windows client and by sites that enable those
- * screens for REST. A 404, an empty body, or columns we do not recognise is
- * recorded as not imported. It is never treated as "this person may do everything".
+ * screens for REST. A 404 or columns we do not recognise is recorded as not
+ * imported. A column form that answers 200 with an empty row list is imported
+ * as "no column hides". It is never treated as "this person may do everything"
+ * when the form could not be read.
  */
 
 export interface ODataSource {
@@ -326,6 +328,10 @@ async function readPrivileges(
 interface FieldBundle {
   known: boolean;
   truncated: boolean;
+  /** A column form answered 200 and was fully read, even if it listed nobody. */
+  readable: boolean;
+  /** A 200 body had rows we could not interpret. That is not an empty privilege list. */
+  unrecognized: boolean;
   byLogin: Map<string, { form: string; field: string; restriction: 'hidden' | 'readonly' }[]>;
 }
 
@@ -335,7 +341,13 @@ async function readFields(
   userForm: string,
   notes: DirectorySourceNote[],
 ): Promise<FieldBundle> {
-  const bundle: FieldBundle = { known: false, truncated: false, byLogin: new Map() };
+  const bundle: FieldBundle = {
+    known: false,
+    truncated: false,
+    readable: false,
+    unrecognized: false,
+    byLogin: new Map(),
+  };
   if (userForm) {
     for (const expand of USER_EXPANDS) {
       if (!expand.includes('CLMN')) continue;
@@ -346,8 +358,9 @@ async function readFields(
         `${userForm}/${expand}`,
       );
       if (!page) continue;
-      if (!page.complete) {
-        bundle.truncated = true;
+      if (!page.complete || page.unreliable) {
+        if (!page.complete) bundle.truncated = true;
+        if (page.unreliable) bundle.unrecognized = true;
         notes.push({
           name: `${userForm}/${expand}`,
           status: 'error',
@@ -367,19 +380,25 @@ async function readFields(
   for (const form of FIELD_PRIVILEGE_FORMS) {
     const page = await maybeRead(source, form, listed, notes);
     if (!page) continue;
-    if (!page.complete) {
-      bundle.truncated = true;
+    if (!page.complete || page.unreliable) {
+      if (!page.complete) bundle.truncated = true;
+      if (page.unreliable) bundle.unrecognized = true;
       notes.push({
         name: form,
         status: 'error',
-        note: 'Stopped early. Column restrictions were not kept.',
+        note: 'Column list was incomplete or did not match its count.',
       });
       continue;
     }
-    if (page.rows.length === 0) continue;
+    bundle.readable = true;
+    if (page.rows.length === 0) {
+      notes.push({ name: form, status: 'used', note: 'Column form was empty.' });
+      continue;
+    }
     if (applyFieldRows(page.rows, bundle)) {
       notes.push({ name: form, status: 'used', note: 'Column restrictions.' });
     } else {
+      bundle.unrecognized = true;
       notes.push({
         name: form,
         status: 'unrecognized',
@@ -387,9 +406,11 @@ async function readFields(
       });
     }
   }
-  if (bundle.truncated) {
+  if (bundle.truncated || bundle.unrecognized) {
     bundle.known = false;
     bundle.byLogin.clear();
+  } else if (!bundle.known && bundle.readable) {
+    bundle.known = true;
   }
   return bundle;
 }
@@ -444,11 +465,13 @@ async function readForm(
   path: string,
   notes: DirectorySourceNote[],
   label = path.split('?')[0] ?? path,
-): Promise<{ rows: RawRow[]; complete: boolean } | undefined> {
+): Promise<{ rows: RawRow[]; complete: boolean; unreliable: boolean } | undefined> {
   const rows: RawRow[] = [];
   let next: string | undefined = path;
   let pages = 0;
   let complete = true;
+  let unreliable = false;
+  let declaredTotal: number | undefined;
   while (next && pages < PAGE_CAP && rows.length < ROW_CAP) {
     pages += 1;
     let response: { status: number; body: unknown };
@@ -466,14 +489,25 @@ async function readForm(
       notes.push({ name: label, status: 'error', note: `HTTP ${response.status}` });
       return undefined;
     }
-    rows.push(...rowsOf(response.body));
-    const link = nextLink(response.body);
+    const parsed = collectionOf(response.body);
+    if (!parsed) {
+      notes.push({ name: label, status: 'unrecognized', note: 'Response was not a row list.' });
+      return undefined;
+    }
+    if (parsed.rawLength !== parsed.rows.length) unreliable = true;
+    if (parsed.declared !== undefined) {
+      declaredTotal = Math.max(declaredTotal ?? 0, parsed.declared);
+    }
+    if (parsed.rows.length === 0 && parsed.next) unreliable = true;
+    rows.push(...parsed.rows);
+    const link = parsed.next;
     if (rows.length > ROW_CAP) {
       complete = false;
       next = undefined;
       break;
     }
     if (!link) {
+      if (declaredTotal !== undefined && declaredTotal > rows.length) unreliable = true;
       next = undefined;
       break;
     }
@@ -485,7 +519,7 @@ async function readForm(
     }
     next = followed;
   }
-  return { rows: rows.slice(0, ROW_CAP), complete };
+  return { rows: rows.slice(0, ROW_CAP), complete, unreliable };
 }
 
 function applyFormRows(rows: RawRow[], bundle: PrivilegeBundle): boolean {
@@ -635,7 +669,7 @@ function formOf(row: RawRow): string {
 function columnOf(row: RawRow): string {
   const raw = textOf(row, ['COLUMNNAME', 'FIELDNAME', 'CNAME', 'COLNAME']);
   const name = raw.toUpperCase();
-  if (!/^[A-Z][A-Z0-9_]{1,40}$/.test(name)) return '';
+  if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(name)) return '';
   return name;
 }
 
@@ -729,6 +763,48 @@ function addEntityName(names: Set<string>, item: unknown) {
   const cut = raw.split('?')[0]?.split('/').pop() ?? '';
   const name = cut.trim().toUpperCase();
   if (/^[A-Z][A-Z0-9_]{0,40}$/.test(name)) names.add(name);
+}
+
+function collectionOf(
+  body: unknown,
+): { rows: RawRow[]; rawLength: number; declared?: number; next: string } | undefined {
+  if (!isODataCollection(body)) return undefined;
+  const raw = rawItems(body);
+  const declared = declaredCount(body);
+  return {
+    rows: raw.filter(isRow),
+    rawLength: raw.length,
+    ...(declared === undefined ? {} : { declared }),
+    next: nextLink(body),
+  };
+}
+
+function rawItems(body: unknown): unknown[] {
+  if (Array.isArray(body)) return body;
+  const record = asRecord(body);
+  if (!record) return [];
+  if (Array.isArray(record.value)) return record.value;
+  const nested = asRecord(record.d);
+  if (nested && Array.isArray(nested.results)) return nested.results;
+  return [];
+}
+
+function declaredCount(body: unknown): number | undefined {
+  const record = asRecord(body);
+  if (!record) return undefined;
+  const count = record['@odata.count'] ?? record['odata.count'];
+  if (typeof count === 'number' && Number.isFinite(count)) return count;
+  if (typeof count === 'string' && /^\d+$/.test(count)) return Number(count);
+  return undefined;
+}
+
+function isODataCollection(body: unknown): boolean {
+  if (Array.isArray(body)) return true;
+  const record = asRecord(body);
+  if (!record) return false;
+  if (Array.isArray(record.value)) return true;
+  const nested = asRecord(record.d);
+  return Boolean(nested && Array.isArray(nested.results));
 }
 
 function rowsOf(body: unknown): RawRow[] {

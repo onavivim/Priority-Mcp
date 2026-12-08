@@ -147,6 +147,10 @@ legend { font-weight: 750; padding: 0; margin-bottom: 8px }
 }
 input::placeholder, textarea::placeholder { color: #8a8478 }
 details.card > summary, details > summary { cursor: pointer; font-weight: 750 }
+.stack.screen { margin: 10px 0 }
+.stack.screen > details { margin-top: 6px; padding: 8px 12px; background: #fff; border: 1px solid var(--line); border-radius: 12px }
+.stack.screen > details > summary { margin-bottom: 8px }
+.stack.screen .stack { padding-inline-start: 12px }
 .crumbs { margin: 0 0 8px; color: var(--muted) }
 .crumbs a { font-weight: 650 }
 pre.detail {

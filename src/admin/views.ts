@@ -17,6 +17,9 @@ const NOTICES: Record<string, string> = {
   synced: 'העדכון מפריוריטי הסתיים. הפרטים למטה.',
   copied: 'ההגדרות הועתקו. מסכים שפריוריטי לא מרשה לא הועתקו.',
   opened: 'נפתחו המסכים שפריוריטי כבר מרשה.',
+  cleared: 'רשימת העמודות הישנה נמחקה. העמודות לא ידועות עד עדכון שיצליח לקרוא אותן.',
+  'unknown-fields': 'ההגדרה של עמודות שלא נקראו נשמרה.',
+  'manual-permissions': 'מצב ההרשאות הידני נשמר.',
 };
 
 export interface GrantPicker {
@@ -39,6 +42,8 @@ export interface ScreenToggle {
   allowed: boolean;
   locked: boolean;
   note: string;
+  children?: ScreenToggle[];
+  columns?: FieldToggle[];
 }
 
 export interface FieldToggle {
@@ -55,6 +60,9 @@ export interface PersonAccess {
   fields: FieldToggle[];
   others: { id: string; label: string }[];
   pending: { login: string; displayName: string }[];
+  fieldsNotice: '' | 'unknown' | 'stale';
+  allowUnknownFields: boolean;
+  manualPermissions: boolean;
   syncLine: string;
   replacedRoleRule: boolean;
 }
@@ -65,6 +73,9 @@ export interface HomeInfo {
   readOnly: boolean;
   syncDetail: string;
   confirmSync: boolean;
+  allowUnknownFields: boolean;
+  manualPermissions: boolean;
+  starScreens?: { kind: 'template' | 'person'; name: string }[];
 }
 
 export interface TokenActivity {
@@ -157,6 +168,8 @@ export function dashboard(
     readOnly: true,
     syncDetail: '',
     confirmSync: false,
+    allowUnknownFields: false,
+    manualPermissions: false,
   },
 ) {
   const connection =
@@ -190,6 +203,10 @@ export function dashboard(
       <p class="muted">מי שלא מקושר לפריוריטי לא יכול לקבל מפתח. מי שכובה כאן נשאר כבוי גם אם מפעילים אותו אחר כך בפריוריטי — ההפעלה נעשית כאן.</p>
       ${syncBox}
     </section>
+    ${home.manualPermissions ? '<p class="error" role="alert">מצב הרשאות ידני פועל. הרשאות המסכים לא יובאו מפריוריטי. כל מסך וכל תת-מסך נפתח רק אם סימנתם אותו לאדם. עמודה שלא הוסתרה כאן גלויה. שינוי נתונים עדיין חסום כשהשרת במצב קריאה בלבד.</p>' : ''}
+    ${starScreenWarning(home.manualPermissions, home.starScreens ?? [])}
+    ${manualPermissionsBox(session.csrf, home.manualPermissions)}
+    ${unknownFieldsBox(session.csrf, home.allowUnknownFields)}
     <section class="card"><h2>מה קרה לאחרונה</h2>${auditTable(recent)}</section>`,
     session,
     '/',
@@ -285,13 +302,16 @@ export function userPage(
     <div class="who"><span class="code">${esc(user.priorityLogin || user.username)}</span>${badges(user)}</div>
     <p class="muted">${esc(person.syncLine)}</p>
     ${person.readOnly ? '<p class="confirm">השרת במצב קריאה בלבד, גם אם המסך מסומן כפתוח.</p>' : ''}
+    ${person.manualPermissions ? '<p class="error" role="alert">מצב הרשאות ידני פועל. סמנו כל מסך וכל תת-מסך בנפרד. תת-מסך לא נפתח יחד עם המסך הראשי.</p>' : ''}
+    ${fieldsNotice(person.fieldsNotice, person.allowUnknownFields, person.manualPermissions)}
+    ${person.fieldsNotice === 'stale' ? clearStaleForm(session.csrf, path) : ''}
     ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}
     ${issuedBlock(issuedToken)}
     ${userConfirm(session.csrf, user, roles, permissions, tokens, confirm)}
     ${person.replacedRoleRule ? '<p class="ok">החריג האישי מחליף את כלל התבנית בפריט הזה.</p>' : ''}
     ${linkForm(session.csrf, path, user, person.pending)}
     ${screens}
-    <section class="card"><h2>מפתח חיבור</h2>
+    <section class="card"><h2>מפתח אישי</h2>
       ${
         user.ceilingEnforced
           ? `<p class="muted">לוחצים פעם אחת, מעתיקים, ומדביקים אצל העובד. המפתח לא יוצג שוב. אין כאן סיסמה של פריוריטי.</p>
@@ -358,7 +378,7 @@ export function rolesPage(
   return shell(
     'תבניות',
     `<h1>תבניות</h1>
-    <p class="lede">תבנית היא תפקיד, למשל מחסן או הנהלת חשבונות. בוחרים אותה לאדם, והמסכים עדיין לא ייפתחו מעבר למה שפריוריטי מרשה לו.</p>
+    <p class="lede">תבנית היא חבילה של מסכים, תת-מסכים והסתרות. משייכים אותה לכמה אנשים. שינוי בתבנית מתעדכן אצל כולם. הסתרת עמודה תמיד גוברת.</p>
     ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}
     <section class="card"><h2>תבנית חדשה</h2>
       <form method="post" action="/roles">${csrfField(session.csrf)}
@@ -390,6 +410,8 @@ export function rolePage(
   flash?: string,
   error?: string,
   confirm?: ConfirmRequest,
+  tree: ScreenToggle[] = [],
+  people: { id: string; label: string; assigned: boolean }[] = [],
 ) {
   const path = `/roles/${role.id}`;
   return shell(
@@ -400,6 +422,13 @@ export function rolePage(
     ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}
     ${grantConfirm(session.csrf, path, permissions, confirm)}
     ${roleSummary(permissions)}
+    ${tree.length ? `<section class="card"><h2>מסכים ועמודות בתבנית</h2><p class="muted">פתיחת מסך לא פותחת את התת-מסכים. הסתרת עמודה חלה על כל מי שהתבנית משויכת אליו, גם אם לאדם יש חריג שמרשה את העמודה.</p>${screenForms(session.csrf, path, tree)}</section>` : ''}
+    ${people.length ? applyTemplateForm(session.csrf, path, people) : ''}
+    <form method="post" action="${esc(path)}/delete" class="card">${csrfField(session.csrf)}
+      <h2>מחיקת התבנית</h2>
+      <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>למחוק את ${text(role.name)}</strong><small>השיוך יוסר. מחיקה תסיר את הסתרות העמודות אצל ${people.filter((person) => person.assigned).length} אנשים, והעמודות שהוסתרו רק בתבנית הזו יחזרו להיות גלויות.</small></span></label>
+      <p class="actions"><button class="warn" type="submit">מחיקה</button></p>
+    </form>
     ${starterBlock(session.csrf, path, permissions.length === 0)}
     <details class="card"><summary>אפשרויות נוספות</summary>
       ${advancedGrant(session.csrf, `${path}/permissions`, path, picker)}
@@ -414,15 +443,17 @@ export function rolePage(
 export function auditPage(
   session: { username: string; csrf: string },
   rows: AuditRecord[],
-  filter: { username: string; name: string; decision: string },
+  filter: { username: string; name: string; decision: string; day: string },
   flash?: string,
 ) {
   return shell(
     'יומן',
-    `<h1>יומן</h1>
-    <p class="lede">מי עשה מה, ואם זה הותר. השורות רק מתווספות. סיסמאות ומפתחות לא נשמרים כאן.</p>
+    `    <h1>יומן</h1>
+    <p class="lede">מי ניסה מה, ומתי. חסימה של חשבונית או של שינוי מופיעה כאן. השורות רק מתווספות.</p>
+    <p class="actions"><a class="btn secondary" href="/audit?decision=deny">רק חסימות</a></p>
     <form method="get" action="/audit" class="row">
       <p><label class="field" for="filter-user">אדם</label><input id="filter-user" name="username" value="${esc(filter.username)}"></p>
+      <p><label class="field" for="filter-day">תאריך</label><input id="filter-day" name="day" type="date" value="${esc(filter.day)}"></p>
       <p><label class="field" for="filter-name">פעולה</label><input id="filter-name" name="name" value="${esc(filter.name)}" class="ltr" placeholder="השאירו ריק להכל"></p>
       <p><label class="field" for="filter-decision">תוצאה</label><select id="filter-decision" name="decision">
         <option value="">הכל</option>
@@ -445,11 +476,88 @@ function emptyAccess(user: UserRecord): PersonAccess {
     fields: [],
     others: [],
     pending: [],
+    fieldsNotice: '',
+    allowUnknownFields: false,
+    manualPermissions: false,
     syncLine: user.ceilingEnforced
       ? 'מקושר לפריוריטי.'
-      : 'האדם הזה לא מקושר לפריוריטי. אי אפשר להנפיק מפתח, וכל קריאה נחסמת, עד שמקשרים אותו.',
+      : 'האדם הזה לא מקושר לפריוריטי. אי אפשר להנפיק מפתח, וכל קריאה חוץ מבדיקת החיבור המקומית נחסמת, גם למנהל הדף.',
     replacedRoleRule: false,
   };
+}
+
+function fieldsNotice(
+  kind: '' | 'unknown' | 'stale',
+  allowUnknown: boolean,
+  manual = false,
+): string {
+  if (kind === 'unknown' && manual) {
+    return '<p class="confirm" role="status">מצב הרשאות ידני: עמודות של מסך שפתחתם גלויות, אלא אם הסתרתם אותן כאן.</p>';
+  }
+  if (kind === 'unknown') {
+    if (allowUnknown) {
+      return '<p class="error" role="alert">פריוריטי לא שיתף אילו עמודות מוסתרות. בבית סומן לאפשר בכל זאת, אז אין תקרת עמודות מפריוריטי. המסכים וההסתרות שסומנו כאן עדיין חלים.</p>';
+    }
+    return '<p class="error" role="alert">פריוריטי לא שיתף אילו עמודות מוסתרות. אי אפשר לשנות נתונים. צפייה בלי רשימת עמודות נחסמת, אלא אם הבקשה בוחרת רק עמודות שסומנו כאן כמותרות.</p>';
+  }
+  if (kind === 'stale') {
+    return '<p class="error" role="alert">העדכון האחרון לא הצליח לקרוא עמודות מוסתרות. נשמרה הרשימה הקודמת, והיא עלולה לחסום עמודה שכבר לא מוסתרת בפריוריטי.</p>';
+  }
+  return '';
+}
+
+function clearStaleForm(csrf: string, path: string): string {
+  return `<form method="post" action="${esc(path)}/clear-stale-fields">${csrfField(csrf)}
+    <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>נקה את רשימת העמודות המוסתרות הישנה</strong><small>הרשימה תימחק. העמודות יישארו לא ידועות: אי אפשר לשנות נתונים, וצפייה בלי בחירת עמודות מותרות נחסמת, עד עדכון שיצליח לקרוא אותן.</small></span></label>
+    <p class="actions"><button type="submit">ניקוי הרשימה הישנה</button></p>
+  </form>`;
+}
+
+function starScreenWarning(
+  manual: boolean,
+  holders: { kind: 'template' | 'person'; name: string }[],
+): string {
+  if (!manual || holders.length === 0) return '';
+  const names = holders
+    .map((holder) => `${holder.kind === 'template' ? 'תבנית' : 'אדם'} ${text(holder.name)}`)
+    .join(', ');
+  return `<p class="error" role="alert">יש הרשאת מסך ישנה עם סימון כוכבית אצל: ${names}. הסימון הזה לא פותח אף מסך ולא אף תת-מסך. פתחו כל מסך בשמו, ואז מחקו את ההרשאה הישנה.</p>`;
+}
+
+function manualPermissionsBox(csrf: string, enabled: boolean): string {
+  const state = enabled
+    ? '<p class="error" role="alert">מצב הרשאות ידני - הרשאות המסכים לא יובאו מפריוריטי. זה פועל עכשיו.</p>'
+    : '<p>מצב הרשאות ידני - הרשאות המסכים לא יובאו מפריוריטי. זה כבוי. בלי רשימת מסכים מפריוריטי אי אפשר לפתוח מסך.</p>';
+  const next = enabled ? '0' : '1';
+  const label = enabled
+    ? 'לכבות את מצב ההרשאות הידני'
+    : 'להפעיל מצב הרשאות ידני כשפריוריטי לא שיתף את המסכים';
+  return `<section class="card"><h2>מצב הרשאות ידני - הרשאות המסכים לא יובאו מפריוריטי</h2>
+    ${state}
+    <form method="post" action="/settings/manual-permissions">${csrfField(csrf)}
+      <input type="hidden" name="enabled" value="${next}">
+      <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>${label}</strong><small>השינוי נרשם ביומן, עם מי שינה ומתי, וחל על כל האנשים המקושרים שפריוריטי לא שיתף עבורם מסכים.</small></span></label>
+      <p class="actions"><button type="submit">${enabled ? 'כיבוי' : 'הפעלה'}</button></p>
+    </form>
+  </section>`;
+}
+
+function unknownFieldsBox(csrf: string, enabled: boolean): string {
+  const state = enabled
+    ? '<p class="error" role="alert">הרשאות עמודות לא יובאו מפריוריטי - לאפשר בכל זאת קריאה וכתיבה לכל האנשים. זה פועל עכשיו: בלי רשימת עמודות מפריוריטי אפשר לקרוא ולשנות נתונים, לכל האנשים. המסכים וההסתרות שסומנו כאן עדיין חלים.</p>'
+    : '<p>הרשאות עמודות לא יובאו מפריוריטי - לאפשר בכל זאת קריאה וכתיבה לכל האנשים. זה כבוי. בלי רשימת עמודות מפריוריטי אי אפשר לשנות נתונים, וצפייה בלי בחירת עמודות מותרות נחסמת.</p>';
+  const next = enabled ? '0' : '1';
+  const label = enabled
+    ? 'לכבות קריאה וכתיבה לכל האנשים כשפריוריטי לא שיתף עמודות'
+    : 'לאפשר קריאה וכתיבה לכל האנשים גם כשפריוריטי לא שיתף עמודות מוסתרות';
+  return `<section class="card"><h2>עמודות שלא נקראו מפריוריטי</h2>
+    ${state}
+    <form method="post" action="/settings/unknown-fields">${csrfField(csrf)}
+      <input type="hidden" name="enabled" value="${next}">
+      <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>${label}</strong><small>השינוי נרשם ביומן וחל על כל האנשים בשרת הזה.</small></span></label>
+      <p class="actions"><button type="submit">${enabled ? 'כיבוי' : 'הפעלה'}</button></p>
+    </form>
+  </section>`;
 }
 
 function linkForm(
@@ -458,25 +566,59 @@ function linkForm(
   user: UserRecord,
   pending: { login: string; displayName: string }[],
 ): string {
-  if (user.ceilingEnforced || pending.length === 0) return '';
+  if (pending.length === 0) return '';
   const options = pending
     .map(
       (item) =>
         `<option value="${esc(item.login)}">${esc(item.displayName || item.login)} (${esc(item.login)})</option>`,
     )
     .join('');
+  const sides = pending
+    .map(
+      (item) =>
+        `<li>אצלנו: <strong>${text(user.displayName || user.username)}</strong> <span class="code">${esc(user.username)}</span>. בפריוריטי: <strong>${text(item.displayName || item.login)}</strong> <span class="code">${esc(item.login)}</span>.</li>`,
+    )
+    .join('');
+  const current = user.priorityLogin
+    ? `<p>הקישור הנוכחי הוא <span class="code">${esc(user.priorityLogin)}</span>.</p>`
+    : '';
   return `<section class="card"><h2>קישור לפריוריטי</h2>
-    <p class="muted">העדכון לא קישר את החשבון הזה לבד, כי יש לו סיסמה, מפתח, או גישה לדף הזה. הקישור מחיל את התקרה מפריוריטי. השם שנשמר כאן לא משתנה. מי שכבוי כאן נשאר כבוי.</p>
+    <p>לפני האישור, בדקו ששני הצדדים הם אותו אדם.</p>
+    <ul class="plain-list">${sides}</ul>
+    ${current}
+    <p class="muted">השם שנשמר כאן לא משתנה. המפתחות הקיימים יבוטלו, וצריך להנפיק מפתח חדש. מי שכבוי כאן נשאר כבוי.</p>
     <form method="post" action="${esc(path)}/link">${csrfField(csrf)}
       <p><label class="field" for="priorityLogin">משתמש בפריוריטי</label>
         <select id="priorityLogin" name="priorityLogin" required>${options}</select></p>
-      <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>לקשר עכשיו</strong><small>אחר כך המפתחות של האדם הזה יוגבלו לפי פריוריטי.</small></span></label>
+      <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>לקשר עכשיו</strong><small>הגישה תוגבל לפי המשתמש שנבחר בפריוריטי.</small></span></label>
       <p class="actions"><button type="submit">קישור</button></p>
     </form>
   </section>`;
 }
 
+function applyTemplateForm(
+  csrf: string,
+  path: string,
+  people: { id: string; label: string; assigned: boolean }[],
+): string {
+  const boxes = people
+    .map(
+      (person) =>
+        `<label class="choice"><input type="checkbox" name="userId" value="${esc(person.id)}" ${person.assigned ? 'checked' : ''}><span><strong>${text(person.label)}</strong><small>${person.assigned ? 'התבנית כבר משויכת' : 'עדיין בלי התבנית'}</small></span></label>`,
+    )
+    .join('');
+  return `<form method="post" action="${esc(path)}/assign" class="card">${csrfField(csrf)}
+    <h2>החלה על כמה אנשים</h2>
+    <p class="muted">סימון משייך את התבנית. ביטול הסימון מסיר אותה. שינוי בתבנית אחר כך מתעדכן אצל כולם.</p>
+    ${boxes}
+    <p class="actions"><button type="submit">שמירת השיוך</button></p>
+  </form>`;
+}
+
 function screenSection(csrf: string, path: string, user: UserRecord, access: PersonAccess): string {
+  const manualNote = access.manualPermissions
+    ? 'כל מסך מתחיל סגור. לחצו על השם כדי לראות את התת-מסכים ואת העמודות. סימון מסך לא פותח את התת-מסכים.'
+    : 'אפשר לסמן רק מסך שכבר פתוח לאדם הזה בפריוריטי. מסך נעול נשאר סגור גם אם מנסים לאפשר אותו.';
   if (!user.ceilingEnforced) {
     return `<section class="card"><h2>מסכים</h2>
       <p class="empty">קודם מעדכנים את האנשים מפריוריטי. בלי זה אי אפשר לדעת אילו מסכים פתוחים לו שם, ולכן לא פותחים כאן כלום אוטומטית.</p>
@@ -488,10 +630,11 @@ function screenSection(csrf: string, path: string, user: UserRecord, access: Per
       <p class="empty">אין מסכים שאפשר לפתוח. או שפריוריטי לא שיתף את ההרשאות, או שלאדם הזה אין שם גישה למסכים.</p>
     </section>`;
   }
+  const nestedColumns = access.screens.some((screen) => (screen.columns?.length ?? 0) > 0);
   return `<section class="card"><h2>מסכים</h2>
-    <p class="muted">אפשר לסמן רק מסך שכבר פתוח לאדם הזה בפריוריטי. מסך נעול נשאר סגור גם אם מנסים לאפשר אותו.</p>
+    <p class="muted">${manualNote}</p>
     ${screenForms(csrf, path, access.screens)}
-    ${access.fields.length ? fieldForms(csrf, path, access.fields) : ''}
+    ${!nestedColumns && access.fields.length ? fieldForms(csrf, path, access.fields) : ''}
   </section>`;
 }
 
@@ -499,18 +642,33 @@ function screenForms(csrf: string, path: string, screens: ScreenToggle[]): strin
   return screens
     .map((screen) => {
       const locked = screen.locked ? ' disabled' : '';
-      return `<form method="post" action="${esc(path)}/screens" class="choice">${csrfField(csrf)}
+      const toggle = `<form method="post" action="${esc(path)}/screens" class="choice">${csrfField(csrf)}
         <input type="hidden" name="form" value="${esc(screen.form)}">
         <input type="hidden" name="allowed" value="${screen.allowed ? '0' : '1'}">
         <span><strong>${esc(screen.label)}</strong><small>${esc(screen.note)}</small></span>
         <button class="secondary" type="submit"${locked}>${screen.allowed ? 'פתוח' : 'סגור'}</button>
       </form>`;
+      const children = screen.children?.length
+        ? `<div class="stack">${screenForms(csrf, path, screen.children)}</div>`
+        : '';
+      const columns = screen.columns?.length
+        ? fieldForms(
+            csrf,
+            path,
+            screen.columns,
+            'לחצו כדי להסתיר. עמודה מוסתרת לא תופיע אצל העובד, גם אם המסך פתוח.',
+          )
+        : '';
+      if (!children && !columns) return `<div class="stack">${toggle}</div>`;
+      const summary = children && columns ? 'תת-מסכים ועמודות' : children ? 'תת-מסכים' : 'עמודות';
+      return `<div class="stack screen">${toggle}<details><summary>${summary}</summary>${children}${columns}</details></div>`;
     })
     .join('');
 }
 
-function fieldForms(csrf: string, path: string, fields: FieldToggle[]): string {
-  return `<h3>עמודות</h3><p class="muted">עמודה שפריוריטי מסתיר אי אפשר להציג כאן.</p>${fields
+function fieldForms(csrf: string, path: string, fields: FieldToggle[], hint?: string): string {
+  const line = hint ?? 'עמודה שפריוריטי מסתיר אי אפשר להציג כאן.';
+  return `<h3>עמודות</h3><p class="muted">${line}</p>${fields
     .map((field) => {
       const locked = field.locked ? ' disabled' : '';
       return `<form method="post" action="${esc(path)}/fields" class="choice">${csrfField(csrf)}
@@ -785,10 +943,20 @@ const AUDIT_ACTIONS: Record<string, string> = {
   permission_granted: 'נוספה הרשאה',
   permission_revoked: 'הוסרה הרשאה',
   priority_sync: 'עדכון מפריוריטי',
+  manual_permissions: 'מצב הרשאות ידני',
+  priority_query: 'שאילתה',
+  priority_update_record: 'שינוי רשומה',
   screen_set: 'שונה מסך',
   field_set: 'שונתה עמודה',
+  template_screen: 'שונה מסך בתבנית',
+  template_field: 'שונתה עמודה בתבנית',
+  template_assigned: 'הוחלה תבנית על אנשים',
+  template_deleted: 'נמחקה תבנית',
+  unknown_fields_policy: 'עמודות שלא נקראו',
+  stale_fields_cleared: 'נוקתה רשימת עמודות ישנה',
   access_copied: 'הועתקו הגדרות',
   ceiling_opened: 'נפתחו מסכים לפי פריוריטי',
+  priority_user_linked: 'קושר אדם לפריוריטי',
   help_auth: 'מפתח שנדחה',
 };
 
@@ -796,6 +964,7 @@ const AUDIT_REASONS: Record<string, string> = {
   allow: 'הותר',
   admin: 'שונה כאן',
   login_succeeded: 'נכנס',
+  login_failed: 'הכניסה לא הצליחה',
   invalid_token: 'המפתח לא התקבל',
   field_denied: 'עמודה חסומה',
   tool_denied: 'הפעולה חסומה',
@@ -804,11 +973,43 @@ const AUDIT_REASONS: Record<string, string> = {
   entity_denied: 'המסך לא מותר',
   priority_ceiling: 'חסום לפי פריוריטי',
   priority_unsynced: 'אין תמונת הרשאות עדכנית',
-  api_form_disabled: 'המסך לא פתוח ל-API',
-  api_forms_unknown: 'רשימת מסכי ה-API לא נקראה',
+  api_form_disabled: 'המסך לא זמין בחיבור לפריוריטי',
+  api_forms_unknown: 'רשימת המסכים מפריוריטי לא נקראה',
   read_only: 'השרת במצב קריאה בלבד',
   user_disabled: 'האדם כבוי',
+  fields_unknown: 'העמודות לא ידועות',
+  priority_unlinked: 'האדם לא מקושר לפריוריטי',
+  query_rejected: 'השאילתה לא נבדקה',
+  rate_limited: 'יותר מדי בקשות',
+  print_blocked: 'ההדפסה חסומה',
+  entity_required: 'הקריאה לא ציינה מסך מותר',
+  entity_unmapped: 'הפעולה לא משויכת למסך',
 };
+
+const AUDIT_DETAILS: Record<string, string> = {
+  write: 'שינוי',
+  update: 'שינוי',
+  create: 'יצירה',
+  delete: 'מחיקה',
+  irreversible: 'פעולה שאי אפשר לבטל',
+  read: 'צפייה',
+  unfiltered: 'בלי בחירת עמודות',
+  $search: 'חיפוש חופשי',
+};
+
+function auditDetail(detail: string): string {
+  const raw = detail.trim();
+  if (!raw) return '';
+  if (AUDIT_DETAILS[raw]) return AUDIT_DETAILS[raw];
+  if (raw.includes('.')) return heFieldChoice(raw);
+  if (/^[A-Z][A-Z0-9_]*$/.test(raw)) {
+    const form = heFormChoice(raw);
+    if (form !== raw) return form;
+    const field = heFieldChoice(raw);
+    if (field !== raw) return field;
+  }
+  return raw;
+}
 
 function auditWhat(name: string): string {
   return AUDIT_ACTIONS[name] ?? name;
@@ -832,12 +1033,11 @@ function auditTable(rows: AuditRecord[]): string {
           : row.priorityLogin && row.priorityLogin !== row.username
             ? `${text(row.username)} <span class="muted code">${esc(row.priorityLogin)}</span>`
             : text(row.username);
-      const code = label === row.name ? '' : `<div class="code">${esc(row.name)}</div>`;
       return `<tr>
         <td data-label="מתי">${esc(formatWhen(row.at))}</td>
         <td data-label="מי">${who}</td>
-        <td data-label="מה קרה"><strong>${esc(label)}</strong>${code}</td>
-        <td data-label="תוצאה">${esc(auditResult(row.decision, row.reason))}</td>
+        <td data-label="מה קרה"><strong>${esc(label)}</strong></td>
+        <td data-label="תוצאה">${esc(auditResult(row.decision, row.reason))}${row.detail ? `<div class="muted"><bdi>${esc(auditDetail(row.detail))}</bdi></div>` : ''}</td>
       </tr>`;
     })
     .join('');

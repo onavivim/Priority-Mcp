@@ -14,7 +14,15 @@ import type { Grant } from '../authz/types.js';
 import { AuthzError } from '../authz/types.js';
 import { AdminAuth, equalSecret } from './auth.js';
 import { clientScript } from './client.js';
-import { COMMON_FORMS, heFieldChoice, heFormChoice, heRoleSummary, starterById } from './copy.js';
+import {
+  COLUMN_PICKS,
+  COMMON_FORMS,
+  SCREEN_GROUPS,
+  heFieldChoice,
+  heFormChoice,
+  heRoleSummary,
+  starterById,
+} from './copy.js';
 import { fetchFieldNames } from './metadata.js';
 import { prioritySourceFromEnv } from './priority-source.js';
 import { styles } from './styles.js';
@@ -92,6 +100,10 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     }
     const form: Record<string, string> = Object.create(null);
     for (const [key, value] of new URLSearchParams(await c.req.text())) {
+      if (key === 'userId' && Object.hasOwn(form, key)) {
+        form[key] = `${form[key]},${value}`;
+        continue;
+      }
       if (Object.hasOwn(form, key)) throw new AuthzError(400, 'שדה בטופס הופיע פעמיים.');
       form[key] = value;
     }
@@ -182,6 +194,9 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
           readOnly: options.readOnly !== false,
           syncDetail: store.lastSync()?.detail ?? '',
           confirmSync: c.req.query('confirm') === 'sync',
+          allowUnknownFields: store.allowUnknownFields(),
+          manualPermissions: store.manualPermissions(),
+          starScreens: store.starScreenGrants(),
         },
       ),
     );
@@ -271,8 +286,12 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     const id = c.req.param('id');
     const form = c.get('form');
     const passwordHash = form.password ? await hashPassword(form.password) : null;
-    store.setAdmin(id, form.isAdmin === '1', passwordHash);
-    record(store, session, 'admin_access', { userId: id, isAdmin: form.isAdmin === '1' });
+    const revoked = store.setAdmin(id, form.isAdmin === '1', passwordHash);
+    record(store, session, 'admin_access', {
+      userId: id,
+      isAdmin: form.isAdmin === '1',
+      revoked,
+    });
     return c.redirect(`/users/${id}?notice=saved`, 303);
   });
   app.post('/users/:id/roles', (c) => {
@@ -400,12 +419,52 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     if (form.confirm !== 'yes') {
       throw new AuthzError(400, 'סמנו את האישור לפני הקישור.');
     }
-    store.linkPriorityUser(id, form.priorityLogin ?? '');
+    const linked = store.linkPriorityUser(id, form.priorityLogin ?? '');
     record(store, session, 'priority_user_linked', {
       userId: id,
-      priorityLogin: form.priorityLogin,
+      previousLogin: linked.previousLogin,
+      priorityLogin: linked.login,
+      revoked: linked.revoked,
     });
     return c.redirect(`/users/${id}?notice=saved`, 303);
+  });
+  app.post('/users/:id/clear-stale-fields', (c) => {
+    const session = required(c);
+    const id = c.req.param('id');
+    if (c.get('form').confirm !== 'yes') {
+      throw new AuthzError(400, 'סמנו את האישור לפני ניקוי הרשימה הישנה.');
+    }
+    store.clearStaleFields(id);
+    record(store, session, 'stale_fields_cleared', { userId: id });
+    return c.redirect(`/users/${id}?notice=cleared`, 303);
+  });
+  app.post('/settings/unknown-fields', (c) => {
+    const session = required(c);
+    const form = c.get('form');
+    if (form.confirm !== 'yes') {
+      throw new AuthzError(400, 'סמנו את האישור לפני שינוי ההגדרה הזו.');
+    }
+    const previous = store.allowUnknownFields();
+    const enabled = form.enabled === '1';
+    store.setAllowUnknownFields(enabled);
+    record(store, session, 'unknown_fields_policy', { old: previous, new: enabled });
+    return c.redirect('/?notice=unknown-fields', 303);
+  });
+  app.post('/settings/manual-permissions', (c) => {
+    const session = required(c);
+    const form = c.get('form');
+    if (form.confirm !== 'yes') {
+      throw new AuthzError(400, 'סמנו את האישור לפני שינוי מצב ההרשאות הידני.');
+    }
+    const previous = store.manualPermissions();
+    const enabled = form.enabled === '1';
+    store.setManualPermissions(enabled);
+    record(store, session, 'manual_permissions', {
+      old: previous,
+      new: enabled,
+      username: session.username,
+    });
+    return c.redirect('/?notice=manual-permissions', 303);
   });
   app.post('/users/:id/open-ceiling', (c) => {
     const session = required(c);
@@ -481,18 +540,90 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     }
   });
 
+  app.post('/roles/:id/screens', (c) => {
+    const session = required(c);
+    const id = c.req.param('id');
+    const form = c.get('form');
+    store.setRoleScreen(id, form.form ?? '', form.allowed === '1');
+    record(store, session, 'template_screen', {
+      roleId: id,
+      form: form.form,
+      allowed: form.allowed === '1',
+    });
+    return c.redirect(`/roles/${id}?notice=saved`, 303);
+  });
+  app.post('/roles/:id/fields', (c) => {
+    const session = required(c);
+    const id = c.req.param('id');
+    const form = c.get('form');
+    store.setRoleField(id, form.form ?? '', form.field ?? '', form.hidden === '1');
+    record(store, session, 'template_field', {
+      roleId: id,
+      form: form.form,
+      field: form.field,
+      hidden: form.hidden === '1',
+    });
+    return c.redirect(`/roles/${id}?notice=saved`, 303);
+  });
+  app.post('/roles/:id/assign', (c) => {
+    const session = required(c);
+    const id = c.req.param('id');
+    if (!store.roleById(id)) throw new AuthzError(404, 'Role not found.');
+    const selected = new Set(c.get('form').userId?.split(',').filter(Boolean) ?? []);
+    const chosen = [...selected];
+    let assigned = 0;
+    let removed = 0;
+    for (const user of store.listUsers()) {
+      const has = store.rolesForUser(user.id).some((role) => role.id === id);
+      const want = selected.has(user.id);
+      if (want && !has) {
+        store.setUserRole(user.id, id, true);
+        assigned += 1;
+      } else if (!want && has) {
+        store.setUserRole(user.id, id, false);
+        removed += 1;
+      }
+    }
+    record(store, session, 'template_assigned', { roleId: id, userIds: chosen, assigned, removed });
+    return c.redirect(`/roles/${id}?notice=saved`, 303);
+  });
+  app.post('/roles/:id/delete', (c) => {
+    const session = required(c);
+    const id = c.req.param('id');
+    if (c.get('form').confirm !== 'yes') {
+      throw new AuthzError(400, 'סמנו את האישור לפני מחיקת התבנית.');
+    }
+    const role = store.roleById(id);
+    if (!role) throw new AuthzError(404, 'Role not found.');
+    store.deleteRole(id);
+    record(store, session, 'template_deleted', { roleId: id, name: role.name });
+    return c.redirect('/roles?notice=saved', 303);
+  });
+
   app.get('/audit', (c) => {
     const session = required(c);
     const decisionQuery = c.req.query('decision');
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(c.req.query('day') ?? '')
+      ? (c.req.query('day') ?? '')
+      : '';
+    const from = day ? Date.parse(`${day}T00:00:00.000Z`) : 0;
     const filter = {
       username: (c.req.query('username') ?? '').slice(0, 64),
       name: (c.req.query('name') ?? '').slice(0, 80),
       decision: decisionQuery === 'allow' || decisionQuery === 'deny' ? decisionQuery : '',
+      day,
     };
     return c.html(
       views.auditPage(
         session,
-        store.listAudit({ ...filter, limit: 100 }),
+        store.listAudit({
+          username: filter.username,
+          name: filter.name,
+          decision: filter.decision,
+          from: Number.isFinite(from) ? from : 0,
+          until: Number.isFinite(from) && from > 0 ? from + 86_400_000 : 0,
+          limit: 100,
+        }),
         filter,
         c.req.query('notice'),
       ),
@@ -602,14 +733,56 @@ async function showRole(
   c: QueryContext,
   error?: string,
 ) {
+  const permissions = store.permissionsFor('role', role.id);
+  const allowed = new Set(
+    permissions
+      .filter((grant) => grant.effect === 'allow' && grant.scope === 'entity')
+      .map((grant) => grant.value),
+  );
+  const hidden = new Set(
+    permissions
+      .filter((grant) => grant.effect === 'deny' && grant.scope === 'field')
+      .map((grant) => grant.value),
+  );
+  const tree = SCREEN_GROUPS.map((group) => ({
+    form: group.form,
+    label: heFormChoice(group.form),
+    allowed: allowed.has(group.form),
+    locked: false,
+    note: 'סגור עד שמסמנים. תת-מסך נפרד.',
+    children: group.children.map((child) => ({
+      form: child,
+      label: heFormChoice(child),
+      allowed: allowed.has(child),
+      locked: false,
+      note: 'לא נפתח עם המסך הראשי',
+    })),
+    columns: (COLUMN_PICKS[group.form] ?? []).map((field) => ({
+      form: group.form,
+      field,
+      label: heFieldChoice(`${group.form}.${field}`),
+      hidden:
+        hidden.has(`${group.form}.${field}`) ||
+        hidden.has(field) ||
+        hidden.has('sensitive-cost-price'),
+      locked: false,
+    })),
+  }));
+  const people = store.listUsers().map((user) => ({
+    id: user.id,
+    label: user.displayName || user.username,
+    assigned: store.rolesForUser(user.id).some((item) => item.id === role.id),
+  }));
   return views.rolePage(
     session,
     role,
-    store.permissionsFor('role', role.id),
+    permissions,
     await pickerFor(c.req.query('fieldsFor'), c.req.query('kind'), c.req.query('q')),
     error ? undefined : c.req.query('notice'),
     error,
     confirmFrom(c),
+    tree,
+    people,
   );
 }
 
@@ -812,26 +985,75 @@ function personAccess(
   );
   const ceilingForms = user.ceilingEnforced ? store.formCeilingFor(user.id) : [];
   const ceilingFields = user.ceilingEnforced ? store.fieldCeilingFor(user.id) : [];
-  const names = [...new Set([...ceilingForms.map((form) => form.form), ...COMMON_FORMS])];
-  const screens = names.map((form) => {
+  const manual = store.manualPermissions() && user.ceilingEnforced && !user.formsKnown;
+  const apiForms = new Set(store.apiFormNames() ?? []);
+  const names = manual
+    ? SCREEN_GROUPS.flatMap((group) => [group.form, ...group.children])
+    : [...new Set([...ceilingForms.map((form) => form.form), ...COMMON_FORMS])];
+  const flat = names.map((form) => {
     const cap = ceilingForms.find((item) => item.form === form);
-    const locked = user.ceilingEnforced && (!user.formsKnown || !cap);
+    const locked = manual
+      ? !(form.endsWith('_SUBFORM') || apiForms.has(form))
+      : user.ceilingEnforced && (!user.formsKnown || !cap);
     const note = !user.ceilingEnforced
       ? 'לא מקושר לפריוריטי'
-      : !user.formsKnown
-        ? 'פריוריטי לא שיתף אילו מסכים פתוחים'
-        : !cap
-          ? 'אין גישה בפריוריטי'
-          : cap.access === 'write'
-            ? 'בפריוריטי אפשר גם לשנות'
-            : 'בפריוריטי אפשר רק לראות';
+      : manual && !locked
+        ? 'סגור עד שתפתחו אותו כאן. תת-מסך נפתח בנפרד.'
+        : !user.formsKnown
+          ? 'פריוריטי לא שיתף אילו מסכים פתוחים'
+          : !cap
+            ? 'אין גישה בפריוריטי'
+            : cap.access === 'write'
+              ? 'בפריוריטי אפשר גם לשנות'
+              : 'בפריוריטי אפשר רק לראות';
     const open = allowed.has(form) && !denied.has(form) && !denied.has('*');
     return { form, label: heFormChoice(form), allowed: open && !locked, locked, note };
   });
+  const byForm = new Map(flat.map((screen) => [screen.form, screen]));
+  const columnToggle = (form: string, field: string): views.FieldToggle => {
+    const hiddenByGrant = merged.some(
+      (grant) =>
+        grant.scope === 'field' &&
+        grant.effect === 'deny' &&
+        (grant.value === `${form}.${field}` ||
+          grant.value === field ||
+          grant.value === 'sensitive-cost-price'),
+    );
+    const cap = ceilingFields.find(
+      (item) => item.field === field && (item.form === form || item.form === '*'),
+    );
+    return {
+      form,
+      field,
+      label: heFieldChoice(`${form}.${field}`),
+      hidden: Boolean(cap) || hiddenByGrant,
+      locked: Boolean(cap) && !manual,
+    };
+  };
+  const screens: views.ScreenToggle[] = manual
+    ? SCREEN_GROUPS.flatMap((group) => {
+        const parent = byForm.get(group.form);
+        if (!parent) return [];
+        const node: views.ScreenToggle = {
+          ...parent,
+          children: group.children.flatMap((child) => {
+            const nested = byForm.get(child);
+            return nested ? [nested] : [];
+          }),
+          columns: (COLUMN_PICKS[group.form] ?? []).map((field) => columnToggle(group.form, field)),
+        };
+        return [node];
+      })
+    : flat;
   const columns = new Map<string, { form: string; field: string }>();
+  const customerFields = manual
+    ? ['PRICE', 'COST', 'CUSTBALANCE', 'MAX_CREDIT']
+    : ['PRICE', 'COST'];
+  for (const field of customerFields) {
+    columns.set(`CUSTOMERS.${field}`, { form: 'CUSTOMERS', field });
+  }
   for (const field of ['PRICE', 'COST']) {
     columns.set(`LOGPART.${field}`, { form: 'LOGPART', field });
-    columns.set(`CUSTOMERS.${field}`, { form: 'CUSTOMERS', field });
   }
   for (const field of ceilingFields) {
     if (field.form === '*') continue;
@@ -859,12 +1081,14 @@ function personAccess(
     };
   });
   const syncLine = !user.ceilingEnforced
-    ? 'האדם הזה לא מקושר לפריוריטי. אי אפשר להנפיק מפתח, וכל קריאה נחסמת, עד שמקשרים אותו.'
-    : user.syncStatus === 'failed' || user.syncStatus === 'never' || !user.formsKnown
-      ? 'אין תמונה מלאה של ההרשאות בפריוריטי, ולכן המסכים נשארים סגורים.'
-      : ceilingForms.length === 0
-        ? 'בפריוריטי לא נמצאה לאדם הזה גישה לאף מסך, ולכן אי אפשר לפתוח כלום.'
-        : user.syncDetail || 'ההרשאות הוגבלו לפי מה שפתוח בפריוריטי.';
+    ? 'האדם הזה לא מקושר לפריוריטי. אי אפשר להנפיק מפתח, וכל קריאה חוץ מבדיקת החיבור המקומית נחסמת, גם למנהל הדף.'
+    : manual
+      ? 'מצב הרשאות ידני: פריוריטי לא שיתף את המסכים. סמנו כאן כל מסך וכל תת-מסך בנפרד.'
+      : user.syncStatus === 'failed' || user.syncStatus === 'never' || !user.formsKnown
+        ? 'אין תמונה מלאה של ההרשאות בפריוריטי, ולכן המסכים נשארים סגורים.'
+        : ceilingForms.length === 0
+          ? 'בפריוריטי לא נמצאה לאדם הזה גישה לאף מסך, ולכן אי אפשר לפתוח כלום.'
+          : user.syncDetail || 'ההרשאות הוגבלו לפי מה שפתוח בפריוריטי.';
   return {
     readOnly,
     screens: user.ceilingEnforced ? screens : [],
@@ -873,7 +1097,16 @@ function personAccess(
       .listUsers()
       .filter((item) => item.id !== user.id)
       .map((item) => ({ id: item.id, label: item.displayName || item.username })),
-    pending: user.ceilingEnforced ? [] : store.listPendingLinks(),
+    pending: store.listPendingLinks(),
+    fieldsNotice: !user.ceilingEnforced
+      ? ''
+      : !user.fieldsKnown
+        ? 'unknown'
+        : user.fieldsStale
+          ? 'stale'
+          : '',
+    allowUnknownFields: store.allowUnknownFields(),
+    manualPermissions: manual,
     syncLine,
     replacedRoleRule: replaced,
   };

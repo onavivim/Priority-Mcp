@@ -113,7 +113,9 @@ function hebrewDetail(report: DirectoryReport): string {
     parts.push('לא נמצאו ב-API המסכים שכל אדם רשאי לפתוח, ולכן אי אפשר לפתוח גישה.');
   }
   if (report.coverage.fieldPrivileges !== 'imported') {
-    parts.push('הגבלות על עמודות לא הגיעו מפריוריטי. הסתרה שתעשו כאן נשמרת.');
+    parts.push(
+      'לא הצלחנו לקרוא אילו עמודות מוסתרות. רשימה קודמת נשמרת אם הייתה. בלי רשימה אי אפשר לשנות נתונים, וצפייה בלי בחירת עמודות מותרות נחסמת, אלא אם בבית סומן לאפשר בכל זאת.',
+    );
   }
   if (report.coverage.apiForms !== 'imported') {
     parts.push('לא נקראה רשימת המסכים הפתוחים ל-API, ולכן מסך שלא אומת נשאר חסום.');

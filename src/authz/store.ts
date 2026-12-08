@@ -35,6 +35,8 @@ export interface UserRecord {
   syncDetail: string;
   formsKnown: boolean;
   fieldsKnown: boolean;
+  /** The latest column read failed, and the previous hide list is still in force. */
+  fieldsStale: boolean;
 }
 
 export interface TokenRecord {
@@ -647,27 +649,21 @@ export class AuthzStore {
     addUser('sync_detail', "sync_detail TEXT NOT NULL DEFAULT ''");
     addUser('forms_known', 'forms_known INTEGER NOT NULL DEFAULT 0');
     addUser('fields_known', 'fields_known INTEGER NOT NULL DEFAULT 0');
+    addUser('fields_stale', 'fields_stale INTEGER NOT NULL DEFAULT 0');
     addUser('priority_login_key', "priority_login_key TEXT NOT NULL DEFAULT ''");
-    const linked = this.db
-      .prepare("SELECT id, priority_login FROM users WHERE priority_login <> ''")
-      .all() as Row[];
-    for (const row of linked) {
-      this.db
-        .prepare('UPDATE users SET priority_login_key=? WHERE id=? AND priority_login_key=?')
-        .run(priorityLoginKey(String(row.priority_login ?? '')), String(row.id), '');
+    const auditColumnsEarly = this.db.prepare('PRAGMA table_info(audit_log)').all() as Array<{
+      name?: string;
+    }>;
+    if (!auditColumnsEarly.some((column) => column.name === 'priority_login')) {
+      this.db.exec("ALTER TABLE audit_log ADD COLUMN priority_login TEXT NOT NULL DEFAULT ''");
     }
+    this.separateCaseCollisions();
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS users_priority_login ON users(priority_login) WHERE priority_login <> ''",
     );
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS users_priority_login_key ON users(priority_login_key) WHERE priority_login_key <> ''",
     );
-    const auditColumns = this.db.prepare('PRAGMA table_info(audit_log)').all() as Array<{
-      name?: string;
-    }>;
-    if (!auditColumns.some((column) => column.name === 'priority_login')) {
-      this.db.exec("ALTER TABLE audit_log ADD COLUMN priority_login TEXT NOT NULL DEFAULT ''");
-    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS priority_form_ceiling (
         user_id TEXT NOT NULL,
@@ -708,7 +704,94 @@ export class AuthzStore {
         users_imported INTEGER NOT NULL DEFAULT 0,
         coverage_json TEXT NOT NULL DEFAULT ''
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS mcp_policy (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        allow_unknown_fields INTEGER NOT NULL DEFAULT 0,
+        manual_permissions INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
     `);
+    const policyColumns = this.db.prepare('PRAGMA table_info(mcp_policy)').all() as Array<{
+      name?: string;
+    }>;
+    if (!policyColumns.some((column) => column.name === 'allow_unknown_fields')) {
+      this.db.exec(
+        'ALTER TABLE mcp_policy ADD COLUMN allow_unknown_fields INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!policyColumns.some((column) => column.name === 'manual_permissions')) {
+      this.db.exec(
+        'ALTER TABLE mcp_policy ADD COLUMN manual_permissions INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    this.db.exec(
+      'INSERT OR IGNORE INTO mcp_policy (id, allow_unknown_fields, manual_permissions) VALUES (1, 0, 0)',
+    );
+  }
+
+  /** Off unless an admin turns it on. Applies to every person on this server. */
+  allowUnknownFields(): boolean {
+    const row = this.db.prepare('SELECT allow_unknown_fields FROM mcp_policy WHERE id=1').get() as
+      | Row
+      | undefined;
+    return Number(row?.allow_unknown_fields ?? 0) === 1;
+  }
+
+  setAllowUnknownFields(on: boolean) {
+    this.db.prepare('UPDATE mcp_policy SET allow_unknown_fields=? WHERE id=1').run(on ? 1 : 0);
+  }
+
+  /** Off unless an admin turns it on. Screen grants then replace a missing Priority list. */
+  manualPermissions(): boolean {
+    const row = this.db.prepare('SELECT manual_permissions FROM mcp_policy WHERE id=1').get() as
+      | Row
+      | undefined;
+    return Number(row?.manual_permissions ?? 0) === 1;
+  }
+
+  setManualPermissions(on: boolean) {
+    this.db.prepare('UPDATE mcp_policy SET manual_permissions=? WHERE id=1').run(on ? 1 : 0);
+  }
+
+  /**
+   * Screen allows stored as `*` before this version. They are not deleted:
+   * outside manual mode a known screen list still bounds them. Manual mode ignores them.
+   */
+  starScreenGrants(): { kind: 'template' | 'person'; name: string }[] {
+    const rows = this.db
+      .prepare(
+        `SELECT subject_type, subject_id FROM permissions
+         WHERE scope='entity' AND effect='allow' AND value='*'
+         ORDER BY subject_type, subject_id`,
+      )
+      .all() as Row[];
+    const listed: { kind: 'template' | 'person'; name: string }[] = [];
+    for (const row of rows) {
+      if (row.subject_type === 'role') {
+        const role = this.roleById(String(row.subject_id));
+        if (role) listed.push({ kind: 'template', name: role.name });
+      } else if (row.subject_type === 'user') {
+        const user = this.userById(String(row.subject_id));
+        if (user) listed.push({ kind: 'person', name: user.displayName || user.username });
+      }
+    }
+    return listed;
+  }
+
+  /** Manual screen list applies only when Priority never sent one for this person. */
+  private manualScreensFor(user: UserRecord): boolean {
+    return this.manualPermissions() && user.ceilingEnforced && !user.formsKnown;
+  }
+
+  /**
+   * Drop a hide list that survived a failed column re-read.
+   * Columns become unknown again: writes stay closed, and unfiltered reads stay closed
+   * unless the server-wide switch is on.
+   */
+  clearStaleFields(userId: string) {
+    const user = this.requireUser(userId);
+    if (!user.fieldsStale) throw new AuthzError(400, 'אין רשימת עמודות ישנה לנקות.');
+    this.db.prepare('DELETE FROM priority_field_ceiling WHERE user_id=?').run(userId);
+    this.db.prepare('UPDATE users SET fields_known=0, fields_stale=0 WHERE id=?').run(userId);
   }
 
   /** Older databases reject a print grant because the scope CHECK was created without it. */
@@ -828,6 +911,7 @@ export class AuthzStore {
     if (isAdmin && !passwordHash && !user.hasPassword) {
       throw new AuthzError(400, 'Set a password before granting admin UI access.');
     }
+    let revoked = 0;
     this.transaction(() => {
       if (passwordHash) {
         this.db
@@ -837,7 +921,10 @@ export class AuthzStore {
       } else {
         this.db.prepare('UPDATE users SET is_admin=? WHERE id=?').run(isAdmin ? 1 : 0, userId);
       }
+      if (isAdmin && !user.isAdmin && !user.ceilingEnforced)
+        revoked = this.revokeUserTokens(userId);
     });
+    return revoked;
   }
 
   listUsers(): UserRecord[] {
@@ -973,6 +1060,9 @@ export class AuthzStore {
     if (input.subjectType === 'user') this.requireUser(input.subjectId);
     else if (!this.roleById(input.subjectId)) throw new AuthzError(404, 'Role not found.');
     const grant = normalizeStoredGrant(input.effect, input.scope, input.value);
+    if (grant.scope === 'entity' && grant.value === '*') {
+      throw new AuthzError(400, 'אי אפשר לשמור סימון כוכבית למסך. פתחו כל מסך בשמו.');
+    }
     if (input.subjectType === 'user' && grant.effect === 'allow') {
       this.assertWithinCeiling(input.subjectId, grant);
     }
@@ -1157,9 +1247,13 @@ export class AuthzStore {
     name?: string;
     decision?: string;
     before?: number;
+    from?: number;
+    until?: number;
     limit?: number;
   }): AuditRecord[] {
     const limit = Math.min(200, Math.max(1, filter.limit ?? 50));
+    const from = filter.from ?? 0;
+    const until = filter.until ?? 0;
     return (
       this.db
         .prepare(
@@ -1167,6 +1261,8 @@ export class AuthzStore {
            WHERE (? = '' OR username = ?)
              AND (? = '' OR name = ?)
              AND (? = '' OR decision = ?)
+             AND (? = 0 OR at >= ?)
+             AND (? = 0 OR at < ?)
              AND (? IS NULL OR id < ?)
            ORDER BY id DESC
            LIMIT ?`,
@@ -1178,6 +1274,10 @@ export class AuthzStore {
           filter.name ?? '',
           filter.decision ?? '',
           filter.decision ?? '',
+          from,
+          from,
+          until,
+          until,
           filter.before ?? null,
           filter.before ?? null,
           limit,
@@ -1589,11 +1689,15 @@ export class AuthzStore {
       ? safeDisplay(input.displayName, current.displayName || username)
       : current.displayName || safeDisplay(input.displayName, username);
     const disable = input.inactive && !current.isAdmin;
+    const previousHides = this.fieldCeilingFor(id);
+    const emptyAfterHides =
+      current.fieldsKnown && previousHides.length > 0 && input.fields.length === 0;
+    const keepFields = (!input.fieldsKnown && current.fieldsKnown) || emptyAfterHides;
     this.db
       .prepare(
         `UPDATE users
          SET display_name=?, priority_login=?, priority_login_key=?, priority_user_id=?, ceiling_enforced=1,
-             sync_status=?, synced_at=?, sync_detail=?, forms_known=?, fields_known=?, disabled=?
+             sync_status=?, synced_at=?, sync_detail=?, forms_known=?, fields_known=?, fields_stale=?, disabled=?
          WHERE id=?`,
       )
       .run(
@@ -1605,12 +1709,13 @@ export class AuthzStore {
         this.now(),
         input.syncDetail.slice(0, 500),
         input.formsKnown ? 1 : 0,
-        input.fieldsKnown ? 1 : 0,
+        input.fieldsKnown || keepFields ? 1 : 0,
+        keepFields ? 1 : 0,
         disable || current.disabled ? 1 : 0,
         id,
       );
     if (disable) this.db.prepare('DELETE FROM admin_sessions WHERE user_id=?').run(id);
-    this.replaceUserCeiling(id, input.forms, input.fields);
+    this.replaceUserCeiling(id, input.forms, input.fieldsKnown ? input.fields : [], keepFields);
     return { status: 'saved', id, created };
   }
 
@@ -1680,7 +1785,10 @@ export class AuthzStore {
    * Keeps the local display name. Does not turn an admin back on, and does not
    * re-enable someone who was switched off here.
    */
-  linkPriorityUser(userId: string, login: string): void {
+  linkPriorityUser(
+    userId: string,
+    login: string,
+  ): { previousLogin: string; login: string; revoked: number } {
     const user = this.requireUser(userId);
     const key = priorityLoginKey(login);
     if (!key) throw new AuthzError(400, 'Priority login is empty.');
@@ -1692,18 +1800,23 @@ export class AuthzStore {
     if (taken && taken.id !== user.id) {
       throw new AuthzError(409, 'המשתמש הזה בפריוריטי כבר מקושר למישהו אחר.');
     }
-    if (user.priorityLogin && priorityLoginKey(user.priorityLogin) !== key) {
-      throw new AuthzError(409, 'האדם הזה כבר מקושר למשתמש אחר בפריוריטי.');
-    }
+    const previousLogin = user.priorityLogin;
     const forms = parseForms(pending.forms_json);
     const fields = parseFields(pending.fields_json);
     const inactive = Number(pending.inactive) === 1;
     const disable = inactive && !user.isAdmin;
+    const pendingFieldsKnown = Number(pending.fields_known) === 1;
+    const sameLogin = priorityLoginKey(previousLogin) === key;
+    const previousHides = this.fieldCeilingFor(user.id);
+    const emptyAfterHides =
+      sameLogin && user.fieldsKnown && previousHides.length > 0 && fields.length === 0;
+    const keepFields = sameLogin && user.fieldsKnown && (!pendingFieldsKnown || emptyAfterHides);
+    const revoked = priorityLoginKey(previousLogin) === key ? 0 : this.revokeUserTokens(user.id);
     this.db
       .prepare(
         `UPDATE users
          SET priority_login=?, priority_login_key=?, priority_user_id=?, ceiling_enforced=1,
-             sync_status=?, synced_at=?, sync_detail=?, forms_known=?, fields_known=?, disabled=?
+             sync_status=?, synced_at=?, sync_detail=?, forms_known=?, fields_known=?, fields_stale=?, disabled=?
          WHERE id=?`,
       )
       .run(
@@ -1714,22 +1827,26 @@ export class AuthzStore {
         this.now(),
         String(pending.sync_detail ?? ''),
         Number(pending.forms_known) === 1 ? 1 : 0,
-        Number(pending.fields_known) === 1 ? 1 : 0,
+        pendingFieldsKnown || keepFields ? 1 : 0,
+        keepFields ? 1 : 0,
         disable || user.disabled ? 1 : 0,
         user.id,
       );
-    this.replaceUserCeiling(user.id, forms, fields);
+    this.replaceUserCeiling(user.id, forms, pendingFieldsKnown ? fields : [], keepFields);
     this.db.prepare('DELETE FROM priority_link_pending WHERE login_key=?').run(key);
+    return { previousLogin, login: String(pending.login), revoked };
   }
 
   replaceUserCeiling(
     userId: string,
     forms: { form: string; access: 'read' | 'write' }[],
     fields: FieldCeiling[],
+    keepFields = false,
   ) {
     this.requireUser(userId);
     this.db.prepare('DELETE FROM priority_form_ceiling WHERE user_id=?').run(userId);
-    this.db.prepare('DELETE FROM priority_field_ceiling WHERE user_id=?').run(userId);
+    if (!keepFields)
+      this.db.prepare('DELETE FROM priority_field_ceiling WHERE user_id=?').run(userId);
     const insertForm = this.db.prepare(
       'INSERT INTO priority_form_ceiling (user_id, form_name, access) VALUES (?, ?, ?)',
     );
@@ -1742,14 +1859,15 @@ export class AuthzStore {
       `INSERT INTO priority_field_ceiling (user_id, form_name, field_name, restriction)
        VALUES (?, ?, ?, ?)`,
     );
-    for (const field of fields) {
-      const form = field.form === '*' ? '*' : field.form.toUpperCase();
-      const name = field.field.toUpperCase();
-      if (form !== '*' && !/^[A-Z][A-Z0-9_]{0,40}$/.test(form)) continue;
-      if (!/^[A-Z][A-Z0-9_]{1,40}$/.test(name)) continue;
-      const restriction = field.restriction === 'readonly' ? 'readonly' : 'hidden';
-      insertField.run(userId, form, name, restriction);
-    }
+    if (!keepFields)
+      for (const field of fields) {
+        const form = field.form === '*' ? '*' : field.form.toUpperCase();
+        const name = field.field.toUpperCase();
+        if (form !== '*' && !/^[A-Z][A-Z0-9_]{0,40}$/.test(form)) continue;
+        if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(name)) continue;
+        const restriction = field.restriction === 'readonly' ? 'readonly' : 'hidden';
+        insertField.run(userId, form, name, restriction);
+      }
   }
 
   replaceApiForms(names: readonly string[]) {
@@ -1883,6 +2001,63 @@ export class AuthzStore {
         },
       ]),
     );
+  }
+
+  setRoleScreen(roleId: string, form: string, allowed: boolean) {
+    if (!this.roleById(roleId)) throw new AuthzError(404, 'Role not found.');
+    const value = form.trim().toUpperCase();
+    if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(value)) {
+      throw new AuthzError(400, 'שם המסך לא תקין.');
+    }
+    this.removeSubjectGrant('role', roleId, 'allow', 'entity', value);
+    if (allowed) {
+      this.grant({
+        subjectType: 'role',
+        subjectId: roleId,
+        effect: 'allow',
+        scope: 'entity',
+        value,
+      });
+    }
+  }
+
+  setRoleField(roleId: string, form: string, field: string, hidden: boolean) {
+    if (!this.roleById(roleId)) throw new AuthzError(404, 'Role not found.');
+    const value = `${form.trim().toUpperCase()}.${field.trim().toUpperCase()}`;
+    this.removeSubjectGrant('role', roleId, 'deny', 'field', value);
+    if (hidden) {
+      this.grant({
+        subjectType: 'role',
+        subjectId: roleId,
+        effect: 'deny',
+        scope: 'field',
+        value,
+      });
+    }
+  }
+
+  deleteRole(roleId: string) {
+    if (!this.roleById(roleId)) throw new AuthzError(404, 'Role not found.');
+    this.db.prepare('DELETE FROM user_roles WHERE role_id=?').run(roleId);
+    this.db
+      .prepare("DELETE FROM permissions WHERE subject_type='role' AND subject_id=?")
+      .run(roleId);
+    this.db.prepare('DELETE FROM roles WHERE id=?').run(roleId);
+  }
+
+  private removeSubjectGrant(
+    subjectType: 'role' | 'user',
+    subjectId: string,
+    effect: 'allow' | 'deny',
+    scope: Grant['scope'],
+    value: string,
+  ) {
+    this.db
+      .prepare(
+        `DELETE FROM permissions
+         WHERE subject_type=? AND subject_id=? AND effect=? AND scope=? AND value=?`,
+      )
+      .run(subjectType, subjectId, effect, scope, value);
   }
 
   setScreen(userId: string, form: string, allowed: boolean) {
@@ -2073,9 +2248,16 @@ export class AuthzStore {
     const ceiling = this.loadCeiling(user);
     if (grant.scope === 'entity') {
       if (grant.value === '*') {
-        throw new AuthzError(400, 'אי אפשר לפתוח את כל המסכים. בפריוריטי כל מסך נבדק בנפרד.');
+        throw new AuthzError(400, 'אי אפשר לשמור סימון כוכבית למסך. פתחו כל מסך בשמו.');
       }
-      const blocked = ceilingDecision(ceiling, grant.value, 'read', false);
+      const blocked = ceilingDecision(
+        ceiling,
+        grant.value,
+        'read',
+        false,
+        false,
+        this.manualScreensFor(user),
+      );
       if (blocked) {
         throw new AuthzError(400, 'המסך הזה סגור לאדם הזה בפריוריטי, אי אפשר לפתוח אותו כאן.');
       }
@@ -2089,10 +2271,90 @@ export class AuthzStore {
       }
     }
     if (grant.scope === 'print' && grant.value !== '*') {
-      const blocked = ceilingDecision(ceiling, grant.value, 'read', false);
+      const blocked = ceilingDecision(
+        ceiling,
+        grant.value,
+        'read',
+        false,
+        false,
+        this.manualScreensFor(user),
+      );
       if (blocked) {
         throw new AuthzError(400, 'אפשר להדפיס רק מסך שהאדם יכול לפתוח בפריוריטי.');
       }
+    }
+  }
+
+  /** Drop every active token. Used when a link or promotion would let an old token do more. */
+  private revokeUserTokens(userId: string): number {
+    const result = this.db
+      .prepare('UPDATE api_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL')
+      .run(this.now(), userId);
+    return Number(result.changes);
+  }
+
+  /**
+   * Logins that differ only by case cannot both stay linked. Neither row is
+   * kept: a guessed survivor would be the wrong person. Both become unlinked.
+   */
+  private separateCaseCollisions() {
+    const rows = this.db
+      .prepare("SELECT id, username, priority_login FROM users WHERE priority_login <> ''")
+      .all() as Row[];
+    const groups = new Map<string, Row[]>();
+    for (const row of rows) {
+      const key = priorityLoginKey(String(row.priority_login ?? ''));
+      if (!key) continue;
+      const list = groups.get(key) ?? [];
+      list.push(row);
+      groups.set(key, list);
+    }
+    for (const [key, group] of groups) {
+      if (group.length === 1) {
+        this.db
+          .prepare('UPDATE users SET priority_login_key=? WHERE id=?')
+          .run(key, String(group[0]?.id));
+        continue;
+      }
+      const ids = group.map((row) => String(row.id));
+      for (const row of group) {
+        const id = String(row.id);
+        this.db
+          .prepare(
+            `UPDATE users
+             SET priority_login='', priority_login_key='', priority_user_id='',
+                 ceiling_enforced=0, forms_known=0, fields_known=0, fields_stale=0,
+                 sync_status='failed', sync_detail=?
+             WHERE id=?`,
+          )
+          .run(
+            'Two accounts were linked to the same Priority login aside from letter case. Both links were removed.',
+            id,
+          );
+        const ceilings = this.db
+          .prepare(
+            "SELECT 1 AS n FROM sqlite_master WHERE type='table' AND name='priority_form_ceiling'",
+          )
+          .get();
+        if (ceilings) {
+          this.db.prepare('DELETE FROM priority_form_ceiling WHERE user_id=?').run(id);
+          this.db.prepare('DELETE FROM priority_field_ceiling WHERE user_id=?').run(id);
+        }
+        this.revokeUserTokens(id);
+      }
+      this.insertAudit({
+        userId: null,
+        username: 'system',
+        transport: 'system',
+        kind: 'admin',
+        name: 'priority_login_collision',
+        arguments: { loginKey: key, userIds: ids },
+        decision: 'deny',
+        reason: 'priority_login_collision',
+        status: 'ok',
+        durationMs: 0,
+        detail: 'case-only Priority login collision cleared both links',
+      });
     }
   }
 
@@ -2136,7 +2398,9 @@ export class AuthzStore {
       userGrants,
       priorityLogin: user.priorityLogin,
       ceiling: user.ceilingEnforced ? this.loadCeiling(user) : undefined,
-      strictUnlinked: !user.isAdmin && !user.ceilingEnforced,
+      strictUnlinked: !user.ceilingEnforced,
+      allowUnknownFields: this.allowUnknownFields(),
+      manualPermissions: this.manualPermissions(),
     };
   }
 
@@ -2177,6 +2441,7 @@ export class AuthzStore {
       syncDetail: String(row.sync_detail ?? ''),
       formsKnown: Number(row.forms_known ?? 0) === 1,
       fieldsKnown: Number(row.fields_known ?? 0) === 1,
+      fieldsStale: Number(row.fields_stale ?? 0) === 1,
     };
   }
 
@@ -2234,7 +2499,7 @@ function parseFields(value: unknown): FieldCeiling[] {
       const restriction =
         (item as { restriction?: unknown }).restriction === 'readonly' ? 'readonly' : 'hidden';
       if (form !== '*' && !/^[A-Z][A-Z0-9_]{0,40}$/.test(form)) return [];
-      if (!/^[A-Z][A-Z0-9_]{1,40}$/.test(field)) return [];
+      if (!/^[A-Z][A-Z0-9_]{0,40}$/.test(field)) return [];
       return [{ form, field, restriction }];
     });
   } catch {

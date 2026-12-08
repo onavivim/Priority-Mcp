@@ -2,7 +2,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { CATALOG_TOOLS } from './catalog.js';
 import { ceilingFieldRules } from './ceiling.js';
 import { entitiesForCall } from './entities.js';
-import { effectiveGrants, entityVisible } from './evaluate.js';
+import { effectiveGrants, entityVisible, fieldDenyGrants } from './evaluate.js';
 import { type FieldRule, fieldHidden, fieldRulesFromGrants } from './fields.js';
 import { outputKeyHidden } from './output-fields.js';
 import type { Principal } from './types.js';
@@ -34,6 +34,7 @@ export function redactSecrets(text: string): string {
 function rulesFor(principal: Principal): FieldRule[] {
   return [
     ...fieldRulesFromGrants(effectiveGrants(principal)),
+    ...fieldRulesFromGrants(fieldDenyGrants(principal)),
     ...ceilingFieldRules(principal.ceiling, false),
   ];
 }
@@ -103,9 +104,12 @@ export function redactToolResult(
   const rules = rulesFor(principal);
   const filter = CATALOG_TOOLS.has(tool);
   if (rules.length === 0 && !filter) return result;
-  const entity = entitiesForCall(tool, args, false).entities.find(
-    (name) => name !== '*' && !name.endsWith('_SUBFORM'),
-  );
+  const entity =
+    tool === 'priority_get_current_user'
+      ? 'USERS'
+      : entitiesForCall(tool, args, false).entities.find(
+          (name) => name !== '*' && !name.endsWith('_SUBFORM'),
+        );
   const copy = JSON.parse(JSON.stringify(result)) as CallToolResult;
   const apply = (payload: unknown) => {
     const filtered = filter ? filterCatalog(payload, principal, tool) : payload;

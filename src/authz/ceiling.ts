@@ -14,11 +14,28 @@ export function ceilingDecision(
   form: string,
   operation: AccessOperation,
   readOnly: boolean,
+  allowUnknownFields = false,
+  manualScreens = false,
 ): Decision | undefined {
   if (!ceiling?.enforced) return undefined;
   const name = form.toUpperCase();
-  if (ceiling.syncStatus === 'failed' || ceiling.syncStatus === 'never' || !ceiling.formsKnown) {
+  if (ceiling.syncStatus === 'failed' || ceiling.syncStatus === 'never') {
     return { allow: false, reason: 'priority_unsynced', detail: name || ceiling.syncStatus };
+  }
+  if (!ceiling.formsKnown) {
+    if (!manualScreens) {
+      return { allow: false, reason: 'priority_unsynced', detail: name || ceiling.syncStatus };
+    }
+    const subform = name.endsWith('_SUBFORM');
+    if (!subform) {
+      if (!ceiling.apiForms) return { allow: false, reason: 'api_forms_unknown', detail: name };
+      if (!ceiling.apiForms.has(name))
+        return { allow: false, reason: 'api_form_disabled', detail: name };
+    }
+    if (WRITE_OPS.has(operation) && readOnly) {
+      return { allow: false, reason: 'read_only', detail: name };
+    }
+    return undefined;
   }
   const subform = name.endsWith('_SUBFORM');
   if (!subform) {
@@ -30,9 +47,32 @@ export function ceilingDecision(
   if (!access) return { allow: false, reason: 'priority_ceiling', detail: name };
   if (WRITE_OPS.has(operation)) {
     if (readOnly) return { allow: false, reason: 'read_only', detail: name };
+    if (!ceiling.fieldsKnown && !allowUnknownFields) {
+      return { allow: false, reason: 'fields_unknown', detail: name };
+    }
     if (access !== 'write') return { allow: false, reason: 'priority_ceiling', detail: name };
   }
   return undefined;
+}
+
+/** True when this ceiling includes at least one screen Priority lets the person change. */
+export function ceilingAllowsWrite(
+  ceiling: PriorityCeiling | undefined,
+  allowUnknownFields = false,
+): boolean {
+  if (!ceiling?.enforced || !ceiling.formsKnown) return false;
+  if (!ceiling.fieldsKnown && !allowUnknownFields) return false;
+  for (const access of ceiling.forms.values()) {
+    if (access === 'write') return true;
+  }
+  return false;
+}
+
+/** A finished sync that found no screens. Form-less tools still describe Priority. */
+export function ceilingHasNoForms(ceiling: PriorityCeiling | undefined): boolean {
+  if (!ceiling?.enforced || !ceiling.formsKnown) return false;
+  if (ceiling.syncStatus === 'failed' || ceiling.syncStatus === 'never') return false;
+  return ceiling.forms.size === 0;
 }
 
 /** Column rules imported from Priority. Readonly columns stay visible and block writes. */

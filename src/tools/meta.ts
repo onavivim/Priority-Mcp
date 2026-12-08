@@ -34,6 +34,38 @@ async function fetchMetadata(client: PriorityClient): Promise<unknown> {
   );
 }
 
+/**
+ * Identity only. GetTenantDetails can carry the API user's phone, email, and other
+ * columns. Those are not copied. Column hides still apply to this object afterwards.
+ */
+export function projectPriorityUser(
+  tenant: Record<string, unknown> | undefined,
+  loginName: string | undefined,
+  config: { company?: string; environment?: string },
+): {
+  userName: unknown;
+  company: unknown;
+  environment: unknown;
+  tenantId: unknown;
+  hosted: unknown;
+  source: string;
+} {
+  const named =
+    typeof tenant?.userName === 'string'
+      ? tenant.userName
+      : typeof loginName === 'string'
+        ? loginName
+        : null;
+  return {
+    userName: named,
+    company: tenant?.company ?? config.company ?? null,
+    environment: tenant?.tabini ?? config.environment ?? null,
+    tenantId: tenant?.tenantID ?? null,
+    hosted: tenant?.hosting ?? null,
+    source: tenant ? 'GetTenantDetails()' : loginName ? 'GetLoginName()' : 'configuration',
+  };
+}
+
 export function registerMetaTools(server: McpServer, client: PriorityClient, config: Config) {
   server.tool(
     'priority_list_entities',
@@ -183,23 +215,18 @@ Priority permission.`,
       }
       try {
         const raw = await client.request<unknown>('GetLoginName()');
-        loginName =
-          typeof raw === 'string'
-            ? raw
-            : ((raw as Record<string, unknown> | undefined)?.value as string | undefined);
+        const value =
+          raw && typeof raw === 'object' ? (raw as Record<string, unknown>).value : undefined;
+        loginName = typeof raw === 'string' ? raw : typeof value === 'string' ? value : undefined;
       } catch {
         /* older Priority: function not available */
       }
 
       return textResult({
-        priorityUser: {
-          userName: tenant?.userName ?? loginName ?? null,
-          company: tenant?.company ?? config.priorityCompany ?? null,
-          environment: tenant?.tabini ?? config.priorityEnvironment,
-          tenantId: tenant?.tenantID ?? null,
-          hosted: tenant?.hosting ?? null,
-          source: tenant ? 'GetTenantDetails()' : loginName ? 'GetLoginName()' : 'configuration',
-        },
+        priorityUser: projectPriorityUser(tenant, loginName, {
+          company: config.priorityCompany,
+          environment: config.priorityEnvironment,
+        }),
         serverConfig: {
           environment: config.priorityEnvironment,
           company: config.priorityCompany,

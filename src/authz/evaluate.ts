@@ -1,11 +1,17 @@
 import { classify, requiredLevels } from './catalog.js';
-import { ceilingDecision, ceilingFieldRules } from './ceiling.js';
+import {
+  ceilingAllowsWrite,
+  ceilingDecision,
+  ceilingFieldRules,
+  ceilingHasNoForms,
+} from './ceiling.js';
 import { entitiesForCall, toolTouch } from './entities.js';
 import {
   deniedFieldUse,
   fieldHiddenFor,
   fieldRulesFromGrants,
   normalizeFieldGrant,
+  patternMatches,
 } from './fields.js';
 import type { Decision, Grant, Principal } from './types.js';
 
@@ -39,6 +45,20 @@ export function effectiveGrants(principal: Principal): Grant[] {
     map.set(grantKey(grant), normalizeGrant(grant));
   }
   return [...map.values()];
+}
+
+/** Column hides from every template and from the person. An allow does not cancel a hide. */
+export function fieldDenyGrants(principal: Principal): Grant[] {
+  const seen = new Set<string>();
+  const out: Grant[] = [];
+  for (const grant of [...principal.roleGrants, ...principal.userGrants]) {
+    if (grant.effect !== 'deny' || grant.scope !== 'field') continue;
+    const value = normalizeFieldGrant(grant.value);
+    if (seen.has(value)) continue;
+    seen.add(value);
+    out.push({ effect: 'deny', scope: 'field', value });
+  }
+  return out;
 }
 
 export function decide(
@@ -79,6 +99,21 @@ export function decide(
   if (readOnly && meta.operation !== 'read') {
     return { allow: false, reason: 'read_only', detail: meta.operation };
   }
+  const allowUnknownFields = principal.allowUnknownFields === true;
+  const manualScreens = manualScreenCeiling(principal);
+  if (
+    principal.ceiling?.enforced &&
+    !manualScreens &&
+    (meta.operation === 'write' || meta.operation === 'irreversible') &&
+    !ceilingAllowsWrite(principal.ceiling, allowUnknownFields)
+  ) {
+    return {
+      allow: false,
+      reason:
+        principal.ceiling.fieldsKnown || allowUnknownFields ? 'priority_ceiling' : 'fields_unknown',
+      detail: meta.operation,
+    };
+  }
 
   const touch = toolTouch(tool);
   const resolved = entitiesForCall(tool, args, listOnly);
@@ -87,7 +122,7 @@ export function decide(
   if (!touch.local && resolved.unmapped) return { allow: false, reason: 'entity_unmapped' };
   if (resolved.needsArgument) return { allow: false, reason: 'entity_required' };
   if (listOnly && !touch.local && touch.forms.length === 0 && touch.defaultForms.length === 0) {
-    if (touch.argumentFields.length > 0 && !hasUsableEntity(grants)) {
+    if (touch.argumentFields.length > 0 && !hasUsableEntity(grants, manualScreens)) {
       return { allow: false, reason: 'entity_required' };
     }
   }
@@ -97,15 +132,30 @@ export function decide(
   if (unsyncedCeiling(principal) && !localHealthcheck(tool, args, listOnly)) {
     return { allow: false, reason: 'priority_unsynced', detail: resolved.entities[0] ?? tool };
   }
+  if (
+    ceilingHasNoForms(principal.ceiling) &&
+    resolved.entities.length === 0 &&
+    !localHealthcheck(tool, args, listOnly)
+  ) {
+    return { allow: false, reason: 'priority_ceiling', detail: tool };
+  }
   for (const form of resolved.entities) {
-    if (!entityAllowed(grants, form))
+    if (!entityAllowed(grants, form, manualScreens))
       return { allow: false, reason: 'entity_denied', detail: form };
-    const capped = ceilingDecision(principal.ceiling, form, meta.operation, readOnly);
+    const capped = ceilingDecision(
+      principal.ceiling,
+      form,
+      meta.operation,
+      readOnly,
+      allowUnknownFields,
+      manualScreens,
+    );
     if (capped) return capped;
   }
   const fieldEntities = resolved.entities.filter((form) => form !== '*');
   const rules = [
     ...fieldRulesFromGrants(grants),
+    ...fieldRulesFromGrants(fieldDenyGrants(principal)),
     ...ceilingFieldRules(principal.ceiling, meta.operation !== 'read'),
   ];
   for (const field of resolved.fields) {
@@ -115,6 +165,22 @@ export function decide(
   }
   const hidden = deniedFieldUse(args, fieldEntities, rules, meta.operation !== 'read');
   if (hidden) return { allow: false, reason: 'field_denied', detail: hidden };
+  if (rules.length > 0 && resolved.searches) {
+    return { allow: false, reason: 'field_denied', detail: '$search' };
+  }
+  const unread = unreadColumnRead(
+    principal,
+    tool,
+    args,
+    meta.operation,
+    listOnly,
+    resolved.entities,
+    grants,
+    resolved.fields,
+    resolved.options,
+    resolved.canonicalQuery,
+  );
+  if (unread) return unread;
   if (!listOnly && printBlocked(tool, args, fieldEntities, grants, rules)) {
     return { allow: false, reason: 'print_blocked', detail: fieldEntities.join(',') };
   }
@@ -167,14 +233,235 @@ export function canListTool(
 }
 
 export function entityVisible(principal: Principal, name: string): boolean {
-  if (!entityAllowed(effectiveGrants(principal), name)) return false;
-  return !ceilingDecision(principal.ceiling, name, 'read', false);
+  if (!entityAllowed(effectiveGrants(principal), name, manualScreenCeiling(principal)))
+    return false;
+  return !ceilingDecision(
+    principal.ceiling,
+    name,
+    'read',
+    false,
+    principal.allowUnknownFields === true,
+    manualScreenCeiling(principal),
+  );
 }
 
 /**
  * priority_healthcheck with the defaults only reports this process.
  * checkBackend and diagnostics talk to Priority, so they stay behind the ceiling.
  */
+const COLUMN_SELECT_TOOLS = new Set([
+  'priority_query',
+  'priority_get_record',
+  'priority_execute_odata_query',
+]);
+
+/**
+ * Column privileges were not read and the server switch is off.
+ * A read that would return every column is denied. A read is allowed only when
+ * it names a non-empty column list and every named column has an explicit field allow.
+ * Curated tools cannot name columns, so they stay hidden. Writes are denied earlier.
+ */
+function unreadColumnRead(
+  principal: Principal,
+  tool: string,
+  args: unknown,
+  operation: string,
+  listOnly: boolean,
+  entities: string[],
+  grants: Grant[],
+  callFields: { entity: string; name: string }[],
+  options: readonly string[] | undefined,
+  canonicalQuery: string | undefined,
+): Decision | undefined {
+  const ceiling = principal.ceiling;
+  if (!ceiling?.enforced || ceiling.fieldsKnown || principal.allowUnknownFields) return undefined;
+  if (manualScreenCeiling(principal)) return undefined;
+  if (operation !== 'read') return undefined;
+  if (localHealthcheck(tool, args, listOnly)) return undefined;
+  const business = entities.filter((form) => form !== '*');
+  if (business.length === 0) return undefined;
+  if (listOnly || !COLUMN_SELECT_TOOLS.has(tool)) {
+    if (listOnly && COLUMN_SELECT_TOOLS.has(tool)) return undefined;
+    return { allow: false, reason: 'fields_unknown', detail: 'unfiltered' };
+  }
+  const selected =
+    tool === 'priority_execute_odata_query'
+      ? selectedFromCanonical(options, callFields, business, canonicalQuery)
+      : explicitSelect(tool, args, business[0] ?? '');
+  if (!selected) return { allow: false, reason: 'fields_unknown', detail: 'unfiltered' };
+  const named = [...selected];
+  for (const field of callFields) {
+    if (!named.some((column) => column.entity === field.entity && column.name === field.name)) {
+      named.push(field);
+    }
+  }
+  for (const field of fieldsOnCall(args, business[0] ?? '')) {
+    if (!named.some((column) => column.entity === field.entity && column.name === field.name)) {
+      named.push(field);
+    }
+  }
+  for (const column of named) {
+    if (!columnExplicitlyAllowed(grants, column.entity, column.name)) {
+      return { allow: false, reason: 'fields_unknown', detail: column.name };
+    }
+  }
+  return undefined;
+}
+
+const CLAUSE_WORDS = new Set([
+  'EQ',
+  'NE',
+  'GT',
+  'GE',
+  'LT',
+  'LE',
+  'AND',
+  'OR',
+  'NOT',
+  'TRUE',
+  'FALSE',
+  'NULL',
+  'ADD',
+  'SUB',
+  'MUL',
+  'DIV',
+  'MOD',
+  'ASC',
+  'DESC',
+]);
+
+function fieldsOnCall(args: unknown, fallback: string): { entity: string; name: string }[] {
+  if (!args || typeof args !== 'object') return [];
+  const record = args as Record<string, unknown>;
+  const entity = entityOf(record, fallback);
+  const texts: string[] = [];
+  for (const key of ['filter', 'orderby', 'apply', '$filter', '$orderby', '$apply']) {
+    const value = record[key];
+    if (typeof value === 'string' && value.trim()) texts.push(value);
+  }
+  const names = new Set<string>();
+  for (const text of texts) {
+    const bare = stripODataLiterals(text);
+    for (const match of bare.toUpperCase().matchAll(/\b[A-Z][A-Z0-9_]{0,40}\b/g)) {
+      const name = match[0];
+      if (CLAUSE_WORDS.has(name)) continue;
+      names.add(name);
+    }
+  }
+  if (!entity) return [];
+  return [...names].map((name) => ({ entity, name }));
+}
+
+/** OData literals are single-quoted. `''` is one quote. Double quotes are not literals. */
+function stripODataLiterals(text: string): string {
+  let bare = '';
+  let quoted = false;
+  for (let index = 0; index < text.length; index++) {
+    const ch = text[index] ?? '';
+    if (ch === "'") {
+      if (quoted && text[index + 1] === "'") {
+        index++;
+        continue;
+      }
+      quoted = !quoted;
+      bare += ' ';
+      continue;
+    }
+    bare += quoted ? ' ' : ch;
+  }
+  return bare;
+}
+
+function explicitSelect(
+  tool: string,
+  args: unknown,
+  fallback: string,
+): { entity: string; name: string }[] | null {
+  if (!args || typeof args !== 'object') return null;
+  const record = args as Record<string, unknown>;
+  if (hasExpand(record)) return null;
+  const raw = record.select ?? record.$select;
+  if (raw == null || raw === '') return null;
+  const text = Array.isArray(raw)
+    ? raw.filter((item): item is string => typeof item === 'string').join(',')
+    : String(raw);
+  return splitColumns(text, entityOf(record, fallback));
+}
+
+function hasExpand(record: Record<string, unknown>): boolean {
+  const expand = record.expand ?? record.$expand;
+  if (Array.isArray(expand)) return expand.some((item) => String(item).trim() !== '');
+  return typeof expand === 'string' && expand.trim() !== '';
+}
+
+function entityOf(record: Record<string, unknown>, fallback: string): string {
+  const named = record.form ?? record.entity ?? record.entityType;
+  const raw = typeof named === 'string' && named.trim() ? named : fallback;
+  return raw.trim().toUpperCase();
+}
+
+const PLAIN_COLUMN = /^[A-Z][A-Z0-9_]{0,40}$/;
+const RAW_READ_KEYS = new Set(['$select', '$top', '$skip', '$count']);
+
+/** Never-read mode uses the options prepareRawOData kept, not the raw string. */
+function selectedFromCanonical(
+  options: readonly string[] | undefined,
+  fields: { entity: string; name: string }[],
+  entities: string[],
+  canonicalQuery: string | undefined,
+): { entity: string; name: string }[] | null {
+  if (!options || options.filter((key) => key === '$select').length !== 1) return null;
+  if (options.includes('$expand') || options.some((key) => !RAW_READ_KEYS.has(key))) return null;
+  const forms = entities.filter((form) => form !== '*');
+  if (forms.length !== 1) return null;
+  if (canonicalQuery?.includes('*')) return null;
+  if (fields.length === 0) return null;
+  const entity = forms[0]?.toUpperCase() ?? '';
+  if (!PLAIN_COLUMN.test(entity)) return null;
+  for (const field of fields) {
+    if (!PLAIN_COLUMN.test(field.name) || field.entity.toUpperCase() !== entity) return null;
+  }
+  return fields.map((field) => ({ entity: field.entity.toUpperCase(), name: field.name }));
+}
+
+function splitColumns(text: string, entity: string): { entity: string; name: string }[] | null {
+  if (!PLAIN_COLUMN.test(entity)) return null;
+  const names: string[] = [];
+  for (const part of text.split(',')) {
+    const name = part.trim().toUpperCase();
+    if (!PLAIN_COLUMN.test(name)) return null;
+    names.push(name);
+  }
+  if (names.length === 0) return null;
+  return names.map((name) => ({ entity, name }));
+}
+
+function columnExplicitlyAllowed(grants: Grant[], entity: string, field: string): boolean {
+  const matches = (value: string) => grantCoversColumn(value, entity, field);
+  if (
+    grants.some(
+      (grant) => grant.effect === 'deny' && grant.scope === 'field' && matches(grant.value),
+    )
+  ) {
+    return false;
+  }
+  return grants.some(
+    (grant) => grant.effect === 'allow' && grant.scope === 'field' && matches(grant.value),
+  );
+}
+
+function grantCoversColumn(value: string, entity: string, field: string): boolean {
+  const upper = value.trim().toUpperCase();
+  if (upper === 'SENSITIVE-COST-PRICE') {
+    return field.endsWith('PRICE') || field.endsWith('COST') || field === 'COSTQUANT';
+  }
+  const dot = upper.indexOf('.');
+  if (dot > 0) {
+    return upper.slice(0, dot) === entity && patternMatches(field, upper.slice(dot + 1));
+  }
+  return patternMatches(field, upper);
+}
+
 function localHealthcheck(tool: string, args: unknown, listOnly: boolean): boolean {
   if (tool !== 'priority_healthcheck') return false;
   if (listOnly || args == null || typeof args !== 'object') return true;
@@ -185,11 +472,21 @@ function localHealthcheck(tool: string, args: unknown, listOnly: boolean): boole
 function unsyncedCeiling(principal: Principal): boolean {
   const ceiling = principal.ceiling;
   if (!ceiling?.enforced) return false;
-  return ceiling.syncStatus === 'failed' || ceiling.syncStatus === 'never' || !ceiling.formsKnown;
+  if (ceiling.syncStatus === 'failed' || ceiling.syncStatus === 'never') return true;
+  return !ceiling.formsKnown && !principal.manualPermissions;
+}
+
+/** Linked person, manual mode, and Priority never sent a screen list. */
+function manualScreenCeiling(principal: Principal): boolean {
+  return (
+    principal.manualPermissions === true &&
+    principal.ceiling?.enforced === true &&
+    principal.ceiling.formsKnown === false
+  );
 }
 
 export function hasUsableEntityGrant(principal: Principal): boolean {
-  return hasUsableEntity(effectiveGrants(principal));
+  return hasUsableEntity(effectiveGrants(principal), manualScreenCeiling(principal));
 }
 
 /** True when the user may run some general read, used to show read-only prompts. */
@@ -233,24 +530,23 @@ function entityDenied(grants: Grant[], name: string): boolean {
   );
 }
 
-function entityAllowed(grants: Grant[], name: string): boolean {
+function entityAllowed(grants: Grant[], name: string, exact = false): boolean {
   if (entityDenied(grants, name)) return false;
   const normalized = name.toUpperCase();
-  return grants.some(
-    (grant) =>
-      grant.effect === 'allow' &&
-      grant.scope === 'entity' &&
-      (grant.value === '*' || grant.value === normalized),
-  );
+  return grants.some((grant) => {
+    if (grant.effect !== 'allow' || grant.scope !== 'entity') return false;
+    if (grant.value === normalized) return true;
+    return !exact && grant.value === '*';
+  });
 }
 
-function hasUsableEntity(grants: Grant[]): boolean {
+function hasUsableEntity(grants: Grant[], exact = false): boolean {
   const starDenied = grants.some(
     (grant) => grant.effect === 'deny' && grant.scope === 'entity' && grant.value === '*',
   );
   return grants.some((grant) => {
     if (grant.effect !== 'allow' || grant.scope !== 'entity') return false;
-    if (grant.value === '*') return !starDenied;
+    if (grant.value === '*') return exact ? false : !starDenied;
     return !entityDenied(grants, grant.value);
   });
 }

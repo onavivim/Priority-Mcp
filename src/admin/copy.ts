@@ -134,6 +134,25 @@ const TOOL_LABELS: Record<string, string> = {
   help_auth: 'Sign-in check',
 };
 
+/** Parent screens and the subforms the admin turns on separately. */
+export const SCREEN_GROUPS: { form: string; children: string[] }[] = [
+  { form: 'CUSTOMERS', children: ['CUSTPERSONNEL_SUBFORM'] },
+  { form: 'LOGPART', children: ['PARTBALANCE_SUBFORM'] },
+  { form: 'ORDERS', children: ['ORDERITEMS_SUBFORM'] },
+  { form: 'AINVOICES', children: ['AINVOICEITEMS_SUBFORM'] },
+  { form: 'PORDERS', children: ['PORDERITEMS_SUBFORM'] },
+  { form: 'SUPPLIERS', children: [] },
+  { form: 'WAREHOUSES', children: [] },
+];
+
+/** Columns an admin can hide on a screen, in plain language. */
+export const COLUMN_PICKS: Record<string, string[]> = {
+  CUSTOMERS: ['CUSTBALANCE', 'MAX_CREDIT', 'PRICE', 'PHONE', 'EMAIL'],
+  LOGPART: ['PRICE', 'COST', 'COSTQUANT'],
+  ORDERS: ['TOTPRICE', 'QPRICE', 'DISPRICE'],
+  AINVOICES: ['TOTPRICE', 'VAT'],
+};
+
 export const COMMON_FORMS = [
   'CUSTOMERS',
   'LOGPART',
@@ -270,12 +289,15 @@ const HE_FIELDS: Record<string, string> = {
   SUPDES: 'שם ספק',
   PHONE: 'טלפון',
   EMAIL: 'דוא״ל',
+  CUSTBALANCE: 'יתרת לקוח',
+  MAX_CREDIT: 'מסגרת אשראי',
+  VAT: 'מע״מ',
   WARHSNAME: 'מחסן',
   BALANCE: 'כמות במלאי',
 };
 
 export function heFormLabel(code: string): string {
-  if (code === '*') return 'כל המסכים';
+  if (code === '*') return 'סימון כוכבית לא נספר';
   const key = code.toUpperCase();
   if (HE_FORMS[key]) return HE_FORMS[key];
   if (key.endsWith('_SUBFORM')) return 'שורות במסך';
@@ -283,7 +305,7 @@ export function heFormLabel(code: string): string {
 }
 
 export function heFormChoice(code: string): string {
-  if (code === '*') return 'כל המסכים (*)';
+  if (code === '*') return 'סימון כוכבית לא נספר';
   const key = code.toUpperCase();
   const label = heFormLabel(key);
   if (label === key) return key;

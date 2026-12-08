@@ -1,3 +1,4 @@
+import { columnHiddenNow } from '../authz/field-guard.js';
 /** Capability-aware bounded search with explicit coverage and safe OData continuation. */
 import { PriorityError } from '../client/errors.js';
 import { ODataBuilder } from '../client/odata-builder.js';
@@ -129,8 +130,12 @@ export async function searchForm<T = Record<string, unknown>>(
     throw new Error('top and scanCap must be positive safe integers');
   if (opts.deadlineAt !== undefined && !Number.isFinite(opts.deadlineAt))
     throw new Error('deadlineAt must be a finite timestamp');
+  const formName = opts.form.toUpperCase();
+  const fields = opts.fields.filter((field) => !columnHiddenNow(formName, field));
+  if (fields.length === 0) throw new Error('Every search column is hidden.');
+  const select = opts.select?.filter((field) => !columnHiddenNow(formName, field));
   const keys = opts.keyFields ?? getSchema(opts.form)?.key ?? [];
-  const projection = [...new Set([...(opts.select ?? opts.fields), ...opts.fields, ...keys])];
+  const projection = [...new Set([...(select ?? fields), ...fields, ...keys])];
   const controller = new AbortController();
   const signal = opts.signal
     ? AbortSignal.any([opts.signal, controller.signal])
@@ -145,7 +150,7 @@ export async function searchForm<T = Record<string, unknown>>(
     }
   }
   const scan = (native: boolean): Promise<PageScan<T>> => {
-    const expr = opts.fields
+    const expr = fields
       .map((f) => `contains(${f},'${escapeODataString(opts.query)}')`)
       .join(' or ');
     const filter = native
@@ -211,7 +216,7 @@ export async function searchForm<T = Record<string, unknown>>(
       strategy === 'contains'
         ? result.rows
         : result.rows.filter((row) =>
-            opts.fields.some((f) => {
+            fields.some((f) => {
               const value = (row as Record<string, unknown>)[f];
               return value != null && String(value).toLowerCase().includes(needle);
             }),
