@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
+import { runWithFieldRules } from '../src/authz/field-guard.js';
+import type { FieldRule } from '../src/authz/fields.js';
 import { PriorityError } from '../src/client/errors.js';
 import type { PriorityClient } from '../src/client/priority-client.js';
+import { FORM_SCHEMA } from '../src/lib/priority-schema.js';
 import {
   _resetStringFnSupport,
   _stringFnSupport,
@@ -38,6 +41,44 @@ describe('isUnsupportedFunctionError', () => {
 
 describe('searchForm', () => {
   beforeEach(() => _resetStringFnSupport());
+
+  it('does not search or select a hidden phone, email, or tax id', async () => {
+    const hidden: FieldRule[] = [
+      { entity: 'CUSTOMERS', pattern: 'PHONE' },
+      { entity: 'CUSTOMERS', pattern: 'EMAIL' },
+      { entity: 'CUSTOMERS', pattern: 'WTAXNUM' },
+      { entity: 'SUPPLIERS', pattern: 'PHONE' },
+      { entity: 'SUPPLIERS', pattern: 'EMAIL' },
+    ];
+    const customers = FORM_SCHEMA.CUSTOMERS;
+    const suppliers = FORM_SCHEMA.SUPPLIERS;
+    const { client, queries } = makeClient(async () => ({ value: [{ CUSTNAME: '1' }] }));
+    await runWithFieldRules(hidden, () =>
+      searchForm(client, {
+        form: 'CUSTOMERS',
+        query: '050',
+        fields: customers?.searchFields ?? [],
+        select: ['CUSTNAME', 'CUSTDES', 'PHONE', 'EMAIL', 'STATDES'],
+      }),
+    );
+    expect(queries[0]).toContain('contains(CUSTDES,');
+    expect(queries[0]).toContain('contains(CUSTNAME,');
+    expect(queries[0]).not.toContain('PHONE');
+    expect(queries[0]).not.toContain('EMAIL');
+    expect(queries[0]).not.toContain('WTAXNUM');
+    const supplier = makeClient(async () => ({ value: [{ SUPNAME: '1' }] }));
+    await runWithFieldRules(hidden, () =>
+      searchForm(supplier.client, {
+        form: 'SUPPLIERS',
+        query: '050',
+        fields: suppliers?.searchFields ?? [],
+        select: suppliers?.defaultSelect,
+      }),
+    );
+    expect(supplier.queries[0]).toContain('contains(SUPDES,');
+    expect(supplier.queries[0]).not.toContain('PHONE');
+    expect(supplier.queries[0]).not.toContain('EMAIL');
+  });
 
   it('uses native contains() when the install supports it', async () => {
     const { client, queries } = makeClient(async () => ({

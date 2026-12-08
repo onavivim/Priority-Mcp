@@ -271,13 +271,15 @@ describe('renamed Priority fields', () => {
         value: level,
       });
     }
-    store.grant({
-      subjectType: 'user',
-      subjectId: user.id,
-      effect: 'allow',
-      scope: 'entity',
-      value: '*',
-    });
+    for (const form of knownForms()) {
+      store.grant({
+        subjectType: 'user',
+        subjectId: user.id,
+        effect: 'allow',
+        scope: 'entity',
+        value: form,
+      });
+    }
     linkForCalls(store, user);
     const backend = new PriorityClient(config, logger, fetchImpl);
     const server = createServer(config, logger, backend, {

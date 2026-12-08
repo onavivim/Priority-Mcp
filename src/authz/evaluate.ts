@@ -122,7 +122,7 @@ export function decide(
   if (!touch.local && resolved.unmapped) return { allow: false, reason: 'entity_unmapped' };
   if (resolved.needsArgument) return { allow: false, reason: 'entity_required' };
   if (listOnly && !touch.local && touch.forms.length === 0 && touch.defaultForms.length === 0) {
-    if (touch.argumentFields.length > 0 && !hasUsableEntity(grants)) {
+    if (touch.argumentFields.length > 0 && !hasUsableEntity(grants, manualScreens)) {
       return { allow: false, reason: 'entity_required' };
     }
   }
@@ -140,7 +140,7 @@ export function decide(
     return { allow: false, reason: 'priority_ceiling', detail: tool };
   }
   for (const form of resolved.entities) {
-    if (!entityAllowed(grants, form))
+    if (!entityAllowed(grants, form, manualScreens))
       return { allow: false, reason: 'entity_denied', detail: form };
     const capped = ceilingDecision(
       principal.ceiling,
@@ -233,7 +233,8 @@ export function canListTool(
 }
 
 export function entityVisible(principal: Principal, name: string): boolean {
-  if (!entityAllowed(effectiveGrants(principal), name)) return false;
+  if (!entityAllowed(effectiveGrants(principal), name, manualScreenCeiling(principal)))
+    return false;
   return !ceilingDecision(
     principal.ceiling,
     name,
@@ -274,7 +275,7 @@ function unreadColumnRead(
 ): Decision | undefined {
   const ceiling = principal.ceiling;
   if (!ceiling?.enforced || ceiling.fieldsKnown || principal.allowUnknownFields) return undefined;
-  if (principal.manualPermissions) return undefined;
+  if (manualScreenCeiling(principal)) return undefined;
   if (operation !== 'read') return undefined;
   if (localHealthcheck(tool, args, listOnly)) return undefined;
   const business = entities.filter((form) => form !== '*');
@@ -485,7 +486,7 @@ function manualScreenCeiling(principal: Principal): boolean {
 }
 
 export function hasUsableEntityGrant(principal: Principal): boolean {
-  return hasUsableEntity(effectiveGrants(principal));
+  return hasUsableEntity(effectiveGrants(principal), manualScreenCeiling(principal));
 }
 
 /** True when the user may run some general read, used to show read-only prompts. */
@@ -529,24 +530,23 @@ function entityDenied(grants: Grant[], name: string): boolean {
   );
 }
 
-function entityAllowed(grants: Grant[], name: string): boolean {
+function entityAllowed(grants: Grant[], name: string, exact = false): boolean {
   if (entityDenied(grants, name)) return false;
   const normalized = name.toUpperCase();
-  return grants.some(
-    (grant) =>
-      grant.effect === 'allow' &&
-      grant.scope === 'entity' &&
-      (grant.value === '*' || grant.value === normalized),
-  );
+  return grants.some((grant) => {
+    if (grant.effect !== 'allow' || grant.scope !== 'entity') return false;
+    if (grant.value === normalized) return true;
+    return !exact && grant.value === '*';
+  });
 }
 
-function hasUsableEntity(grants: Grant[]): boolean {
+function hasUsableEntity(grants: Grant[], exact = false): boolean {
   const starDenied = grants.some(
     (grant) => grant.effect === 'deny' && grant.scope === 'entity' && grant.value === '*',
   );
   return grants.some((grant) => {
     if (grant.effect !== 'allow' || grant.scope !== 'entity') return false;
-    if (grant.value === '*') return !starDenied;
+    if (grant.value === '*') return exact ? false : !starDenied;
     return !entityDenied(grants, grant.value);
   });
 }

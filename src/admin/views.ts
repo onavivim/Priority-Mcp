@@ -75,6 +75,7 @@ export interface HomeInfo {
   confirmSync: boolean;
   allowUnknownFields: boolean;
   manualPermissions: boolean;
+  starScreens?: { kind: 'template' | 'person'; name: string }[];
 }
 
 export interface TokenActivity {
@@ -203,6 +204,7 @@ export function dashboard(
       ${syncBox}
     </section>
     ${home.manualPermissions ? '<p class="error" role="alert">מצב הרשאות ידני פועל. הרשאות המסכים לא יובאו מפריוריטי. כל מסך וכל תת-מסך נפתח רק אם סימנתם אותו לאדם. עמודה שלא הוסתרה כאן גלויה. שינוי נתונים עדיין חסום כשהשרת במצב קריאה בלבד.</p>' : ''}
+    ${starScreenWarning(home.manualPermissions, home.starScreens ?? [])}
     ${manualPermissionsBox(session.csrf, home.manualPermissions)}
     ${unknownFieldsBox(session.csrf, home.allowUnknownFields)}
     <section class="card"><h2>מה קרה לאחרונה</h2>${auditTable(recent)}</section>`,
@@ -424,7 +426,7 @@ export function rolePage(
     ${people.length ? applyTemplateForm(session.csrf, path, people) : ''}
     <form method="post" action="${esc(path)}/delete" class="card">${csrfField(session.csrf)}
       <h2>מחיקת התבנית</h2>
-      <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>למחוק את ${text(role.name)}</strong><small>השיוך יוסר מכל האנשים. ההסתרות והמסכים של התבנית לא יישארו.</small></span></label>
+      <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>למחוק את ${text(role.name)}</strong><small>השיוך יוסר. מחיקה תסיר את הסתרות העמודות אצל ${people.filter((person) => person.assigned).length} אנשים, והעמודות שהוסתרו רק בתבנית הזו יחזרו להיות גלויות.</small></span></label>
       <p class="actions"><button class="warn" type="submit">מחיקה</button></p>
     </form>
     ${starterBlock(session.csrf, path, permissions.length === 0)}
@@ -509,6 +511,17 @@ function clearStaleForm(csrf: string, path: string): string {
     <label class="choice"><input type="checkbox" name="confirm" value="yes" required><span><strong>נקה את רשימת העמודות המוסתרות הישנה</strong><small>הרשימה תימחק. העמודות יישארו לא ידועות: אי אפשר לשנות נתונים, וצפייה בלי בחירת עמודות מותרות נחסמת, עד עדכון שיצליח לקרוא אותן.</small></span></label>
     <p class="actions"><button type="submit">ניקוי הרשימה הישנה</button></p>
   </form>`;
+}
+
+function starScreenWarning(
+  manual: boolean,
+  holders: { kind: 'template' | 'person'; name: string }[],
+): string {
+  if (!manual || holders.length === 0) return '';
+  const names = holders
+    .map((holder) => `${holder.kind === 'template' ? 'תבנית' : 'אדם'} ${text(holder.name)}`)
+    .join(', ');
+  return `<p class="error" role="alert">יש הרשאת מסך ישנה עם סימון כוכבית אצל: ${names}. הסימון הזה לא פותח אף מסך ולא אף תת-מסך. פתחו כל מסך בשמו, ואז מחקו את ההרשאה הישנה.</p>`;
 }
 
 function manualPermissionsBox(csrf: string, enabled: boolean): string {
@@ -1024,7 +1037,7 @@ function auditTable(rows: AuditRecord[]): string {
         <td data-label="מתי">${esc(formatWhen(row.at))}</td>
         <td data-label="מי">${who}</td>
         <td data-label="מה קרה"><strong>${esc(label)}</strong></td>
-        <td data-label="תוצאה">${esc(auditResult(row.decision, row.reason))}${row.detail ? `<div class="muted">${esc(auditDetail(row.detail))}</div>` : ''}</td>
+        <td data-label="תוצאה">${esc(auditResult(row.decision, row.reason))}${row.detail ? `<div class="muted"><bdi>${esc(auditDetail(row.detail))}</bdi></div>` : ''}</td>
       </tr>`;
     })
     .join('');

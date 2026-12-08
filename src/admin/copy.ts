@@ -297,7 +297,7 @@ const HE_FIELDS: Record<string, string> = {
 };
 
 export function heFormLabel(code: string): string {
-  if (code === '*') return 'כל המסכים';
+  if (code === '*') return 'סימון כוכבית לא נספר';
   const key = code.toUpperCase();
   if (HE_FORMS[key]) return HE_FORMS[key];
   if (key.endsWith('_SUBFORM')) return 'שורות במסך';
@@ -305,7 +305,7 @@ export function heFormLabel(code: string): string {
 }
 
 export function heFormChoice(code: string): string {
-  if (code === '*') return 'כל המסכים (*)';
+  if (code === '*') return 'סימון כוכבית לא נספר';
   const key = code.toUpperCase();
   const label = heFormLabel(key);
   if (label === key) return key;

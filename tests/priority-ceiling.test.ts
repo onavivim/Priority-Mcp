@@ -538,7 +538,7 @@ describe('fail closed', () => {
       subjectId: user.id,
       effect: 'allow',
       scope: 'entity',
-      value: '*',
+      value: 'CUSTOMERS',
     });
     expect(() => db.issueToken(user.id, 'מפתח', null)).toThrow(/פריוריטי/);
     const principal = must(db.principalByUsername('dana'));
@@ -2604,5 +2604,151 @@ describe('manual permissions', () => {
     const templateHtml = await templates.text();
     expect(templateHtml).toContain('הוחלה תבנית על אנשים');
     expect(templateHtml).not.toContain('>template_assigned<');
+    expect(logHtml).toContain('<bdi>חשבוניות (AINVOICES)</bdi>');
+  });
+
+  it('ignores a star screen grant in manual mode and rejects a new one over HTTP', async () => {
+    const { db, id } = linked();
+    db.replaceApiForms(['CUSTOMERS', 'ORDERS', 'FNCTRANS', 'USERS', 'AINVOICES']);
+    const role = db.createRole('מכירות', 'ישן');
+    db.grant({
+      subjectType: 'role',
+      subjectId: role.id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    db.db
+      .prepare(
+        `INSERT INTO permissions (subject_type, subject_id, effect, scope, value)
+         VALUES ('role', ?, 'allow', 'entity', '*')`,
+      )
+      .run(role.id);
+    db.db
+      .prepare(
+        `INSERT INTO permissions (subject_type, subject_id, effect, scope, value)
+         VALUES ('user', ?, 'allow', 'entity', '*')`,
+      )
+      .run(id);
+    db.setUserRole(id, role.id, true);
+    db.setManualPermissions(true);
+    expect(() =>
+      db.grant({
+        subjectType: 'role',
+        subjectId: role.id,
+        effect: 'allow',
+        scope: 'entity',
+        value: '*',
+      }),
+    ).toThrow(/כוכבית/);
+    expect(() =>
+      db.grant({
+        subjectType: 'user',
+        subjectId: id,
+        effect: 'allow',
+        scope: 'entity',
+        value: '*',
+      }),
+    ).toThrow(/כוכבית/);
+    const who = must(db.principalById(id));
+    for (const form of ['CUSTOMERS', 'ORDERS', 'FNCTRANS', 'USERS']) {
+      expect(decide(who, 'priority_query', { form }).reason, form).toBe('entity_denied');
+    }
+    expect(
+      decide(who, 'priority_execute_odata_query', {
+        entity: "CUSTOMERS('C1')/ORDERITEMS_SUBFORM",
+        query: '?$select=CUSTNAME',
+      }).reason,
+    ).toBe('entity_denied');
+    expect(
+      decide(who, 'priority_execute_odata_query', {
+        entity: 'CUSTOMERS',
+        query: '?$expand=CUSTPERSONNEL_SUBFORM',
+      }).reason,
+    ).toBe('entity_denied');
+    db.setScreen(id, 'CUSTOMERS', true);
+    const named = must(db.principalById(id));
+    expect(decide(named, 'priority_query', { form: 'CUSTOMERS' }).allow).toBe(true);
+    expect(
+      decide(named, 'priority_execute_odata_query', {
+        entity: 'CUSTOMERS',
+        query: '?$expand=CUSTPERSONNEL_SUBFORM',
+      }).reason,
+    ).toBe('entity_denied');
+
+    const password = 'Manual-admin-pass-1';
+    db.upsertAdmin('admin', await hashPassword(password));
+    const app = createAdminApp(db, { secureCookie: false, readOnly: true });
+    const origin = 'http://127.0.0.1:8787';
+    const login = await app.request(`${origin}/login`);
+    const loginHtml = await login.text();
+    const loginCsrf = loginHtml.match(/name="csrf" value="([^"]+)"/)?.[1] ?? '';
+    const loginCookie =
+      login.headers
+        .getSetCookie()
+        .find((value) => value.startsWith('priority_admin_login_csrf='))
+        ?.split(';')[0] ?? '';
+    const signed = await app.request(`${origin}/login`, {
+      method: 'POST',
+      headers: { origin, cookie: loginCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ csrf: loginCsrf, username: 'admin', password }),
+    });
+    const session =
+      signed.headers
+        .getSetCookie()
+        .find((value) => value.startsWith('priority_admin_session='))
+        ?.split(';')[0] ?? '';
+    const home = await app.request(`${origin}/`, { headers: { cookie: session } });
+    const homeHtml = await home.text();
+    expect(homeHtml).toContain('סימון כוכבית');
+    expect(homeHtml).toContain('תבנית');
+    expect(homeHtml).toContain('מכירות');
+    expect(homeHtml).toContain('עדה');
+    expect(homeHtml).not.toContain('כל המסכים');
+    const person = await app.request(`${origin}/users/${id}`, { headers: { cookie: session } });
+    const personHtml = await person.text();
+    const customers = personHtml.slice(personHtml.indexOf('לקוחות (CUSTOMERS)'));
+    const group = customers.slice(0, customers.indexOf('פריטים (LOGPART)'));
+    expect(group).toContain('>פתוח<');
+    expect(group).toContain('>סגור<');
+    const csrf = homeHtml.match(/name="csrf" value="([^"]+)"/)?.[1] ?? '';
+    const rejected = await app.request(`${origin}/roles/${role.id}/permissions`, {
+      method: 'POST',
+      headers: { origin, cookie: session, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ csrf, scope: 'entity', effect: 'allow', value: '*' }),
+    });
+    expect(rejected.status).toBe(400);
+    const rejectedHtml = await rejected.text();
+    expect(rejectedHtml).toContain('סימון כוכבית');
+    expect(rejectedHtml).not.toContain('כל המסכים');
+    expect(rejectedHtml).toContain('מחיקה תסיר את הסתרות העמודות אצל 1 אנשים');
+    const userRejected = await app.request(`${origin}/users/${id}/permissions`, {
+      method: 'POST',
+      headers: { origin, cookie: session, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ csrf, scope: 'entity', effect: 'allow', value: '*' }),
+    });
+    expect(userRejected.status).toBe(400);
+    expect(await userRejected.text()).toContain('סימון כוכבית');
+  });
+
+  it('keeps the unread-column gate for a person whose screens are already known', () => {
+    const { db, id } = linked(false, true);
+    db.setManualPermissions(true);
+    db.setScreen(id, 'CUSTOMERS', true);
+    const who = must(db.principalByUsername('ada'));
+    expect(who.manualPermissions).toBe(true);
+    expect(who.ceiling?.formsKnown).toBe(true);
+    expect(who.ceiling?.fieldsKnown).toBe(false);
+    expect(decide(who, 'priority_query', { form: 'CUSTOMERS' }).reason).toBe('fields_unknown');
+    expect(
+      decide(who, 'priority_execute_odata_query', {
+        entity: 'CUSTOMERS',
+        query: '?$top=1',
+      }).reason,
+    ).toBe('fields_unknown');
+    expect(decide(who, 'priority_list_customers', {}).reason).toBe('fields_unknown');
+    expect(decide(who, 'priority_get_record', { form: 'CUSTOMERS', key: 'C1' }).reason).toBe(
+      'fields_unknown',
+    );
   });
 });

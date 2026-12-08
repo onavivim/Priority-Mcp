@@ -752,6 +752,31 @@ export class AuthzStore {
     this.db.prepare('UPDATE mcp_policy SET manual_permissions=? WHERE id=1').run(on ? 1 : 0);
   }
 
+  /**
+   * Screen allows stored as `*` before this version. They are not deleted:
+   * outside manual mode a known screen list still bounds them. Manual mode ignores them.
+   */
+  starScreenGrants(): { kind: 'template' | 'person'; name: string }[] {
+    const rows = this.db
+      .prepare(
+        `SELECT subject_type, subject_id FROM permissions
+         WHERE scope='entity' AND effect='allow' AND value='*'
+         ORDER BY subject_type, subject_id`,
+      )
+      .all() as Row[];
+    const listed: { kind: 'template' | 'person'; name: string }[] = [];
+    for (const row of rows) {
+      if (row.subject_type === 'role') {
+        const role = this.roleById(String(row.subject_id));
+        if (role) listed.push({ kind: 'template', name: role.name });
+      } else if (row.subject_type === 'user') {
+        const user = this.userById(String(row.subject_id));
+        if (user) listed.push({ kind: 'person', name: user.displayName || user.username });
+      }
+    }
+    return listed;
+  }
+
   /** Manual screen list applies only when Priority never sent one for this person. */
   private manualScreensFor(user: UserRecord): boolean {
     return this.manualPermissions() && user.ceilingEnforced && !user.formsKnown;
@@ -1035,6 +1060,9 @@ export class AuthzStore {
     if (input.subjectType === 'user') this.requireUser(input.subjectId);
     else if (!this.roleById(input.subjectId)) throw new AuthzError(404, 'Role not found.');
     const grant = normalizeStoredGrant(input.effect, input.scope, input.value);
+    if (grant.scope === 'entity' && grant.value === '*') {
+      throw new AuthzError(400, 'אי אפשר לשמור סימון כוכבית למסך. פתחו כל מסך בשמו.');
+    }
     if (input.subjectType === 'user' && grant.effect === 'allow') {
       this.assertWithinCeiling(input.subjectId, grant);
     }
@@ -2220,7 +2248,7 @@ export class AuthzStore {
     const ceiling = this.loadCeiling(user);
     if (grant.scope === 'entity') {
       if (grant.value === '*') {
-        throw new AuthzError(400, 'אי אפשר לפתוח את כל המסכים. בפריוריטי כל מסך נבדק בנפרד.');
+        throw new AuthzError(400, 'אי אפשר לשמור סימון כוכבית למסך. פתחו כל מסך בשמו.');
       }
       const blocked = ceilingDecision(
         ceiling,

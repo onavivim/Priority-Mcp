@@ -196,6 +196,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
           confirmSync: c.req.query('confirm') === 'sync',
           allowUnknownFields: store.allowUnknownFields(),
           manualPermissions: store.manualPermissions(),
+          starScreens: store.starScreenGrants(),
         },
       ),
     );
