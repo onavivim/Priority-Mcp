@@ -106,6 +106,27 @@ button, .btn {
 button.secondary, .btn.secondary { background: #fff; color: var(--accent); border: 1px solid #cfc6b8 }
 button.warn, .btn.warn { background: var(--danger) }
 button:disabled { opacity: 0.6 }
+button.toggle {
+  border-radius: 999px; min-width: 7rem; padding: 6px 14px; text-align: center;
+  white-space: nowrap; flex: 0 0 auto; align-self: center;
+}
+button.toggle.on, button.toggle.shown {
+  background: var(--accent); color: var(--accent-ink); border: 1px solid var(--accent);
+}
+button.toggle.off {
+  background: #fff; color: var(--muted); border: 1px solid #cfc6b8; font-weight: 650;
+}
+button.toggle.hidden {
+  background: var(--warn-soft); color: var(--warn); border: 1px solid #e6c89a;
+}
+button.toggle[aria-busy="true"] { opacity: 0.72 }
+button.pill {
+  background: #fff; color: var(--ink); border: 1px solid #cfc6b8;
+  border-radius: 999px; padding: 6px 12px; font-weight: 650;
+}
+button.pill.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent) }
+.saved-flag { color: var(--ok); font-size: 13px; font-weight: 650; align-self: center }
+.toggle-error { margin-top: 8px }
 
 .kinds { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin: 12px 0 }
 .kinds a {
@@ -151,6 +172,23 @@ details.card > summary, details > summary { cursor: pointer; font-weight: 750 }
 .stack.screen > details { margin-top: 6px; padding: 8px 12px; background: #fff; border: 1px solid var(--line); border-radius: 12px }
 .stack.screen > details > summary { margin-bottom: 8px }
 .stack.screen .stack { padding-inline-start: 12px }
+.people-tools { display: grid; gap: 10px; margin: 4px 0 14px }
+.people-tools p { margin: 0 }
+.pills { display: flex; flex-wrap: wrap; gap: 8px }
+.count-line { font-size: 13px }
+.settings-footer {
+  display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px 28px;
+}
+.settings-footer form.access-form { flex: 1 1 280px; min-width: min(100%, 280px); margin: 0 }
+.settings-footer form.access-form > .actions { margin: 0 }
+.account-switch { flex: 0 0 auto; margin: 0 }
+.account-switch .actions,
+.account-switch form { margin: 0 }
+form.token-issue {
+  align-items: end; margin-top: 16px; grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+form.token-issue > p { margin: 0 }
+form.token-issue .actions button { width: 100%; min-height: 44px }
 .crumbs { margin: 0 0 8px; color: var(--muted) }
 .crumbs a { font-weight: 650 }
 pre.detail {
@@ -167,6 +205,9 @@ pre.detail {
   main { padding: 16px 16px 48px }
   h1 { font-size: 26px }
   .split { grid-template-columns: 1fr }
+  form.token-issue { grid-template-columns: 1fr }
+  .settings-footer { display: grid; align-items: stretch }
+  .account-switch { padding-top: 12px; border-top: 1px solid var(--line) }
   thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0) }
   table, tbody, tr, td { display: block; width: 100% }
   tr { padding: 8px 0; border-bottom: 1px solid var(--line) }
