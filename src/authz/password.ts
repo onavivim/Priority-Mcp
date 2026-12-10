@@ -5,8 +5,8 @@ import { AuthzError } from './types.js';
 const options = { N: 32768, r: 8, p: 3, maxmem: 64 * 1024 * 1024 };
 
 export async function hashPassword(password: string): Promise<string> {
-  if (password.length < 16 || password.length > 128) {
-    throw new AuthzError(400, 'Password must be 16–128 characters.');
+  if (password.length < 10 || password.length > 128) {
+    throw new AuthzError(400, 'Password must be 10–128 characters.');
   }
   const salt = randomBytes(16).toString('hex');
   const key = await scryptKey(password, salt);
