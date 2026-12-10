@@ -553,6 +553,163 @@ describe('admin UI', () => {
     expect(disabledHtml).toContain('החשבון כבוי');
     expect(disabledHtml).not.toContain('What this person can do');
   });
+
+  it('marks screen and column toggles, and still saves them with a normal POST', async () => {
+    const { store, app } = boot();
+    open.push(store);
+    const role = store.createRole('מחסן', 'בדיקת מסכים');
+    store.grant({
+      subjectType: 'role',
+      subjectId: role.id,
+      effect: 'allow',
+      scope: 'entity',
+      value: 'CUSTOMERS',
+    });
+    store.grant({
+      subjectType: 'role',
+      subjectId: role.id,
+      effect: 'deny',
+      scope: 'field',
+      value: 'CUSTOMERS.PHONE',
+    });
+    const session = await signIn(app);
+    const page = await app.request(`${origin}/roles/${role.id}`, { headers: { cookie: session } });
+    const html = await page.text();
+    expect(page.status).toBe(200);
+    assertHebrew(html);
+    assertPostCsrf(html);
+    expect(html).toContain('data-toggle="screen"');
+    expect(html).toContain('data-toggle="field"');
+    expect(html).toContain('class="toggle on"');
+    expect(html).toContain('class="toggle off"');
+    expect(html).toContain('class="toggle shown"');
+    expect(html).toContain('class="toggle hidden"');
+    expect(html).toContain('>פתוח<');
+    expect(html).toContain('>סגור<');
+    expect(html).toContain('>גלוי<');
+    expect(html).toContain('>מוסתר<');
+    expect(html).toContain('<details><summary>תת-מסכים ועמודות</summary>');
+    const customers = screenForm(html, 'CUSTOMERS');
+    expect(customers).toContain('class="toggle on"');
+    expect(customers).toContain('name="allowed" value="0"');
+    const phone = fieldForm(html, 'CUSTOMERS', 'PHONE');
+    expect(phone).toContain('class="toggle hidden"');
+    expect(phone).toContain('method="post"');
+
+    const closed = await app.request(`${origin}/roles/${role.id}/screens`, {
+      method: 'POST',
+      headers: {
+        origin,
+        cookie: session,
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        csrf: hidden(html, 'csrf'),
+        form: 'LOGPART',
+        allowed: '1',
+      }),
+    });
+    expect(closed.status).toBe(303);
+    const again = await app.request(`${origin}/roles/${role.id}`, { headers: { cookie: session } });
+    const opened = screenForm(await again.text(), 'LOGPART');
+    expect(opened).toContain('class="toggle on"');
+    expect(opened).toContain('>פתוח<');
+    expect(opened).toContain('method="post"');
+  });
+
+  it('filters the people list in markup and separates the person actions', async () => {
+    const { store, app } = boot();
+    open.push(store);
+    const linked = store.importPriorityUser({
+      login: 'dana',
+      priorityUserId: '9',
+      displayName: 'דנה כהן',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [{ form: 'CUSTOMERS', access: 'read' }],
+      fields: [],
+    });
+    if (linked.status !== 'saved') throw new Error('expected the Priority user to link');
+    store.issueToken(linked.id, 'laptop', null);
+    const noam = store.createUser({
+      username: 'noam',
+      displayName: 'נועם לוי',
+      isAdmin: false,
+      passwordHash: null,
+    });
+    store.setDisabled(noam.id, true);
+
+    const session = await signIn(app);
+    const list = await app.request(`${origin}/users`, { headers: { cookie: session } });
+    const listHtml = await list.text();
+    expect(list.status).toBe(200);
+    assertHebrew(listHtml);
+    expect(listHtml).toContain('data-people-search');
+    expect(listHtml).toContain('חיפוש');
+    expect(listHtml).toContain('>הכול<');
+    expect(listHtml).toContain('>פעילים בלבד<');
+    expect(listHtml).toContain('>יש מפתח<');
+    expect(listHtml).toContain('מציג 3 מתוך 3');
+    expect(listHtml).toContain('אין אנשים שתואמים לחיפוש');
+    const dana = personRow(listHtml, 'dana');
+    expect(dana).toContain('data-name="דנה כהן"');
+    expect(dana).toContain('data-login="dana"');
+    expect(dana).toContain('data-active="1"');
+    expect(dana).toContain('data-key="1"');
+    const disabled = personRow(listHtml, 'noam');
+    expect(disabled).toContain('data-name="נועם לוי"');
+    expect(disabled).toContain('data-login=""');
+    expect(disabled).toContain('data-active="0"');
+    expect(disabled).toContain('data-key="0"');
+
+    const person = await app.request(`${origin}/users/${linked.id}`, {
+      headers: { cookie: session },
+    });
+    const personHtml = await person.text();
+    assertPostCsrf(personHtml);
+    expect(personHtml).toContain('data-toggle="screen"');
+    expect(personHtml).toContain('data-toggle="field"');
+    expect(personHtml).toContain('class="settings-footer"');
+    expect(personHtml).toContain('class="row token-issue"');
+    const access = personHtml.split('class="access-form"')[1]?.split('class="account-switch"')[0];
+    expect(access).toContain('שמירת גישה לדף');
+    expect(access).not.toContain('כיבוי האדם');
+    const zone = personHtml.split('class="account-switch"')[1]?.split('class="row token-issue"')[0];
+    expect(zone).toContain('כיבוי האדם');
+    expect(zone).not.toContain('שמירת גישה לדף');
+    const tokenForm = personHtml.split('class="row token-issue"')[1]?.split('</form>')[0] ?? '';
+    expect(tokenForm).toContain('שם למפתח');
+    expect(tokenForm).toContain('תוקף בימים');
+    expect(tokenForm).toContain('הנפקה עם שם אחר');
+    expect(tokenForm).toContain('name="csrf"');
+    expect(tokenForm.indexOf('שם למפתח')).toBeLessThan(tokenForm.indexOf('תוקף בימים'));
+    expect(tokenForm.indexOf('תוקף בימים')).toBeLessThan(tokenForm.indexOf('הנפקה עם שם אחר'));
+
+    const css = await (await app.request(`${origin}/assets/app.css`)).text();
+    expect(css).toMatch(
+      /button\.toggle\.on,\s*button\.toggle\.shown\s*\{[^}]*background:\s*var\(--accent\)/,
+    );
+    expect(css).toMatch(/button\.toggle\.off\s*\{[^}]*background:\s*#fff/);
+    expect(css).toMatch(/button\.toggle\.hidden\s*\{[^}]*background:\s*var\(--warn-soft\)/);
+    expect(css).toContain('align-items: flex-end');
+    expect(css).toContain('form.token-issue');
+    expect(css).toContain('align-items: end');
+    expect(css).toContain('grid-template-columns: repeat(3, minmax(0, 1fr))');
+
+    const script = await (await app.request(`${origin}/assets/app.js`)).text();
+    expect(script).toContain('data-people-search');
+    expect(script).toContain('נשמר');
+    expect(script).toContain("credentials: 'same-origin'");
+    expect(script).not.toMatch(/scrollTo|scrollTop|location\s*=/);
+    expect(script).not.toMatch(/https?:\/\//);
+    const csp = person.headers.get('content-security-policy') ?? '';
+    expect(csp).toContain("connect-src 'self'");
+    expect(csp).toContain("form-action 'self'");
+    expect(csp).not.toMatch(/https?:/);
+  });
 });
 
 describe('permission summary', () => {
@@ -780,6 +937,33 @@ function toolsDecideAllows(grants: Grant[]): string[] {
   const pdf = decide(person, 'priority_customer_ledger', { pdf: true });
   if (data.allow || pdf.allow) names.push('priority_customer_ledger');
   return names.sort();
+}
+
+function screenForm(html: string, form: string): string {
+  const forms = html.match(/<form\b[\s\S]*?<\/form>/g) ?? [];
+  return (
+    forms.find(
+      (item) =>
+        item.includes('data-toggle="screen"') && item.includes(`name="form" value="${form}"`),
+    ) ?? ''
+  );
+}
+
+function fieldForm(html: string, form: string, field: string): string {
+  const forms = html.match(/<form\b[\s\S]*?<\/form>/g) ?? [];
+  return (
+    forms.find(
+      (item) =>
+        item.includes('data-toggle="field"') &&
+        item.includes(`name="form" value="${form}"`) &&
+        item.includes(`name="field" value="${field}"`),
+    ) ?? ''
+  );
+}
+
+function personRow(html: string, username: string): string {
+  const rows = html.match(/<tr data-person[\s\S]*?<\/tr>/g) ?? [];
+  return rows.find((row) => row.includes(`data-user="${username}"`)) ?? '';
 }
 
 function assertHebrew(html: string) {

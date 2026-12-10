@@ -214,6 +214,19 @@ export function dashboard(
   );
 }
 
+function peopleTools(total: number): string {
+  return `<div class="people-tools">
+      <p><label class="field" for="people-search">חיפוש</label>
+        <input id="people-search" type="search" data-people-search placeholder="שם, שם משתמש או משתמש בפריוריטי" autocomplete="off"></p>
+      <div class="pills" role="group" aria-label="סינון">
+        <button type="button" class="pill on" data-people-filter="all" aria-pressed="true">הכול</button>
+        <button type="button" class="pill" data-people-filter="active" aria-pressed="false">פעילים בלבד</button>
+        <button type="button" class="pill" data-people-filter="key" aria-pressed="false">יש מפתח</button>
+      </div>
+      <p class="muted count-line" data-people-count>מציג ${total} מתוך ${total}</p>
+    </div>`;
+}
+
 export function usersPage(
   session: { username: string; csrf: string },
   users: UserRecord[],
@@ -230,7 +243,12 @@ export function usersPage(
       const key = token?.active
         ? `<span class="badge">יש מפתח</span>`
         : '<span class="muted">אין מפתח</span>';
-      return `<tr>
+      return `<tr data-person
+        data-name="${esc(user.displayName || user.username)}"
+        data-user="${esc(user.username)}"
+        data-login="${esc(user.priorityLogin || '')}"
+        data-active="${user.disabled ? '0' : '1'}"
+        data-key="${token?.active ? '1' : '0'}">
         <td data-label="אדם"><a href="/users/${esc(user.id)}">${text(user.displayName || user.username)}</a>
           <div class="muted code">${esc(user.priorityLogin || user.username)}</div></td>
         <td data-label="תבניות">${roles.length ? roles.map((name) => text(name)).join(', ') : '<span class="muted">בלי תבנית</span>'}</td>
@@ -253,7 +271,9 @@ export function usersPage(
     <section class="card"><h2>הרשימה</h2>
       ${
         rows
-          ? `<table><thead><tr><th>אדם</th><th>תבניות</th><th>מפתח</th><th>מצב</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
+          ? `${peopleTools(users.length)}
+      <table><thead><tr><th>אדם</th><th>תבניות</th><th>מפתח</th><th>מצב</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+      <p class="empty" data-people-empty hidden>אין אנשים שתואמים לחיפוש.</p>`
           : '<p class="empty">עוד אין אנשים. חזרו לבית ולחצו על עדכון מפריוריטי, או הוסיפו אדם ידנית באפשרויות הנוספות.</p>'
       }
     </section>
@@ -333,19 +353,23 @@ export function userPage(
       ${advancedGrant(session.csrf, `${path}/permissions`, path, picker)}
       ${grantTable(path, permissions)}
       <h3>דף ההגדרות</h3>
-      <form method="post" action="${esc(path)}/admin">${csrfField(session.csrf)}
-        <label class="choice"><input type="checkbox" name="isAdmin" value="1" ${user.isAdmin ? 'checked' : ''}><span><strong>יכול להיכנס לדף הזה</strong><small>יראה את כל האנשים והמפתחות.</small></span></label>
-        <p><label class="field" for="new-password">סיסמה חדשה</label><input id="new-password" name="password" type="password" autocomplete="new-password"></p>
-        <button type="submit">שמירת גישה לדף</button>
-      </form>
-      ${
-        user.disabled
-          ? `<form method="post" action="${esc(path)}/state" class="actions">${csrfField(session.csrf)}<input type="hidden" name="disabled" value="0"><button class="secondary" type="submit">הפעלת האדם</button></form>`
-          : `<p class="actions"><a class="btn warn" href="${esc(path)}?confirm=disable">כיבוי האדם</a></p>`
-      }
+      <div class="settings-footer">
+        <form method="post" action="${esc(path)}/admin" class="access-form">${csrfField(session.csrf)}
+          <label class="choice"><input type="checkbox" name="isAdmin" value="1" ${user.isAdmin ? 'checked' : ''}><span><strong>יכול להיכנס לדף הזה</strong><small>יראה את כל האנשים והמפתחות.</small></span></label>
+          <p><label class="field" for="new-password">סיסמה חדשה</label><input id="new-password" name="password" type="password" autocomplete="new-password"></p>
+          <p class="actions"><button type="submit">שמירת גישה לדף</button></p>
+        </form>
+        <div class="account-switch">
+          ${
+            user.disabled
+              ? `<form method="post" action="${esc(path)}/state" class="actions">${csrfField(session.csrf)}<input type="hidden" name="disabled" value="0"><button class="secondary" type="submit">הפעלת האדם</button></form>`
+              : `<p class="actions"><a class="btn warn" href="${esc(path)}?confirm=disable">כיבוי האדם</a></p>`
+          }
+        </div>
+      </div>
       ${
         user.ceilingEnforced
-          ? `<form method="post" action="${esc(path)}/tokens" class="row">${csrfField(session.csrf)}
+          ? `<form method="post" action="${esc(path)}/tokens" class="row token-issue">${csrfField(session.csrf)}
         <p><label class="field" for="label">שם למפתח</label><input id="label" name="label" value="מפתח גישה"></p>
         <p><label class="field" for="days">תוקף בימים</label><input id="days" name="days" inputmode="numeric" placeholder="ריק = עד שתבטלו"></p>
         <p class="actions"><button class="secondary" type="submit">הנפקה עם שם אחר</button></p>
@@ -642,11 +666,15 @@ function screenForms(csrf: string, path: string, screens: ScreenToggle[]): strin
   return screens
     .map((screen) => {
       const locked = screen.locked ? ' disabled' : '';
-      const toggle = `<form method="post" action="${esc(path)}/screens" class="choice">${csrfField(csrf)}
+      const toggle = `<form method="post" action="${esc(path)}/screens" class="choice" data-toggle="screen">${csrfField(csrf)}
         <input type="hidden" name="form" value="${esc(screen.form)}">
         <input type="hidden" name="allowed" value="${screen.allowed ? '0' : '1'}">
         <span><strong>${esc(screen.label)}</strong><small>${esc(screen.note)}</small></span>
-        <button class="secondary" type="submit"${locked}>${screen.allowed ? 'פתוח' : 'סגור'}</button>
+        <button class="toggle ${screen.allowed ? 'on' : 'off'}" type="submit" data-state="${
+          screen.allowed ? 'open' : 'closed'
+        }" aria-pressed="${screen.allowed ? 'true' : 'false'}"${locked}>${
+          screen.allowed ? 'פתוח' : 'סגור'
+        }</button>
       </form>`;
       const children = screen.children?.length
         ? `<div class="stack">${screenForms(csrf, path, screen.children)}</div>`
@@ -671,12 +699,16 @@ function fieldForms(csrf: string, path: string, fields: FieldToggle[], hint?: st
   return `<h3>עמודות</h3><p class="muted">${line}</p>${fields
     .map((field) => {
       const locked = field.locked ? ' disabled' : '';
-      return `<form method="post" action="${esc(path)}/fields" class="choice">${csrfField(csrf)}
+      return `<form method="post" action="${esc(path)}/fields" class="choice" data-toggle="field">${csrfField(csrf)}
         <input type="hidden" name="form" value="${esc(field.form)}">
         <input type="hidden" name="field" value="${esc(field.field)}">
         <input type="hidden" name="hidden" value="${field.hidden ? '0' : '1'}">
         <span><strong>${esc(field.label)}</strong><small class="code">${esc(field.form)}.${esc(field.field)}</small></span>
-        <button class="secondary" type="submit"${locked}>${field.hidden ? 'מוסתר' : 'גלוי'}</button>
+        <button class="toggle ${field.hidden ? 'hidden' : 'shown'}" type="submit" data-state="${
+          field.hidden ? 'hidden' : 'shown'
+        }" aria-pressed="${field.hidden ? 'true' : 'false'}"${locked}>${
+          field.hidden ? 'מוסתר' : 'גלוי'
+        }</button>
       </form>`;
     })
     .join('')}`;
