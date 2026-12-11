@@ -208,6 +208,25 @@ describe('permission decisions', () => {
     ).toBe('entity_unmapped');
   });
 
+  it('requires AINVOICES and DOCUMENTS_D together for sales revenue tools', () => {
+    const invoicesOnly = person([allow('access', 'read'), allow('entity', 'AINVOICES')]);
+    for (const tool of ['priority_get_revenue_by_period', 'priority_get_top_customers'] as const) {
+      expect(decide(invoicesOnly, tool, {}).reason).toBe('entity_denied');
+      expect(decide(invoicesOnly, tool, {}).detail).toBe('DOCUMENTS_D');
+      expect(decide(invoicesOnly, tool, {}, { listOnly: true }).detail).toBe('DOCUMENTS_D');
+    }
+    const notesOnly = person([allow('access', 'read'), allow('entity', 'DOCUMENTS_D')]);
+    expect(decide(notesOnly, 'priority_get_revenue_by_period', {}).detail).toBe('AINVOICES');
+    expect(decide(notesOnly, 'priority_get_top_customers', {}).detail).toBe('AINVOICES');
+    const both = person([
+      allow('access', 'read'),
+      allow('entity', 'AINVOICES'),
+      allow('entity', 'DOCUMENTS_D'),
+    ]);
+    expect(decide(both, 'priority_get_revenue_by_period', {}).allow).toBe(true);
+    expect(decide(both, 'priority_get_top_customers', {}).allow).toBe(true);
+  });
+
   it('hides fields per screen, blocks filter and sort, and rejects writes of a hidden field', () => {
     const parts = person([
       allow('access', 'read'),

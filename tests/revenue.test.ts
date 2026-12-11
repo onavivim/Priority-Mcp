@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   FINAL_INVOICE_STATUS,
+  deliveryNoteRevenueRow,
   groupRevenueByMonth,
+  isFinalSalesDocument,
   rankCustomersByRevenue,
   sumInvoiceRevenue,
 } from '../src/lib/revenue.js';
@@ -52,8 +54,25 @@ describe('rankCustomersByRevenue', () => {
     expect(ranked.map((r) => r.custName)).toEqual(['C1', 'C2']);
     // C1 spans two invoices (A1 + A3) — proves cross-row aggregation, the multi-page bug.
     expect(ranked[0].invoiceCount).toBe(2);
+    expect(ranked[0].deliveryNoteCount).toBe(0);
     expect(ranked[0].netRevenue).toBeCloseTo(4894 - 746.55 + (118 - 18), 2);
     expect(ranked[0].grossWithVat).toBeCloseTo(4894 + 118, 2);
+  });
+
+  it('adds DOCUMENTS_D onto the same customer and counts the sources apart', () => {
+    const delivery = deliveryNoteRevenueRow({
+      DOCNO: 'D1',
+      CURDATE: '2026-02-02T00:00:00Z',
+      CUSTNAME: 'C1',
+      STATDES: 'סופית',
+      TOTPRICE: 236,
+      VAT: 36,
+    }).row;
+    const ranked = rankCustomersByRevenue([...rows, delivery], 10);
+    expect(ranked[0].custName).toBe('C1');
+    expect(ranked[0].invoiceCount).toBe(2);
+    expect(ranked[0].deliveryNoteCount).toBe(1);
+    expect(ranked[0].netRevenue).toBeCloseTo(4894 - 746.55 + (118 - 18) + (236 - 36), 2);
   });
 
   it('respects the topN slice', () => {
@@ -81,6 +100,90 @@ describe('groupRevenueByMonth', () => {
   it('skips rows with an unparseable IVDATE rather than crashing', () => {
     const months = groupRevenueByMonth([{ IVDATE: null, TOTPRICE: 5 }, ...rows]);
     expect(months.map((m) => m.period)).toEqual(['2026-01', '2026-02']);
+  });
+
+  it('buckets DOCUMENTS_D by CURDATE and keeps invoice and delivery counts apart', () => {
+    const delivery = deliveryNoteRevenueRow({
+      CURDATE: '2026-01-15T00:00:00Z',
+      CUSTNAME: 'C9',
+      TOTPRICE: 118,
+      VAT: 18,
+    }).row;
+    const months = groupRevenueByMonth([...rows, delivery]);
+    expect(months[0]).toMatchObject({
+      period: '2026-01',
+      invoiceCount: 2,
+      deliveryNoteCount: 1,
+      count: 3,
+    });
+    expect(months[0].netRevenue).toBeCloseTo(4894 + 118 + 118 - (746.55 + 18 + 18), 2);
+  });
+});
+
+describe('deliveryNoteRevenueRow', () => {
+  it('uses TOTPRICE − VAT when VAT is present, including zero-rated notes', () => {
+    const mapped = deliveryNoteRevenueRow({
+      CURDATE: '2026-03-01T00:00:00Z',
+      CUSTNAME: 'C1',
+      TOTPRICE: 118,
+      VAT: 18,
+      QPRICE: 90,
+    });
+    expect(mapped.grossFallback).toBe(false);
+    expect(sumInvoiceRevenue([mapped.row])).toMatchObject({
+      netRevenue: 100,
+      vat: 18,
+      grossWithVat: 118,
+    });
+    const exempt = deliveryNoteRevenueRow({ TOTPRICE: 50, VAT: 0, CURDATE: '2026-03-01' });
+    expect(sumInvoiceRevenue([exempt.row]).netRevenue).toBe(50);
+  });
+
+  it('prefers DISPRICE then QPRICE when VAT is absent', () => {
+    const discounted = deliveryNoteRevenueRow({
+      CURDATE: '2026-04-01T00:00:00Z',
+      TOTPRICE: 118,
+      DISPRICE: 100,
+      QPRICE: 110,
+    });
+    expect(discounted.grossFallback).toBe(false);
+    expect(sumInvoiceRevenue([discounted.row])).toMatchObject({ netRevenue: 100, vat: 18 });
+    const qty = deliveryNoteRevenueRow({
+      CURDATE: '2026-04-02T00:00:00Z',
+      TOTPRICE: 59,
+      QPRICE: 50,
+    });
+    expect(sumInvoiceRevenue([qty.row])).toMatchObject({ netRevenue: 50, vat: 9 });
+  });
+
+  it('flags a VAT-inclusive total that has no pre-VAT split', () => {
+    const mapped = deliveryNoteRevenueRow({
+      CURDATE: '2026-05-01T00:00:00Z',
+      CUSTNAME: 'C1',
+      TOTPRICE: 118,
+    });
+    expect(mapped.grossFallback).toBe(true);
+    expect(sumInvoiceRevenue([mapped.row]).netRevenue).toBe(118);
+  });
+
+  it('nets a negative delivery note down', () => {
+    const mapped = deliveryNoteRevenueRow({
+      CURDATE: '2026-05-02T00:00:00Z',
+      TOTPRICE: -118,
+      VAT: -18,
+    });
+    expect(sumInvoiceRevenue([mapped.row]).netRevenue).toBe(-100);
+  });
+});
+
+describe('isFinalSalesDocument', () => {
+  it('keeps only סופית and lets invoices with a missing status through', () => {
+    expect(isFinalSalesDocument('סופית', { missingStatus: 'exclude' })).toBe(true);
+    expect(isFinalSalesDocument(' טיוטא ', { missingStatus: 'exclude' })).toBe(false);
+    expect(isFinalSalesDocument('מבוטלת', { missingStatus: 'include' })).toBe(false);
+    expect(isFinalSalesDocument(undefined, { missingStatus: 'include' })).toBe(true);
+    expect(isFinalSalesDocument('', { missingStatus: 'exclude' })).toBe(false);
+    expect(FINAL_INVOICE_STATUS).toBe('סופית');
   });
 });
 
