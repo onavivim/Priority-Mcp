@@ -215,6 +215,9 @@ export const DEMO_SCHEMAS: Record<string, DemoEntityDef> = {
       { name: 'CDES', type: 'Edm.String', title: 'Customer Name' },
       { name: 'STATDES', type: 'Edm.String', title: 'Status' },
       { name: 'IVALL', type: 'Edm.String', title: 'Invoiced' },
+      { name: 'QPRICE', type: 'Edm.Decimal', title: 'Subtotal' },
+      { name: 'DISPRICE', type: 'Edm.Decimal', title: 'Net after discount' },
+      { name: 'VAT', type: 'Edm.Decimal', title: 'VAT' },
       { name: 'TOTPRICE', type: 'Edm.Decimal', title: 'Total' },
       { name: 'CODE', type: 'Edm.String', title: 'Currency' },
     ],
@@ -1517,6 +1520,8 @@ export function createDemoDataset(now: Date = new Date()): DemoDataset {
       CDES: 'Acme Industrial Supply',
       STATDES: 'סופית',
       IVALL: 'N',
+      QPRICE: 2051.28,
+      VAT: 348.72,
       TOTPRICE: 2400,
       CODE: 'USD',
       TRANSORDER_D_SUBFORM: [
