@@ -166,6 +166,20 @@ function attachmentSubformFor(form: string): string | undefined {
   return ATTACHMENT_SUBFORM[form] ?? (FORM_SCHEMA[form] ? 'EXTFILES_SUBFORM' : undefined);
 }
 
+/** Parent screens that use each attachment subform. A shared subform lists every owner. */
+export function attachmentOwners(): Record<string, string[]> {
+  const owners: Record<string, string[]> = {};
+  const forms = new Set<string>([...Object.keys(FORM_SCHEMA), ...Object.keys(ATTACHMENT_SUBFORM)]);
+  for (const form of forms) {
+    const subform = attachmentSubformFor(form);
+    if (!subform) continue;
+    const list = owners[subform] ?? [];
+    if (!list.includes(form)) list.push(form);
+    owners[subform] = list;
+  }
+  return owners;
+}
+
 const ATTACHMENT_TOOLS = new Set([
   'priority_upload_attachment',
   'priority_list_attachments',

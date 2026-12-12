@@ -91,7 +91,7 @@ th { color: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: 0.0
 .scroll { overflow: auto }
 
 label.field { display: block; font-weight: 700; font-size: 14px; margin: 0 0 4px }
-input[type=text], input[type=password], input:not([type]), select, textarea {
+input[type=text], input[type=search], input[type=password], input:not([type]), select, textarea {
   width: 100%; padding: 9px 11px; border: 1px solid #cfc6b8; border-radius: 10px; background: #fff;
 }
 input:focus, select:focus, textarea:focus, button:focus-visible, a:focus-visible {
@@ -173,6 +173,7 @@ details.card > summary, details > summary { cursor: pointer; font-weight: 750 }
 .stack.screen > details > summary { margin-bottom: 8px }
 .stack.screen .stack { padding-inline-start: 12px }
 .people-tools { display: grid; gap: 10px; margin: 4px 0 14px }
+.screen-finder { margin: 0 0 12px; max-width: 28rem }
 .people-tools p { margin: 0 }
 .pills { display: flex; flex-wrap: wrap; gap: 8px }
 .count-line { font-size: 13px }

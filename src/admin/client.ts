@@ -79,6 +79,49 @@ export const clientScript = `(function () {
     });
   }
 
+  var screenSearch = document.querySelector('[data-screen-search]');
+  if (screenSearch) {
+    var applyScreens = function () {
+      var query = String(screenSearch.value || '').trim().toLowerCase();
+      var rows = document.querySelectorAll('[data-screen]');
+      for (var i = 0; i < rows.length; i++) {
+        var row = rows[i];
+        var hay =
+          (row.getAttribute('data-label') || '') + '\\n' + (row.getAttribute('data-code') || '');
+        var hit = query.length === 0 || hay.toLowerCase().indexOf(query) !== -1;
+        row.setAttribute('data-hit', hit ? '1' : '0');
+      }
+      for (var j = 0; j < rows.length; j++) {
+        var item = rows[j];
+        var selfHit = item.getAttribute('data-hit') === '1';
+        var nested = item.querySelectorAll('[data-screen]');
+        var childHit = false;
+        for (var k = 0; k < nested.length; k++) {
+          if (nested[k].getAttribute('data-hit') === '1') childHit = true;
+        }
+        var parentHit = false;
+        var node = item.parentNode;
+        while (node) {
+          if (
+            node.getAttribute &&
+            node.getAttribute('data-screen') != null &&
+            node.getAttribute('data-hit') === '1'
+          ) {
+            parentHit = true;
+            break;
+          }
+          node = node.parentNode;
+        }
+        item.hidden = query.length > 0 && !selfHit && !childHit && !parentHit;
+        if (query.length > 0 && childHit) {
+          var details = item.querySelector('details');
+          if (details) details.open = true;
+        }
+      }
+    };
+    screenSearch.addEventListener('input', applyScreens);
+  }
+
   document.addEventListener('submit', function (event) {
     var form = event.target;
     if (!form || !form.getAttribute) return;
