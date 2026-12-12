@@ -710,6 +710,141 @@ describe('admin UI', () => {
     expect(csp).toContain("form-action 'self'");
     expect(csp).not.toMatch(/https?:/);
   });
+
+  it('shows every MCP screen, filters the markup, and toggles DOCUMENTS_D', async () => {
+    const { store, app } = boot();
+    open.push(store);
+    store.setManualPermissions(true);
+    store.replaceApiForms(['DOCUMENTS_D', 'CUSTOMERS']);
+    const imported = store.importPriorityUser({
+      login: 'dana',
+      priorityUserId: '4',
+      displayName: 'דנה',
+      inactive: false,
+      syncStatus: 'partial',
+      syncDetail: '',
+      formsKnown: false,
+      fieldsKnown: false,
+      forms: [],
+      fields: [],
+    });
+    if (imported.status !== 'saved') throw new Error('expected the person to link');
+    store.grant({
+      subjectType: 'user',
+      subjectId: imported.id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'read',
+    });
+    const session = await signIn(app);
+    const page = await app.request(`${origin}/users/${imported.id}`, {
+      headers: { cookie: session },
+    });
+    const html = await page.text();
+    expect(page.status).toBe(200);
+    expect(page.headers.get('content-security-policy')).toContain("script-src 'self'");
+    assertHebrew(html);
+    assertPostCsrf(html);
+    expect(html).toContain('data-screen-search');
+    expect(html).toContain('חיפוש מסך');
+    expect(html).toContain('data-code="DOCUMENTS_D"');
+    expect(html).toContain('data-label="תעודות משלוח (DOCUMENTS_D)"');
+    expect(html).toContain('data-code="TRANSORDER_D_SUBFORM"');
+    expect(html).toContain('שורות תעודת משלוח');
+    expect(html).toContain('name="field" value="DISPRICE"');
+    expect(screenForm(html, 'DOCUMENTS_D')).not.toContain('disabled');
+    expect(screenForm(html, 'FNCTRANS')).toContain('disabled');
+    expect(screenForm(html, 'TRANSORDER_D_SUBFORM')).not.toContain('disabled');
+    expect(html.indexOf('לקוחות (CUSTOMERS)')).toBeLessThan(
+      html.indexOf('תעודות משלוח (DOCUMENTS_D)'),
+    );
+    expect(html.indexOf('תעודות משלוח (DOCUMENTS_D)')).toBeLessThan(
+      html.indexOf('הזמנות רכש (PORDERS)'),
+    );
+
+    const openDelivery = await app.request(`${origin}/users/${imported.id}/screens`, {
+      method: 'POST',
+      headers: {
+        origin,
+        cookie: session,
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        csrf: hidden(html, 'csrf'),
+        form: 'DOCUMENTS_D',
+        allowed: '1',
+      }),
+    });
+    expect(openDelivery.status).toBe(303);
+    const openLines = await app.request(`${origin}/users/${imported.id}/screens`, {
+      method: 'POST',
+      headers: {
+        origin,
+        cookie: session,
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        csrf: hidden(html, 'csrf'),
+        form: 'TRANSORDER_D_SUBFORM',
+        allowed: '1',
+      }),
+    });
+    expect(openLines.status).toBe(303);
+    const who = store.principalById(imported.id);
+    if (!who) throw new Error('missing person');
+    expect(decide(who, 'priority_query', { form: 'DOCUMENTS_D' }).allow).toBe(true);
+    expect(decide(who, 'priority_query', { form: 'FNCTRANS' }).allow).toBe(false);
+    const audit = store.listAudit({ name: 'screen_set' })[0];
+    expect(audit?.argumentsJson).toContain('TRANSORDER_D_SUBFORM');
+    const again = await app.request(`${origin}/users/${imported.id}`, {
+      headers: { cookie: session },
+    });
+    expect(screenForm(await again.text(), 'DOCUMENTS_D')).toContain('>פתוח<');
+
+    const role = store.createRole('משלוחים', 'תעודות');
+    const rolePage = await app.request(`${origin}/roles/${role.id}`, {
+      headers: { cookie: session },
+    });
+    const roleHtml = await rolePage.text();
+    expect(rolePage.status).toBe(200);
+    assertPostCsrf(roleHtml);
+    expect(roleHtml).toContain('data-screen-search');
+    expect(roleHtml).toContain('data-code="DOCUMENTS_D"');
+    expect(roleHtml).toContain('data-code="AINVOICES"');
+    expect(roleHtml).toContain('data-code="OBLIGO"');
+    expect(screenForm(roleHtml, 'DOCUMENTS_D')).toContain('>סגור<');
+    const opened = await app.request(`${origin}/roles/${role.id}/screens`, {
+      method: 'POST',
+      headers: {
+        origin,
+        cookie: session,
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        csrf: hidden(roleHtml, 'csrf'),
+        form: 'DOCUMENTS_D',
+        allowed: '1',
+      }),
+    });
+    expect(opened.status).toBe(303);
+    const roleAgain = await app.request(`${origin}/roles/${role.id}`, {
+      headers: { cookie: session },
+    });
+    expect(screenForm(await roleAgain.text(), 'DOCUMENTS_D')).toContain('class="toggle on"');
+    expect(
+      store
+        .permissionsFor('role', role.id)
+        .some((grant) => grant.scope === 'entity' && grant.value === 'DOCUMENTS_D'),
+    ).toBe(true);
+    const templateAudit = store.listAudit({ name: 'template_screen' })[0];
+    expect(templateAudit?.argumentsJson).toContain('DOCUMENTS_D');
+
+    const script = await (await app.request(`${origin}/assets/app.js`)).text();
+    expect(script).toContain('data-screen-search');
+    expect(script).not.toMatch(
+      /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\s*\(/,
+    );
+  });
 });
 
 describe('permission summary', () => {

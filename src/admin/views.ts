@@ -446,7 +446,7 @@ export function rolePage(
     ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}
     ${grantConfirm(session.csrf, path, permissions, confirm)}
     ${roleSummary(permissions)}
-    ${tree.length ? `<section class="card"><h2>מסכים ועמודות בתבנית</h2><p class="muted">פתיחת מסך לא פותחת את התת-מסכים. הסתרת עמודה חלה על כל מי שהתבנית משויכת אליו, גם אם לאדם יש חריג שמרשה את העמודה.</p>${screenForms(session.csrf, path, tree)}</section>` : ''}
+    ${tree.length ? `<section class="card"><h2>מסכים ועמודות בתבנית</h2><p class="muted">פתיחת מסך לא פותחת את התת-מסכים. הסתרת עמודה חלה על כל מי שהתבנית משויכת אליו, גם אם לאדם יש חריג שמרשה את העמודה.</p>${screenFinder()}${screenForms(session.csrf, path, tree)}</section>` : ''}
     ${people.length ? applyTemplateForm(session.csrf, path, people) : ''}
     <form method="post" action="${esc(path)}/delete" class="card">${csrfField(session.csrf)}
       <h2>מחיקת התבנית</h2>
@@ -639,6 +639,11 @@ function applyTemplateForm(
   </form>`;
 }
 
+function screenFinder(): string {
+  return `<p class="screen-finder"><label class="field" for="screen-search">חיפוש מסך</label>
+    <input id="screen-search" type="search" data-screen-search placeholder="שם בעברית או קוד המסך" autocomplete="off" spellcheck="false"></p>`;
+}
+
 function screenSection(csrf: string, path: string, user: UserRecord, access: PersonAccess): string {
   const manualNote = access.manualPermissions
     ? 'כל מסך מתחיל סגור. לחצו על השם כדי לראות את התת-מסכים ואת העמודות. סימון מסך לא פותח את התת-מסכים.'
@@ -646,7 +651,7 @@ function screenSection(csrf: string, path: string, user: UserRecord, access: Per
   if (!user.ceilingEnforced) {
     return `<section class="card"><h2>מסכים</h2>
       <p class="empty">קודם מעדכנים את האנשים מפריוריטי. בלי זה אי אפשר לדעת אילו מסכים פתוחים לו שם, ולכן לא פותחים כאן כלום אוטומטית.</p>
-      ${access.screens.length ? screenForms(csrf, path, access.screens) : ''}
+      ${access.screens.length ? `${screenFinder()}${screenForms(csrf, path, access.screens)}` : ''}
     </section>`;
   }
   if (access.screens.length === 0) {
@@ -657,9 +662,14 @@ function screenSection(csrf: string, path: string, user: UserRecord, access: Per
   const nestedColumns = access.screens.some((screen) => (screen.columns?.length ?? 0) > 0);
   return `<section class="card"><h2>מסכים</h2>
     <p class="muted">${manualNote}</p>
+    ${screenFinder()}
     ${screenForms(csrf, path, access.screens)}
     ${!nestedColumns && access.fields.length ? fieldForms(csrf, path, access.fields) : ''}
   </section>`;
+}
+
+function screenAttrs(screen: ScreenToggle): string {
+  return ` data-screen="" data-code="${esc(screen.form)}" data-label="${esc(screen.label)}"`;
 }
 
 function screenForms(csrf: string, path: string, screens: ScreenToggle[]): string {
@@ -687,9 +697,10 @@ function screenForms(csrf: string, path: string, screens: ScreenToggle[]): strin
             'לחצו כדי להסתיר. עמודה מוסתרת לא תופיע אצל העובד, גם אם המסך פתוח.',
           )
         : '';
-      if (!children && !columns) return `<div class="stack">${toggle}</div>`;
+      const attrs = screenAttrs(screen);
+      if (!children && !columns) return `<div class="stack"${attrs}>${toggle}</div>`;
       const summary = children && columns ? 'תת-מסכים ועמודות' : children ? 'תת-מסכים' : 'עמודות';
-      return `<div class="stack screen">${toggle}<details><summary>${summary}</summary>${children}${columns}</details></div>`;
+      return `<div class="stack screen"${attrs}>${toggle}<details><summary>${summary}</summary>${children}${columns}</details></div>`;
     })
     .join('');
 }

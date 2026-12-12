@@ -2,6 +2,7 @@ import { catalogSummary, classify, requiredLevels } from '../authz/catalog.js';
 import { knownForms, toolTouch } from '../authz/entities.js';
 import { decide, entityVisible } from '../authz/evaluate.js';
 import type { Grant, Principal } from '../authz/types.js';
+export { COMMON_FORMS, SCREEN_GROUPS } from './screens.js';
 
 /**
  * Presentation only. Grant checks stay in src/authz. This module turns stored
@@ -86,6 +87,32 @@ const FORM_LABELS: Record<string, string> = {
   DOCUMENTS_D: 'Delivery documents',
   DOCUMENTS_J: 'Bonded release documents',
   DOCUMENTS_P: 'Goods receiving documents',
+  CUST_AGED_BALANCES: 'Customer aging',
+  AGED_BALANCES: 'Aging balances',
+  OPENDEBT: 'Open customer debts',
+  SUP_OPENDEBT: 'Open supplier debts',
+  PAYMENTHIST: 'Payment history',
+  SUP_AGED_BALANCES: 'Supplier aging',
+  SALESINVOICEITEMS: 'Sales invoice lines (blocked screen)',
+  COSTINGLOG: 'Costing log',
+  IMPFILEIV: 'Import-file invoices',
+  PIVDETAILS: 'Supplier invoice detail',
+  ORDERSBKMN: 'Back orders',
+  ACCDATES: 'Accounting periods',
+  CASH_BANKS: 'Cash and banks',
+  BANKPAGES: 'Bank statement pages',
+  BANKLINESA: 'Bank statement lines',
+  FNCTRANS: 'Journal entries',
+  BANKRECONSP: 'Bank reconciliations',
+  BANKRECONQ: 'Bank reconciliation drafts',
+  QINVOICES: 'Supplier payments',
+  ACCRECON: 'Account reconciliations',
+  PARTBAL: 'Stock balances',
+  TRIALBAL: 'Trial balance',
+  FNCPATTERNS: 'Journal templates',
+  BANKTRANSTYPES: 'Bank transaction types',
+  RECONMETHODS: 'Reconciliation methods',
+  RECONTYPES: 'Reconciliation types',
   PARTBALANCE_SUBFORM: 'Stock by warehouse',
   ORDERITEMS_SUBFORM: 'Sales order lines',
   PORDERITEMS_SUBFORM: 'Purchase order lines',
@@ -97,6 +124,31 @@ const FORM_LABELS: Record<string, string> = {
   CUSTPERSONNEL_SUBFORM: 'Customer contacts',
   IMPFILEITEMS_SUBFORM: 'Import file lines',
   TPAYMENT_SUBFORM: 'Receipt lines',
+  TPAYMENT2_SUBFORM: 'Receipt lines (second)',
+  TRANSORDER_D_SUBFORM: 'Delivery note lines',
+  TRANSORDER_J_SUBFORM: 'Bonded release lines',
+  TRANSORDER_P_SUBFORM: 'Goods receiving lines',
+  TRANSIMPFILE_SUBFORM: 'Release cost lines',
+  IMPFILEINV_SUBFORM: 'Invoices on an import file',
+  IMPFILEIVS_SUBFORM: 'Supplier invoices on an import file',
+  IMPFILECUSTOMS_SUBFORM: 'Customs on an import file',
+  IMPFILEPORDI_SUBFORM: 'Purchase orders on an import file',
+  MANIVDUTIES_SUBFORM: 'Allocated import costs',
+  MANIVPARTS2_SUBFORM: 'Import parts allocation',
+  EXPIVDUTIES_SUBFORM: 'Expected import costs',
+  PARTTRANSLAST2_SUBFORM: 'Recent part movements',
+  PORDERTRANS_SUBFORM: 'Purchase order movements',
+  PORDERIV_SUBFORM: 'Purchase order invoices',
+  IVFNCTRANS_SUBFORM: 'Invoice journal lines',
+  BANKLINES_SUBFORM: 'Bank page lines',
+  ACCFNCITEMS2_SUBFORM: 'Account movements',
+  ARFNCITEMS3_SUBFORM: 'Open account movements',
+  ARFNCITEMS4_SUBFORM: 'Reconciled account movements',
+  FNCBAL_SUBFORM: 'Period balances',
+  FNCBAL2_SUBFORM: 'Period balances (second)',
+  FNCITEMS_SUBFORM: 'Journal lines',
+  TFNCITEMS_SUBFORM: 'Receipt allocation lines',
+  HFNCITEMS_SUBFORM: 'Supplier payment lines',
 };
 
 const FIELD_LABELS: Record<string, string> = {
@@ -134,43 +186,14 @@ const TOOL_LABELS: Record<string, string> = {
   help_auth: 'Sign-in check',
 };
 
-/** Parent screens and the subforms the admin turns on separately. */
-export const SCREEN_GROUPS: { form: string; children: string[] }[] = [
-  { form: 'CUSTOMERS', children: ['CUSTPERSONNEL_SUBFORM'] },
-  { form: 'LOGPART', children: ['PARTBALANCE_SUBFORM'] },
-  { form: 'ORDERS', children: ['ORDERITEMS_SUBFORM'] },
-  { form: 'AINVOICES', children: ['AINVOICEITEMS_SUBFORM'] },
-  { form: 'PORDERS', children: ['PORDERITEMS_SUBFORM'] },
-  { form: 'SUPPLIERS', children: [] },
-  { form: 'WAREHOUSES', children: [] },
-];
-
 /** Columns an admin can hide on a screen, in plain language. */
 export const COLUMN_PICKS: Record<string, string[]> = {
   CUSTOMERS: ['CUSTBALANCE', 'MAX_CREDIT', 'PRICE', 'PHONE', 'EMAIL'],
   LOGPART: ['PRICE', 'COST', 'COSTQUANT'],
   ORDERS: ['TOTPRICE', 'QPRICE', 'DISPRICE'],
   AINVOICES: ['TOTPRICE', 'VAT'],
+  DOCUMENTS_D: ['TOTPRICE', 'QPRICE', 'DISPRICE', 'VAT'],
 };
-
-export const COMMON_FORMS = [
-  'CUSTOMERS',
-  'LOGPART',
-  'PARTBALANCE_SUBFORM',
-  'WAREHOUSES',
-  'ORDERS',
-  'ORDERITEMS_SUBFORM',
-  'AINVOICES',
-  'AINVOICEITEMS_SUBFORM',
-  'OBLIGO',
-  'SUPPLIERS',
-  'PORDERS',
-  'PORDERITEMS_SUBFORM',
-  'PINVOICES',
-  'TINVOICES',
-  'IMPFILES',
-  'ACCOUNTS',
-];
 
 export interface StarterPack {
   id: string;
@@ -259,6 +282,32 @@ const HE_FORMS: Record<string, string> = {
   DOCUMENTS_D: 'תעודות משלוח',
   DOCUMENTS_J: 'שחרור מפיקוח',
   DOCUMENTS_P: 'קליטת סחורה',
+  CUST_AGED_BALANCES: 'גיול לקוחות',
+  AGED_BALANCES: 'גיול יתרות',
+  OPENDEBT: 'חובות פתוחים',
+  SUP_OPENDEBT: 'חובות ספקים פתוחים',
+  PAYMENTHIST: 'היסטוריית תשלומים',
+  SUP_AGED_BALANCES: 'גיול ספקים',
+  SALESINVOICEITEMS: 'שורות חשבוניות מכירה',
+  COSTINGLOG: 'יומן תמחיר',
+  IMPFILEIV: 'חשבוניות בתיק יבוא',
+  PIVDETAILS: 'פירוט חשבונית ספק',
+  ORDERSBKMN: 'הזמנות בהמתנה',
+  ACCDATES: 'תקופות חשבונאיות',
+  CASH_BANKS: 'קופות ובנקים',
+  BANKPAGES: 'דפי בנק',
+  BANKLINESA: 'שורות בנק להתאמה',
+  FNCTRANS: 'פקודות יומן',
+  BANKRECONSP: 'התאמות בנק',
+  BANKRECONQ: 'טיוטות התאמת בנק',
+  QINVOICES: 'תשלומים לספקים',
+  ACCRECON: 'התאמות חשבון',
+  PARTBAL: 'יתרות מלאי',
+  TRIALBAL: 'מאזן בוחן',
+  FNCPATTERNS: 'תבניות פקודה',
+  BANKTRANSTYPES: 'סוגי תנועות בנק',
+  RECONMETHODS: 'שיטות התאמה',
+  RECONTYPES: 'סוגי התאמה',
   PARTBALANCE_SUBFORM: 'מלאי לפי מחסן',
   ORDERITEMS_SUBFORM: 'שורות הזמנה',
   PORDERITEMS_SUBFORM: 'שורות הזמנת רכש',
@@ -270,6 +319,31 @@ const HE_FORMS: Record<string, string> = {
   CUSTPERSONNEL_SUBFORM: 'אנשי קשר',
   IMPFILEITEMS_SUBFORM: 'שורות תיק יבוא',
   TPAYMENT_SUBFORM: 'שורות קבלה',
+  TPAYMENT2_SUBFORM: 'שורות קבלה נוספות',
+  TRANSORDER_D_SUBFORM: 'שורות תעודת משלוח',
+  TRANSORDER_J_SUBFORM: 'שורות שחרור מפיקוח',
+  TRANSORDER_P_SUBFORM: 'שורות קליטת סחורה',
+  TRANSIMPFILE_SUBFORM: 'עלויות שחרור',
+  IMPFILEINV_SUBFORM: 'חשבוניות על תיק יבוא',
+  IMPFILEIVS_SUBFORM: 'חשבוניות ספק בתיק',
+  IMPFILECUSTOMS_SUBFORM: 'מכס בתיק יבוא',
+  IMPFILEPORDI_SUBFORM: 'הזמנות רכש בתיק',
+  MANIVDUTIES_SUBFORM: 'עלויות מחולקות ליבוא',
+  MANIVPARTS2_SUBFORM: 'פריטים בחלוקת יבוא',
+  EXPIVDUTIES_SUBFORM: 'עלויות צפויות ליבוא',
+  PARTTRANSLAST2_SUBFORM: 'תנועות אחרונות של פריט',
+  PORDERTRANS_SUBFORM: 'תנועות הזמנת רכש',
+  PORDERIV_SUBFORM: 'חשבוניות להזמנת רכש',
+  IVFNCTRANS_SUBFORM: 'פקודת יומן של חשבונית',
+  BANKLINES_SUBFORM: 'שורות דף בנק',
+  ACCFNCITEMS2_SUBFORM: 'תנועות כרטיס',
+  ARFNCITEMS3_SUBFORM: 'תנועות פתוחות בכרטיס',
+  ARFNCITEMS4_SUBFORM: 'תנועות מותאמות בכרטיס',
+  FNCBAL_SUBFORM: 'יתרות לתקופה',
+  FNCBAL2_SUBFORM: 'יתרות לתקופה נוספות',
+  FNCITEMS_SUBFORM: 'שורות פקודת יומן',
+  TFNCITEMS_SUBFORM: 'שורות קיזוז בקבלה',
+  HFNCITEMS_SUBFORM: 'שורות תשלום לספק',
 };
 
 const HE_FIELDS: Record<string, string> = {
@@ -299,9 +373,7 @@ const HE_FIELDS: Record<string, string> = {
 export function heFormLabel(code: string): string {
   if (code === '*') return 'סימון כוכבית לא נספר';
   const key = code.toUpperCase();
-  if (HE_FORMS[key]) return HE_FORMS[key];
-  if (key.endsWith('_SUBFORM')) return 'שורות במסך';
-  return key;
+  return HE_FORMS[key] ?? key;
 }
 
 export function heFormChoice(code: string): string {
@@ -339,9 +411,7 @@ export function heRoleSummary(grants: Grant[]): string {
 export function formLabel(code: string): string {
   if (code === '*') return 'Every form';
   const key = code.toUpperCase();
-  if (FORM_LABELS[key]) return FORM_LABELS[key];
-  if (key.endsWith('_SUBFORM')) return 'Related lines';
-  return key;
+  return FORM_LABELS[key] ?? key;
 }
 
 export function formChoice(code: string): string {

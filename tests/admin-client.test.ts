@@ -563,4 +563,77 @@ describe('admin client behavior', () => {
     expect(labels[0]?.hidden).toBe(true);
     expect(labels[1]?.hidden).toBe(false);
   });
+
+  it('filters screens by Hebrew label or form code and does not inject the query', async () => {
+    expect(clientScript).not.toMatch(
+      /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\s*\(/,
+    );
+    const search = h('input', { id: 'screen-search', type: 'search', 'data-screen-search': '' });
+    const contacts = h(
+      'div',
+      {
+        class: 'stack',
+        'data-screen': '',
+        'data-code': 'CUSTPERSONNEL_SUBFORM',
+        'data-label': 'אנשי קשר (CUSTPERSONNEL_SUBFORM)',
+      },
+      [h('span', {}, ['אנשי קשר'])],
+    );
+    const details = h('details', {}, [h('summary', {}, ['תת-מסכים']), contacts]);
+    const customers = h(
+      'div',
+      {
+        class: 'stack screen',
+        'data-screen': '',
+        'data-code': 'CUSTOMERS',
+        'data-label': 'לקוחות (CUSTOMERS)',
+      },
+      [h('strong', {}, ['לקוחות']), details],
+    );
+    const documents = h(
+      'div',
+      {
+        class: 'stack',
+        'data-screen': '',
+        'data-code': 'DOCUMENTS_D',
+        'data-label': 'תעודות משלוח (DOCUMENTS_D)',
+      },
+      [h('strong', {}, ['תעודות משלוח'])],
+    );
+    const doc = mount([search, customers, documents]);
+    const before = doc.querySelectorAll('div').length;
+    install(doc, async () => ({ ok: true, status: 200, text: async () => '' }));
+
+    search.value = 'documents_d';
+    search.dispatch('input');
+    expect(documents.hidden).toBe(false);
+    expect(customers.hidden).toBe(true);
+
+    search.value = 'תעודות משלוח';
+    search.dispatch('input');
+    expect(documents.hidden).toBe(false);
+    expect(customers.hidden).toBe(true);
+
+    search.value = '<img src=x onerror=alert(1)>';
+    search.dispatch('input');
+    expect(doc.querySelectorAll('img')).toEqual([]);
+    expect(doc.querySelectorAll('script')).toEqual([]);
+    expect(doc.querySelectorAll('div')).toHaveLength(before);
+    expect(documents.hidden).toBe(true);
+    expect(customers.hidden).toBe(true);
+    expect(search.value).toBe('<img src=x onerror=alert(1)>');
+
+    search.value = 'אנשי קשר';
+    search.dispatch('input');
+    expect(customers.hidden).toBe(false);
+    expect(contacts.hidden).toBe(false);
+    expect(documents.hidden).toBe(true);
+    expect(details.open).toBe(true);
+
+    search.value = '';
+    search.dispatch('input');
+    expect(customers.hidden).toBe(false);
+    expect(contacts.hidden).toBe(false);
+    expect(documents.hidden).toBe(false);
+  });
 });
