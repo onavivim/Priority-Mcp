@@ -22,6 +22,8 @@ export class PriorityError extends Error {
     public readonly retryAfterMs?: number,
     /** The form (and whether a key was used) this request targeted. */
     public readonly resource?: RequestedResource,
+    /** Full request URL, used only to describe HTTP 404s (length, not contents). */
+    public readonly requestUrl?: string,
   ) {
     super(message);
     this.name = 'PriorityError';
@@ -140,17 +142,20 @@ export function hintForError(err: PriorityError): string {
   return '';
 }
 
+/** IIS default maxQueryString is 2048; long OData URLs fail as HTTP 404.15 before that. */
+const QUERY_TOO_LONG_BYTES = 1800;
+
 /**
- * Explain a 404 in Priority-OData terms. A bare "Not found:" reads like a transient failure, but
- * on this API a 404 is always one of three DIFFERENT, individually fixable things — and Priority
- * distinguishes them only by the response body (verified live 2026-07-29, company demo):
+ * Explain a 404 in Priority-OData terms. A bare "Not found:" reads like a transient failure.
+ * Priority uses 404 for more than one condition, and the body is what separates them:
  *
- *   GET NOSUCHFORM              → 404, EMPTY body   — no such entity set in the service document
+ *   GET NOSUCHFORM              → 404, EMPTY body   — often an unknown entity set
  *   GET PINVOICES('GI99233972') → 404, EMPTY body   — composite-keyed form, single-value predicate
  *   GET IMPFILES('IM99999999')  → 404, body "The specified entity was not found" — bad key
  *
- * Note what a 404 is NOT: a form that exists but has its "Available for API" flag off answers
- * 400 "לא ניתן להפעיל API למסך זה". So a 404 means the NAME is unknown here, never a permission.
+ * An empty 404 is not proof the name is missing from the service document. IIS answers
+ * HTTP 404.15 (Query String Too Long) for the same status when the query exceeds maxQueryString.
+ * A form that exists but has its "Available for API" flag off answers 400, not 404.
  */
 export function notFoundMessage(err: PriorityError): string {
   const body = typeof err.body === 'string' ? err.body : JSON.stringify(err.body ?? '');
@@ -178,9 +183,21 @@ export function notFoundMessage(err: PriorityError): string {
         .join(' and ')}") instead.`,
     );
   } else {
+    const target = err.requestUrl ?? '';
+    const queryAt = target.indexOf('?');
+    const query = queryAt >= 0 ? target.slice(queryAt) : '';
+    const bodyText = `${err.message} ${body}`;
+    const longTarget = target.length > QUERY_TOO_LONG_BYTES || query.length > QUERY_TOO_LONG_BYTES;
+    const lengthFailure =
+      longTarget || /404\.15|query string too long|maxQueryString/i.test(bodyText);
     parts.push(
-      `Not found: ${named} is not in this installation's OData service document — either the name is wrong, or that screen is not exposed as an entity set here. (A form that DOES exist but has its "Available for API" flag off answers 400 "לא ניתן להפעיל API למסך זה", not 404 — so a 404 means the name itself is unknown.)`,
+      `HTTP 404 for ${named}. This status does not by itself prove ${named} is absent from the OData service document — confirm the exposed name with priority_list_forms. (A form that DOES exist but has its "Available for API" flag off answers 400 "לא ניתן להפעיל API למסך זה", not 404.)`,
     );
+    if (lengthFailure) {
+      parts.push(
+        `The request URL is ${target.length} bytes and its query string is ${query.length} bytes. A query longer than about ${QUERY_TOO_LONG_BYTES} bytes often hits IIS HTTP 404.15 (Query String Too Long; the default maxQueryString is 2048) rather than a missing entity.`,
+      );
+    }
     if (err.resource?.keyed) {
       parts.push(
         'This request also used a key predicate: an empty-body 404 can equally mean the form has a COMPOSITE key, where a single-value predicate never matches.',

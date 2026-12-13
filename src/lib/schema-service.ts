@@ -65,7 +65,8 @@ export class SchemaService {
           ...subscriber,
           signal,
           workClass: 'discovery' as const,
-          deadlineAt: Date.now() + 120000,
+          // Do not open a fresh 120s window: a cold metadata read must stop at the caller's deadline.
+          deadlineAt: Math.min(subscriber.deadlineAt, Date.now() + 120000),
         };
         return withOperation(shared, () => this.load(form, Boolean(options.allowFullScan), shared));
       });
@@ -129,7 +130,7 @@ export class SchemaService {
               ...subscriber,
               signal,
               workClass: 'discovery' as const,
-              deadlineAt: Date.now() + 120000,
+              deadlineAt: Math.min(subscriber.deadlineAt, Date.now() + 120000),
             };
             return withOperation(shared, async () => {
               const raw = await this.client.request('$metadata', undefined, undefined, {

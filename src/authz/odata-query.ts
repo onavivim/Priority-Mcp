@@ -283,10 +283,29 @@ function optionKey(rawKey: string): string | null {
   return rawKey.toLowerCase();
 }
 
-/** Decode a value. The key is never decoded here. */
+/**
+ * Decode a query value as UTF-8. Byte-wise decoding turns Hebrew `%D7%A1` into Latin-1, and a
+ * later encodeURIComponent double-encodes it (`%25D7`). The option key is not decoded here.
+ */
+function decodeQueryText(raw: string): string | null {
+  let current = raw;
+  for (let i = 0; i < 6; i++) {
+    if (!/%[0-9A-Fa-f]{2}/.test(current)) return current;
+    let next: string;
+    try {
+      next = decodeURIComponent(current);
+    } catch {
+      return null;
+    }
+    if (next === current) return null;
+    current = next;
+  }
+  return /%[0-9A-Fa-f]{2}/.test(current) ? null : current;
+}
+
 function optionValue(raw: string): string | null {
   if (raw !== raw.trim()) return null;
-  const decoded = decodeRepeated(raw);
+  const decoded = decodeQueryText(raw);
   if (
     decoded === null ||
     decoded.includes('#') ||
@@ -437,6 +456,11 @@ function parseOrderby(
 
 const APPLY_TRANSFORMS = new Set(['filter', 'groupby', 'aggregate', 'expand', 'compute']);
 const LAMBDA_NAME = /^[a-z][a-z0-9]{0,5}$/;
+/**
+ * Unquoted ISO-8601 literals lose `-`, `.`, and `+` in the tokenizer, so a timestamp colon is
+ * preceded by `2026`, `01T00`, `00`, or an offset hour `02` — never by a lambda name.
+ */
+const ISO_TIMESTAMP_FRAGMENT = /^(?:\d{4}|\d{2}(?:T\d{2})?)$/;
 
 function allowedApply(value: string): boolean {
   const first = tokenize(value).find((token) => /^[A-Za-z]/.test(token));
@@ -480,9 +504,13 @@ function parseExpression(
       continue;
     }
     if (next === ':') {
-      if (!LAMBDA_NAME.test(token)) return false;
-      scopes.push({ name: token, depth });
-      continue;
+      if (LAMBDA_NAME.test(token)) {
+        scopes.push({ name: token, depth });
+        continue;
+      }
+      // A colon inside 2026-03-01T00:00:00Z is not a lambda. Any other colon stays rejected.
+      if (ISO_TIMESTAMP_FRAGMENT.test(token)) continue;
+      return false;
     }
     if (inScope(token)) continue;
     if (next === '(' && FORM_NAME.test(word) && !ODATA_WORDS.has(word)) {

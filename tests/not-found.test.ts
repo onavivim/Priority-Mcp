@@ -14,11 +14,42 @@ describe('notFoundMessage', () => {
       keyed: false,
     });
     const msg = notFoundMessage(err);
+    expect(msg).toContain('HTTP 404');
     expect(msg).toContain("'GLPERIODS'");
     expect(msg).toContain('service document');
+    // A short 404 is not an IIS query-length failure.
+    expect(msg).not.toContain('404.15');
     // Must not read as a permission problem — that condition is a 400, not a 404.
     expect(msg).toContain('400');
     expect(msg).toContain('priority_list_forms');
+    expect(msg).not.toContain("is not in this installation's OData service document");
+  });
+
+  it('names IIS 404.15 when the query string is long', () => {
+    const query = `?$expand=${'X'.repeat(1900)}`;
+    const err = new PriorityError(
+      '',
+      404,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        form: 'AINVOICES',
+        keyed: false,
+      },
+      `https://priority.example.com/odata/AINVOICES${query}`,
+    );
+    const msg = notFoundMessage(err);
+    expect(msg).toContain('HTTP 404');
+    expect(msg).toContain('404.15');
+    expect(msg).toContain('1800');
+    expect(msg).not.toContain("is not in this installation's OData service document");
+  });
+
+  it('names IIS 404.15 when the body says the query string is too long', () => {
+    const err = new PriorityError('HTTP Error 404.15 - Query String Too Long', 404);
+    expect(notFoundMessage(err)).toContain('404.15');
   });
 
   it('offers the alias for a known wrong name', () => {

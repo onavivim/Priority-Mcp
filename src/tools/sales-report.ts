@@ -39,6 +39,66 @@ function formatDetail(data: Record<string, unknown>, offset: number) {
   };
 }
 
+export const productSalesByPeriodFields = {
+  resumeHandle: z
+    .string()
+    .optional()
+    .describe(
+      'Opaque handle from a previous identical report; replaces the last completed and missing windows.',
+    ),
+  detailOffset: z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe(
+      'Read retained detail from this row offset without fetching ERP again; requires resumeHandle.',
+    ),
+  detailLimit: z.number().int().min(1).max(100).default(100),
+  fullRefresh: z
+    .boolean()
+    .default(false)
+    .describe('Discard retained observations and reread the entire query.'),
+  deadlineMs: z
+    .number()
+    .int()
+    .min(1)
+    .max(300000)
+    .default(120000)
+    .describe('Overall report work deadline, milliseconds'),
+  products: z
+    .array(z.string().min(1))
+    .min(1)
+    .max(1000)
+    .describe(
+      'PARTNAME values (1–1000). Filtered in memory, so the OData URL does not grow with the SKU list.',
+    ),
+  fromDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .describe('Start date YYYY-MM-DD (inclusive)'),
+  toDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .describe('End date YYYY-MM-DD (inclusive)'),
+  bucket: z.enum(['half-month', 'month', 'week']).default('half-month'),
+  metric: z
+    .enum(['quantity', 'value'])
+    .default('quantity')
+    .describe('quantity = units (TQUANT); value = pre-VAT line amount (QPRICE)'),
+  includeDeliveryNotes: z
+    .boolean()
+    .default(true)
+    .describe('Add delivery-note (DOCUMENTS_D) lines not billed through AINVOICES'),
+  windowDays: z
+    .number()
+    .int()
+    .min(1)
+    .max(120)
+    .default(31)
+    .describe('Initial date-window size for expansion; auto-halves on server timeout'),
+};
+
 export function registerSalesReportTools(
   server: McpServer,
   client: PriorityClient,
@@ -48,66 +108,11 @@ export function registerSalesReportTools(
     'priority_product_sales_by_period',
     `Quantity (or value) of one or more products sold, bucketed by period (half-month / month / week).
 
-One call returns the full grid — it walks the date range in adaptive windows server-side and
-aggregates, so you never have to chunk AINVOICES expands by hand. Includes tax invoices and
-(optionally) delivery notes, de-duplicated. Cancelled and draft invoices are excluded; returns/
-credits net automatically.`,
-    {
-      resumeHandle: z
-        .string()
-        .optional()
-        .describe(
-          'Opaque handle from a previous identical report; replaces the last completed and missing windows.',
-        ),
-      detailOffset: z
-        .number()
-        .int()
-        .min(0)
-        .optional()
-        .describe(
-          'Read retained detail from this row offset without fetching ERP again; requires resumeHandle.',
-        ),
-      detailLimit: z.number().int().min(1).max(100).default(100),
-      fullRefresh: z
-        .boolean()
-        .default(false)
-        .describe('Discard retained observations and reread the entire query.'),
-      deadlineMs: z
-        .number()
-        .int()
-        .min(1)
-        .max(300000)
-        .default(120000)
-        .describe('Overall report work deadline, milliseconds'),
-      products: z
-        .array(z.string().min(1))
-        .min(1)
-        .describe('PARTNAME(s) to report on, e.g. ["SKU001","SKU002"]'),
-      fromDate: z
-        .string()
-        .regex(/^\d{4}-\d{2}-\d{2}$/)
-        .describe('Start date YYYY-MM-DD (inclusive)'),
-      toDate: z
-        .string()
-        .regex(/^\d{4}-\d{2}-\d{2}$/)
-        .describe('End date YYYY-MM-DD (inclusive)'),
-      bucket: z.enum(['half-month', 'month', 'week']).default('half-month'),
-      metric: z
-        .enum(['quantity', 'value'])
-        .default('quantity')
-        .describe('quantity = units (TQUANT); value = pre-VAT line amount (QPRICE)'),
-      includeDeliveryNotes: z
-        .boolean()
-        .default(true)
-        .describe('Add delivery-note (DOCUMENTS_D) lines not billed through AINVOICES'),
-      windowDays: z
-        .number()
-        .int()
-        .min(1)
-        .max(120)
-        .default(31)
-        .describe('Initial date-window size for expansion; auto-halves on server timeout'),
-    },
+One call returns the full grid — it walks the date range in adaptive windows and aggregates,
+so you never have to chunk AINVOICES expands by hand. Product filters stay in memory, so the
+OData URL does not grow with the SKU list. Includes tax invoices and (optionally) delivery
+notes, de-duplicated. Cancelled and draft invoices are excluded; returns/credits net automatically.`,
+    productSalesByPeriodFields,
     async (params, extra) => {
       try {
         const query: SalesParams = {

@@ -64,6 +64,18 @@ describe('listExposedForms', () => {
     expect(b).toBe(c);
   });
 
+  it('does not cache an empty or malformed service document', async () => {
+    for (const body of [{}, { value: [] }, 'not-json', null]) {
+      const client = fakeClient({
+        serviceRoot: vi.fn().mockResolvedValue(body),
+      });
+      await expect(listExposedForms(client)).rejects.toThrow(/not cached/);
+      await expect(listExposedForms(client)).rejects.toThrow(/not cached/);
+      expect(client.serviceRoot).toHaveBeenCalledTimes(2);
+      expect(cachedExposedForms(client)).toBeUndefined();
+    }
+  });
+
   it('re-fetches after the cache is reset', async () => {
     const client = fakeClient();
     await listExposedForms(client);

@@ -177,6 +177,49 @@ describe('clauses on regular tools', () => {
     ).toBe('entity_denied');
   });
 
+  it('accepts ISO-8601 timestamps and does not double-encode Hebrew', () => {
+    for (const literal of [
+      '2026-03-01T00:00:00Z',
+      '2026-03-01T00:00:00+02:00',
+      '2026-03-01T00:00:00.000Z',
+    ]) {
+      const prepared = prepareRawOData('AINVOICES', `?$filter=IVDATE ge ${literal}`, undefined);
+      expect(prepared.ok, literal).toBe(true);
+      if (!prepared.ok) continue;
+      expect(decodeURIComponent(prepared.query ?? '')).toContain(literal);
+    }
+    const encoded = encodeURIComponent('סופית');
+    const fromEncoded = prepareRawOData('AINVOICES', `?$filter=STATDES eq '${encoded}'`, undefined);
+    expect(fromEncoded.ok).toBe(true);
+    if (fromEncoded.ok) {
+      expect(fromEncoded.query).toContain('%D7%A1');
+      expect(fromEncoded.query).not.toContain('%25');
+    }
+    const fromRaw = prepareRawOData('AINVOICES', "?$filter=STATDES eq 'סופית'", undefined);
+    expect(fromRaw.ok).toBe(true);
+    if (fromRaw.ok) expect(fromRaw.query).not.toContain('%25');
+    expect(prepareRawOData('AINVOICES', '?$filter=NOTALAMBDA:NAME eq 1', undefined).ok).toBe(false);
+    expect(
+      prepareRawOData(
+        'AINVOICES',
+        '?$filter=IVDATE ge 2026-03-01T00:00:00Z&$expand=../SECRET',
+        undefined,
+      ).ok,
+    ).toBe(false);
+    const limited = person([
+      allow('access', 'read'),
+      allow('entity', 'AINVOICES'),
+      deny('entity', 'CUSTPERSONNEL_SUBFORM'),
+    ]);
+    expect(
+      decide(limited, 'priority_execute_odata_query', {
+        entity: 'AINVOICES',
+        query:
+          "?$filter=IVDATE ge 2026-03-01T00:00:00Z and CUSTPERSONNEL_SUBFORM/any(l:l/NAME eq 'x')",
+      }).reason,
+    ).toBe('entity_denied');
+  });
+
   it('scopes lambda variables to their own body and rejects form-named variables', () => {
     const prepared = prepareRawOData(
       'ORDERS',

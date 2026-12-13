@@ -45,6 +45,28 @@ export function _resetFormCaches(): void {
   caches = new WeakMap();
 }
 
+const MALFORMED_SERVICE_DOCUMENT =
+  'OData service document was empty or malformed and was not cached.';
+
+/** A usable service document has a non-empty `value` array of named entity sets. */
+function formsFromServiceDocument(doc: unknown): ExposedForm[] {
+  if (typeof doc !== 'object' || doc === null || Array.isArray(doc)) {
+    throw new Error(MALFORMED_SERVICE_DOCUMENT);
+  }
+  const value = (doc as { value?: unknown }).value;
+  if (!Array.isArray(value) || value.length === 0) throw new Error(MALFORMED_SERVICE_DOCUMENT);
+  const forms = value.map((entry) => {
+    const row = entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : {};
+    return {
+      name: String(row.name ?? row.url ?? ''),
+      kind: row.kind === undefined ? undefined : String(row.kind),
+      url: row.url === undefined ? undefined : String(row.url),
+    };
+  });
+  if (!forms.some((form) => form.name)) throw new Error(MALFORMED_SERVICE_DOCUMENT);
+  return forms;
+}
+
 /**
  * The forms this installation exposes to the API, from the OData service document. Memoized for
  * FORM_LIST_TTL_MS; concurrent callers share one in-flight request (the fetch is ~65s here, so a
@@ -56,12 +78,9 @@ export async function listExposedForms(client: PriorityClient): Promise<ExposedF
   if (formCache && Date.now() - formCache.at < FORM_LIST_TTL_MS) return formCache.forms;
   if (cache.inFlight) return cache.inFlight;
   cache.inFlight = (async () => {
-    const doc = await client.serviceRoot<{ value?: Array<Record<string, unknown>> }>();
-    const forms = (doc.value ?? []).map((f) => ({
-      name: String(f.name ?? f.url ?? ''),
-      kind: f.kind === undefined ? undefined : String(f.kind),
-      url: f.url === undefined ? undefined : String(f.url),
-    }));
+    const doc = await client.serviceRoot<unknown>();
+    const forms = formsFromServiceDocument(doc);
+    // Empty or malformed documents are not cached: a 15-minute empty list hides a bad read.
     cache.forms = { at: Date.now(), forms };
     return forms;
   })();

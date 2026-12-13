@@ -640,6 +640,7 @@ export class PriorityClient {
               text || undefined,
               retryAfterMs,
               this.requestedResource(url),
+              url,
             );
           }
           recordNetwork('ok', Buffer.byteLength(text));
