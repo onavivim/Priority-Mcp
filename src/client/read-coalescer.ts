@@ -46,10 +46,20 @@ export class ReadCoalescer {
       if (options?.keepAlive) {
         const created = read;
         const cap = options.keepAliveMs ?? 120_000;
-        created.detached = setTimeout(
-          () => created.controller.abort(new Error('Detached read exceeded its keep-alive cap')),
-          Math.max(0, cap),
-        );
+        const failDetached = () => {
+          const reason = new Error('Detached read exceeded its keep-alive cap');
+          clearTimeout(created.detached);
+          created.detached = undefined;
+          if (this.reads.get(key) === created) this.reads.delete(key);
+          const waiting = [...created.subscribers];
+          created.subscribers.clear();
+          for (const subscriber of waiting) {
+            subscriber.cleanup();
+            subscriber.reject(reason);
+          }
+          created.controller.abort(reason);
+        };
+        created.detached = setTimeout(failDetached, Math.max(0, cap));
         created.detached.unref?.();
       }
     }

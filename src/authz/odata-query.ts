@@ -456,9 +456,12 @@ function parseOrderby(
 
 const APPLY_TRANSFORMS = new Set(['filter', 'groupby', 'aggregate', 'expand', 'compute']);
 const LAMBDA_NAME = /^[a-z][a-z0-9]{0,5}$/;
-/** A complete unquoted OData datetime literal. Fragments such as `2026` or `01T00` do not match. */
+/**
+ * A complete unquoted OData datetime literal, only at an identifier boundary.
+ * `X2026-03-01T00:00:00Z` stays intact so its colons are not masked out of a larger name.
+ */
 const ISO_8601_LITERAL =
-  /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?/g;
+  /(?<![A-Za-z0-9_])\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?(?![A-Za-z0-9_])/g;
 
 /** Hide colons that belong to a full timestamp so they are not read as lambda operators. */
 function maskIsoTimestamps(value: string): string {

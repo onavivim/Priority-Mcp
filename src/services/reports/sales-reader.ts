@@ -120,6 +120,7 @@ export async function runSalesReport(
   let rowsScanned = 0;
   let adaptiveShrinks = 0;
   let windowSplits = 0;
+  let workingPageSize: number = PAGE_SIZES[0];
   let maxQueryBytes = 0;
   const pageOptions = (signal: AbortSignal): ReadOptions => ({
     signal,
@@ -179,7 +180,7 @@ export async function runSalesReport(
   };
   const read = async (
     window: SalesWindow,
-    pageSize: number = PAGE_SIZES[0],
+    pageSize: number = workingPageSize,
   ): Promise<Contribution[]> => {
     if (stopped()) return [missing(window, reason())];
     const identity = identities.get(window.source);
@@ -369,23 +370,20 @@ export async function runSalesReport(
       const smaller = nextPageSize(pageSize);
       const span = (Date.parse(window.to) - Date.parse(window.from)) / 86400000 + 1;
       const timeLeft = ctx.deadlineAt > Date.now();
-      // Shrink once (50 → 20). A second timeout on a multi-day window splits immediately
-      // instead of spending another full page budget on $top=10.
-      if (pageSize === PAGE_SIZES[0] && smaller && timeLeft) {
+      // Walk 50 → 20 → 10 before splitting. Remember the size that worked so later
+      // windows and split halves do not start over at 50 and repeat the same timeouts.
+      if (smaller && timeLeft) {
         adaptiveShrinks += 1;
+        workingPageSize = smaller;
         return read(window, smaller);
       }
       if (span > 1 && timeLeft) {
         windowSplits += 1;
         const mid = addDays(window.from, Math.floor(span / 2));
         return [
-          ...(await read({ ...window, to: addDays(mid, -1) })),
-          ...(await read({ ...window, from: mid })),
+          ...(await read({ ...window, to: addDays(mid, -1) }, pageSize)),
+          ...(await read({ ...window, from: mid }, pageSize)),
         ];
-      }
-      if (smaller && timeLeft) {
-        adaptiveShrinks += 1;
-        return read(window, smaller);
       }
       contribution.complete = false;
       contribution.stopReason = 'transientReadFailure';

@@ -84,6 +84,24 @@ describe('read subscriber isolation', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(sharedSignal.aborted).toBe(false);
   });
+  it('drops the shared read and rejects subscribers when the keep-alive cap fires', async () => {
+    vi.useFakeTimers();
+    const coalescer = new ReadCoalescer();
+    const pending = coalescer.run(
+      'metadata',
+      ctx(),
+      (signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+      { keepAlive: true, keepAliveMs: 25 },
+    );
+    const rejected = expect(pending).rejects.toThrow(/keep-alive cap/);
+    await vi.advanceTimersByTimeAsync(25);
+    await rejected;
+    expect(coalescer.has('metadata')).toBe(false);
+    expect(await coalescer.run('metadata', ctx(), async () => 1)).toBe(1);
+  });
   it('expires each subscriber independently without cancelling a later deadline', async () => {
     vi.useFakeTimers();
     const coalescer = new ReadCoalescer();

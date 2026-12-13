@@ -207,6 +207,9 @@ describe('clauses on regular tools', () => {
     expect(prepareRawOData('ORDERS', '?$filter=Sub/any(01T00:d/NAME eq 1)', undefined).ok).toBe(
       false,
     );
+    expect(prepareRawOData('ORDERS', '?$filter=X2026-03-01T00:00:00Z eq 1', undefined).ok).toBe(
+      false,
+    );
     expect(
       prepareRawOData(
         'AINVOICES',

@@ -167,9 +167,47 @@ describe('product sales scan bounds', () => {
     expect(output.result.meta.coverageComplete).toBe(true);
     expect(output.result.grandTotal).toBe(2);
     expect(output.result.meta.diagnostics.windowSplits).toBeGreaterThanOrEqual(1);
-    expect(output.result.meta.diagnostics.adaptiveShrinks).toBe(1);
+    expect(output.result.meta.diagnostics.adaptiveShrinks).toBe(2);
     expect(output.result.meta.diagnostics.metadataMs).toBeGreaterThanOrEqual(0);
     expect(output.result.meta.diagnostics.pagesScanned).toBeGreaterThan(0);
+  });
+
+  it('keeps a page size of 10 for a 90-day scan once larger pages time out', async () => {
+    const tops: number[] = [];
+    let failures = 0;
+    const { client } = clientFor(async (_form, query) => {
+      const params = new URLSearchParams(query.slice(1));
+      const top = Number(params.get('$top'));
+      tops.push(top);
+      if (Number(params.get('$skip') ?? 0) > 0) return { value: [] };
+      if (top > 10) {
+        failures += 1;
+        throw new PriorityError('timeout', 408);
+      }
+      const day = filterOf(query).match(/(\d{4}-\d{2}-\d{2})/)?.[1] ?? '2026-01-01';
+      return {
+        value: [
+          {
+            ...invoice([{ LINEKEY: 1, PARTNAME: 'SKU-KEEP', TQUANT: 1 }]),
+            IVNUM: day,
+            IVDATE: day,
+          },
+        ],
+      };
+    });
+    const output = await run(client, {
+      ...base,
+      products: ['SKU-KEEP'],
+      fromDate: '2026-01-01',
+      toDate: '2026-03-31',
+      windowDays: 31,
+    });
+    expect(output.result.meta.coverageComplete).toBe(true);
+    expect(output.result.grandTotal).toBe(3);
+    expect(failures).toBe(2);
+    expect(tops.filter((top) => top === 50)).toEqual([50]);
+    expect(tops.filter((top) => top === 20)).toEqual([20]);
+    expect(tops.filter((top) => top > 10)).toHaveLength(2);
   });
 
   it('puts final status on the DOCUMENTS_D parent filter', async () => {
