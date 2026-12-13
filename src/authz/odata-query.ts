@@ -456,11 +456,14 @@ function parseOrderby(
 
 const APPLY_TRANSFORMS = new Set(['filter', 'groupby', 'aggregate', 'expand', 'compute']);
 const LAMBDA_NAME = /^[a-z][a-z0-9]{0,5}$/;
-/**
- * Unquoted ISO-8601 literals lose `-`, `.`, and `+` in the tokenizer, so a timestamp colon is
- * preceded by `2026`, `01T00`, `00`, or an offset hour `02` — never by a lambda name.
- */
-const ISO_TIMESTAMP_FRAGMENT = /^(?:\d{4}|\d{2}(?:T\d{2})?)$/;
+/** A complete unquoted OData datetime literal. Fragments such as `2026` or `01T00` do not match. */
+const ISO_8601_LITERAL =
+  /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?/g;
+
+/** Hide colons that belong to a full timestamp so they are not read as lambda operators. */
+function maskIsoTimestamps(value: string): string {
+  return value.replace(ISO_8601_LITERAL, '0');
+}
 
 function allowedApply(value: string): boolean {
   const first = tokenize(value).find((token) => /^[A-Za-z]/.test(token));
@@ -476,7 +479,7 @@ function parseExpression(
   const pieces = splitOutside(value, ';');
   if (!pieces || pieces.length !== 1) return false;
   if (nonAsciiOutside(value)) return false;
-  const tokens = tokenize(value);
+  const tokens = tokenize(maskIsoTimestamps(value));
   const scopes: Array<{ name: string; depth: number }> = [];
   let depth = 0;
   let nav = entity;
@@ -504,13 +507,9 @@ function parseExpression(
       continue;
     }
     if (next === ':') {
-      if (LAMBDA_NAME.test(token)) {
-        scopes.push({ name: token, depth });
-        continue;
-      }
-      // A colon inside 2026-03-01T00:00:00Z is not a lambda. Any other colon stays rejected.
-      if (ISO_TIMESTAMP_FRAGMENT.test(token)) continue;
-      return false;
+      if (!LAMBDA_NAME.test(token)) return false;
+      scopes.push({ name: token, depth });
+      continue;
     }
     if (inScope(token)) continue;
     if (next === '(' && FORM_NAME.test(word) && !ODATA_WORDS.has(word)) {

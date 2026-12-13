@@ -167,7 +167,7 @@ describe('product sales scan bounds', () => {
     expect(output.result.meta.coverageComplete).toBe(true);
     expect(output.result.grandTotal).toBe(2);
     expect(output.result.meta.diagnostics.windowSplits).toBeGreaterThanOrEqual(1);
-    expect(output.result.meta.diagnostics.adaptiveShrinks).toBeGreaterThanOrEqual(2);
+    expect(output.result.meta.diagnostics.adaptiveShrinks).toBe(1);
     expect(output.result.meta.diagnostics.metadataMs).toBeGreaterThanOrEqual(0);
     expect(output.result.meta.diagnostics.pagesScanned).toBeGreaterThan(0);
   });
@@ -259,25 +259,125 @@ describe('product sales scan bounds', () => {
     expect(output.result.meta.diagnostics.stopReasons).toContain('metadataUnavailable');
   });
 
-  it('bounds a hung metadata read instead of using the whole report deadline', async () => {
+  it('treats a plain request-deadline error as transient and splits the window', async () => {
+    const { client } = clientFor(async (_form, query) => {
+      const filter = filterOf(query);
+      if (Number(new URLSearchParams(query.slice(1)).get('$skip') ?? 0) > 0) return { value: [] };
+      if (filter.includes('2026-01-01') && filter.includes('2026-01-03'))
+        throw new Error('Request deadline exceeded');
+      const day = filter.match(/2026-01-(\d\d)/)?.[1] ?? '01';
+      return {
+        value: [
+          {
+            ...invoice([{ LINEKEY: 1, PARTNAME: 'SKU-KEEP', TQUANT: 1 }]),
+            IVNUM: `IV${day}`,
+            IVDATE: `2026-01-${day}`,
+          },
+        ],
+      };
+    });
+    const output = await run(client, {
+      ...base,
+      products: ['SKU-KEEP'],
+      toDate: '2026-01-02',
+    });
+    expect(output.result.meta.coverageComplete).toBe(true);
+    expect(output.result.grandTotal).toBe(2);
+    expect(output.result.meta.diagnostics.windowSplits).toBeGreaterThanOrEqual(1);
+  });
+
+  it('finishes a cold metadata load past 20s and serves the next call from cache', async () => {
     vi.useFakeTimers();
-    const list = vi.fn();
+    let metadataCalls = 0;
+    const client = {
+      request: async (path: string) => {
+        if (path === '$metadata') {
+          metadataCalls += 1;
+          await new Promise((resolve) => setTimeout(resolve, 35_000));
+          return reportMetadata('$metadata');
+        }
+        return reportMetadata(path);
+      },
+      list: async (_form: string, query: string) => {
+        if (Number(new URLSearchParams(query.slice(1)).get('$skip') ?? 0) > 0) return { value: [] };
+        return { value: [invoice([{ LINEKEY: 1, PARTNAME: 'SKU-KEEP', TQUANT: 4 }])] };
+      },
+      listNext: async () => ({ value: [] }),
+    } as unknown as PriorityClient;
+    const runOnce = () =>
+      runSalesReport(
+        client,
+        { ...base, products: ['SKU-KEEP'] },
+        {
+          concurrency: 1,
+          ctx: createOperation('report', {
+            workClass: 'report',
+            deadlineAt: Date.now() + 120_000,
+          }),
+        },
+      );
+    const pending = runOnce();
+    await vi.advanceTimersByTimeAsync(35_000);
+    const first = await pending;
+    expect(first.result.grandTotal).toBe(4);
+    expect(first.result.meta.coverageComplete).toBe(true);
+    expect(metadataCalls).toBe(1);
+    const second = await runOnce();
+    expect(second.result.grandTotal).toBe(4);
+    expect(metadataCalls).toBe(1);
+  });
+
+  it('keeps a cold metadata fetch alive after the caller deadline and warms the next call', async () => {
+    vi.useFakeTimers();
+    let metadataCalls = 0;
+    let aborted = false;
     const client = {
       request: (
-        _path: string,
+        path: string,
         _key: unknown,
         _query: unknown,
         options?: { signal?: AbortSignal },
-      ) =>
-        new Promise((_resolve, reject) => {
-          const fail = () => reject(new Error('metadata timeout'));
-          if (options?.signal?.aborted) fail();
-          else options?.signal?.addEventListener('abort', fail, { once: true });
-        }),
-      list,
+      ) => {
+        if (path !== '$metadata') return Promise.resolve(reportMetadata(path));
+        metadataCalls += 1;
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => resolve(reportMetadata('$metadata')), 40_000);
+          options?.signal?.addEventListener(
+            'abort',
+            () => {
+              aborted = true;
+              clearTimeout(timer);
+              reject(new Error('aborted'));
+            },
+            { once: true },
+          );
+        });
+      },
+      list: async (_form: string, query: string) => {
+        if (Number(new URLSearchParams(query.slice(1)).get('$skip') ?? 0) > 0) return { value: [] };
+        return { value: [invoice([{ LINEKEY: 1, PARTNAME: 'SKU-KEEP', TQUANT: 4 }])] };
+      },
       listNext: async () => ({ value: [] }),
     } as unknown as PriorityClient;
     const pending = runSalesReport(
+      client,
+      { ...base, products: ['SKU-KEEP'] },
+      {
+        concurrency: 1,
+        ctx: createOperation('report', {
+          workClass: 'report',
+          deadlineAt: Date.now() + 30_000,
+        }),
+      },
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+    const first = await pending;
+    expect(first.result.meta.coverageComplete).toBe(false);
+    expect(first.result.grandTotal).toBe(0);
+    expect(aborted).toBe(false);
+    expect(metadataCalls).toBe(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    const second = await runSalesReport(
       client,
       { ...base, products: ['SKU-KEEP'] },
       {
@@ -288,11 +388,9 @@ describe('product sales scan bounds', () => {
         }),
       },
     );
-    await vi.advanceTimersByTimeAsync(21_000);
-    const output = await pending;
-    expect(list).not.toHaveBeenCalled();
-    expect(output.result.meta.missingWindows[0]?.reason).toBe('metadataUnavailable');
-    expect(output.result.meta.diagnostics.metadataMs).toBeLessThan(120_000);
-    expect(output.result.warnings.join(' ')).toContain('targeted metadata');
+    expect(second.result.grandTotal).toBe(4);
+    expect(second.result.meta.coverageComplete).toBe(true);
+    expect(metadataCalls).toBe(1);
+    expect(aborted).toBe(false);
   });
 });

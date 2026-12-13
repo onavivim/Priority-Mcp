@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PriorityError } from '../src/client/errors.js';
-import type { PriorityClient } from '../src/client/priority-client.js';
+import { PriorityClient } from '../src/client/priority-client.js';
+import type { Config } from '../src/config.js';
 import {
   _resetFormCaches,
   attachmentSubformOf,
@@ -11,6 +12,7 @@ import {
   probeCandidates,
   probeForm,
 } from '../src/lib/forms.js';
+import type { Logger } from '../src/logger.js';
 
 const apiFlagOff = () =>
   new PriorityError('לא ניתן להפעיל API למסך זה.', 400, undefined, undefined, {
@@ -64,6 +66,14 @@ describe('listExposedForms', () => {
     expect(b).toBe(c);
   });
 
+  it('rejects a service document whose entries lack a string name', async () => {
+    const client = fakeClient({
+      serviceRoot: vi.fn().mockResolvedValue({ value: [{}, { name: 123 }] }),
+    });
+    await expect(listExposedForms(client)).rejects.toThrow(/not cached/);
+    expect(cachedExposedForms(client)).toBeUndefined();
+  });
+
   it('does not cache an empty or malformed service document', async () => {
     for (const body of [{}, { value: [] }, 'not-json', null]) {
       const client = fakeClient({
@@ -73,6 +83,46 @@ describe('listExposedForms', () => {
       await expect(listExposedForms(client)).rejects.toThrow(/not cached/);
       expect(client.serviceRoot).toHaveBeenCalledTimes(2);
       expect(cachedExposedForms(client)).toBeUndefined();
+    }
+  });
+
+  it('fetches the service root again after an empty document instead of replaying the HTTP cache', async () => {
+    let calls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        calls += 1;
+        const body =
+          calls === 1
+            ? { value: [] }
+            : { value: [{ name: 'ORDERS', kind: 'EntitySet', url: 'ORDERS' }] };
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+    const client = new PriorityClient(
+      {
+        priorityBaseUrl: 'https://priority.example.com/odata/Priority/tabula.ini',
+        priorityCompany: 'demo',
+        priorityPat: 'synthetic-forms',
+        priorityReadOnly: true,
+        cacheTtlSeconds: 60,
+        rateLimitPerMinute: 10000,
+        requestTimeoutMs: 1000,
+      } as Config,
+      { debug: () => {}, warn: () => {} } as unknown as Logger,
+    );
+    try {
+      await expect(listExposedForms(client)).rejects.toThrow(/not cached/);
+      const forms = await listExposedForms(client);
+      expect(forms.map((form) => form.name)).toEqual(['ORDERS']);
+      expect(calls).toBe(2);
+      expect(cachedExposedForms(client)?.map((form) => form.name)).toEqual(['ORDERS']);
+    } finally {
+      client.close();
+      vi.unstubAllGlobals();
     }
   });
 

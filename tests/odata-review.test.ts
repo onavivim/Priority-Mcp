@@ -181,7 +181,9 @@ describe('clauses on regular tools', () => {
     for (const literal of [
       '2026-03-01T00:00:00Z',
       '2026-03-01T00:00:00+02:00',
+      '2026-03-01T00:00:00-05:00',
       '2026-03-01T00:00:00.000Z',
+      '2026-03-01T00:00:00.000-05:00',
     ]) {
       const prepared = prepareRawOData('AINVOICES', `?$filter=IVDATE ge ${literal}`, undefined);
       expect(prepared.ok, literal).toBe(true);
@@ -199,6 +201,12 @@ describe('clauses on regular tools', () => {
     expect(fromRaw.ok).toBe(true);
     if (fromRaw.ok) expect(fromRaw.query).not.toContain('%25');
     expect(prepareRawOData('AINVOICES', '?$filter=NOTALAMBDA:NAME eq 1', undefined).ok).toBe(false);
+    expect(prepareRawOData('ORDERS', '?$filter=X/any(2026:d/PARTNAME eq 1)', undefined).ok).toBe(
+      false,
+    );
+    expect(prepareRawOData('ORDERS', '?$filter=Sub/any(01T00:d/NAME eq 1)', undefined).ok).toBe(
+      false,
+    );
     expect(
       prepareRawOData(
         'AINVOICES',

@@ -37,7 +37,8 @@ export function salesWindows(params: SalesParams, source: SalesWindow['source'])
 /** Expanded parent pages. 500-row pages walk every header and blow the report deadline. */
 const PAGE_SIZES = [50, 20, 10] as const;
 const PAGE_BUDGET_MS = 25_000;
-const METADATA_BUDGET_MS = 20_000;
+/** Cold $metadata on on-prem Priority often takes 60–90s, so identity waits out the report deadline. */
+const METADATA_DEADLINE_MS = 120_000;
 
 const DELIVERY_SKIPPED =
   'DOCUMENTS_D was skipped because the AINVOICES scan is incomplete; the result is not a verified zero.';
@@ -53,7 +54,8 @@ function nextPageSize(size: number): number | undefined {
 const transient = (error: unknown) =>
   error instanceof PriorityError
     ? [408, 429, 500, 502, 503, 504].includes(error.statusCode)
-    : error instanceof Error && /terminat|timeout|socket|ECONNRESET/i.test(error.message);
+    : error instanceof Error &&
+      /terminat|timeout|socket|ECONNRESET|request deadline exceeded/i.test(error.message);
 
 const key = (w: SalesWindow) => JSON.stringify([w.source, w.from, w.to]);
 
@@ -129,7 +131,7 @@ export async function runSalesReport(
     const cached = identities.get(source);
     if (cached) return true;
     const started = Date.now();
-    const budget = Math.min(METADATA_BUDGET_MS, Math.max(0, ctx.deadlineAt - Date.now()));
+    const budget = Math.min(METADATA_DEADLINE_MS, Math.max(0, ctx.deadlineAt - Date.now()));
     const metaCtx: OperationContext = { ...ctx, deadlineAt: Date.now() + budget };
     const invoice = source === 'AINVOICES';
     const field = invoice ? 'AINVOICEITEMS_SUBFORM' : 'TRANSORDER_D_SUBFORM';
@@ -365,19 +367,25 @@ export async function runSalesReport(
       }
       if (!transient(error)) throw error;
       const smaller = nextPageSize(pageSize);
-      // A smaller $top is a different query. Splitting the dates is a different query too.
-      if (smaller && ctx.deadlineAt > Date.now()) {
+      const span = (Date.parse(window.to) - Date.parse(window.from)) / 86400000 + 1;
+      const timeLeft = ctx.deadlineAt > Date.now();
+      // Shrink once (50 → 20). A second timeout on a multi-day window splits immediately
+      // instead of spending another full page budget on $top=10.
+      if (pageSize === PAGE_SIZES[0] && smaller && timeLeft) {
         adaptiveShrinks += 1;
         return read(window, smaller);
       }
-      const span = (Date.parse(window.to) - Date.parse(window.from)) / 86400000 + 1;
-      if (span > 1 && ctx.deadlineAt > Date.now()) {
+      if (span > 1 && timeLeft) {
         windowSplits += 1;
         const mid = addDays(window.from, Math.floor(span / 2));
         return [
           ...(await read({ ...window, to: addDays(mid, -1) })),
           ...(await read({ ...window, from: mid })),
         ];
+      }
+      if (smaller && timeLeft) {
+        adaptiveShrinks += 1;
+        return read(window, smaller);
       }
       contribution.complete = false;
       contribution.stopReason = 'transientReadFailure';

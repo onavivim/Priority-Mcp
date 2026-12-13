@@ -130,7 +130,9 @@ export class SchemaService {
               ...subscriber,
               signal,
               workClass: 'discovery' as const,
-              deadlineAt: Math.min(subscriber.deadlineAt, Date.now() + 120000),
+              // Cold on-prem $metadata often takes 60–90s. This fetch keeps its own 120s cap and
+              // is not aborted when the caller's shorter deadline drops the last subscriber.
+              deadlineAt: Date.now() + 120_000,
             };
             return withOperation(shared, async () => {
               const raw = await this.client.request('$metadata', undefined, undefined, {
@@ -156,6 +158,7 @@ export class SchemaService {
               return result;
             });
           },
+          { keepAlive: true, keepAliveMs: 120_000 },
         );
       }
       subscriber.signal.throwIfAborted();

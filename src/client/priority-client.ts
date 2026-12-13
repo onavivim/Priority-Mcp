@@ -809,8 +809,15 @@ export class PriorityClient {
   }
 
   /** GET the OData service document (lists API-exposed entity sets / forms). */
-  async serviceRoot<T = unknown>(): Promise<T> {
-    return this.send<T>(this.serviceRootUrl(), 'GET', undefined, true);
+  async serviceRoot<T = unknown>(options: ReadOptions = {}): Promise<T> {
+    return this.send<T>(
+      this.serviceRootUrl(),
+      'GET',
+      undefined,
+      options.cache !== false,
+      options.signal,
+      options,
+    );
   }
 
   /** GET GetMetadataFor(entity='X') — field names, types, titles, mandatory flags (Priority 25.0+). */
