@@ -283,10 +283,29 @@ function optionKey(rawKey: string): string | null {
   return rawKey.toLowerCase();
 }
 
-/** Decode a value. The key is never decoded here. */
+/**
+ * Decode a query value as UTF-8. Byte-wise decoding turns Hebrew `%D7%A1` into Latin-1, and a
+ * later encodeURIComponent double-encodes it (`%25D7`). The option key is not decoded here.
+ */
+function decodeQueryText(raw: string): string | null {
+  let current = raw;
+  for (let i = 0; i < 6; i++) {
+    if (!/%[0-9A-Fa-f]{2}/.test(current)) return current;
+    let next: string;
+    try {
+      next = decodeURIComponent(current);
+    } catch {
+      return null;
+    }
+    if (next === current) return null;
+    current = next;
+  }
+  return /%[0-9A-Fa-f]{2}/.test(current) ? null : current;
+}
+
 function optionValue(raw: string): string | null {
   if (raw !== raw.trim()) return null;
-  const decoded = decodeRepeated(raw);
+  const decoded = decodeQueryText(raw);
   if (
     decoded === null ||
     decoded.includes('#') ||
@@ -437,6 +456,17 @@ function parseOrderby(
 
 const APPLY_TRANSFORMS = new Set(['filter', 'groupby', 'aggregate', 'expand', 'compute']);
 const LAMBDA_NAME = /^[a-z][a-z0-9]{0,5}$/;
+/**
+ * A complete unquoted OData datetime literal, only at an identifier boundary.
+ * `X2026-03-01T00:00:00Z` stays intact so its colons are not masked out of a larger name.
+ */
+const ISO_8601_LITERAL =
+  /(?<![A-Za-z0-9_])\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?(?![A-Za-z0-9_])/g;
+
+/** Hide colons that belong to a full timestamp so they are not read as lambda operators. */
+function maskIsoTimestamps(value: string): string {
+  return value.replace(ISO_8601_LITERAL, '0');
+}
 
 function allowedApply(value: string): boolean {
   const first = tokenize(value).find((token) => /^[A-Za-z]/.test(token));
@@ -452,7 +482,7 @@ function parseExpression(
   const pieces = splitOutside(value, ';');
   if (!pieces || pieces.length !== 1) return false;
   if (nonAsciiOutside(value)) return false;
-  const tokens = tokenize(value);
+  const tokens = tokenize(maskIsoTimestamps(value));
   const scopes: Array<{ name: string; depth: number }> = [];
   let depth = 0;
   let nav = entity;
