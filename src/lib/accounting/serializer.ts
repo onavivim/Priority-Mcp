@@ -1,8 +1,11 @@
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { BUILTIN_DEFAULT_OUTPUT_CHARS, resolveOutputLimit } from '../output-budget.js';
 
 /**
- * Core-Protected 24KB Accounting Serializer.
+ * Core-protected accounting serializer.
  *
+ * The display cap defaults to the shared tool-result budget (24,000 characters unless
+ * PRIORITY_MAX_OUTPUT_CHARS / a per-call read override raises it, still clamped to the ceiling).
  * Unlike `boundedPayload` in `src/lib/tool-result.ts` (which can delete large top-level fields
  * including totals), this serializer:
  *  1. Locks core financial/control fields (`status`, `step`, `attemptId`, `disposition`,
@@ -17,7 +20,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
  *  5. Sets `isError: false` ONLY for `preview`, `done`, and `already-done`; `true` for all others.
  */
 
-export const MAX_ACCOUNTING_RESULT_CHARS = 24_000;
+export const MAX_ACCOUNTING_RESULT_CHARS = BUILTIN_DEFAULT_OUTPUT_CHARS;
 
 export type AccountingStatus =
   | 'preview'
@@ -44,8 +47,10 @@ export type NextActionKind =
 export interface AccountingCompleteness {
   /** Authoritative Priority source coverage (NEVER flipped by display truncation). */
   complete: boolean;
-  /** True only when detail arrays were trimmed/paged to stay within 24KB. */
+  /** True only when detail arrays were trimmed/paged to stay within the output budget. */
   displayTruncated?: boolean;
+  /** Pretty-printed JSON budget applied when it is not the built-in default, or when the display was trimmed. */
+  outputLimitChars?: number;
   nextCursor?: string | null;
   omittedCounts?: Record<string, number>;
   source?: string;
@@ -153,8 +158,11 @@ export function serializeAccountingOutcome(
   outcome: AccountingOutcome,
   options: SerializeAccountingOptions = {},
 ): CallToolResult {
-  const maxChars = options.maxChars ?? MAX_ACCOUNTING_RESULT_CHARS;
+  const maxChars = resolveOutputLimit(options.maxChars);
   const payload = deepCloneJson(outcome) as AccountingOutcome;
+  if (payload.completeness && maxChars !== BUILTIN_DEFAULT_OUTPUT_CHARS) {
+    payload.completeness = { ...payload.completeness, outputLimitChars: maxChars };
+  }
 
   if (serializedLength(payload) <= maxChars) {
     const text = JSON.stringify(payload, null, 2);
@@ -177,6 +185,7 @@ export function serializeAccountingOutcome(
       completeness: {
         complete: payload.completeness?.complete ?? true,
         displayTruncated: false,
+        outputLimitChars: maxChars,
       },
       nextAction: 'human-decision',
       refusal: {
@@ -202,6 +211,7 @@ export function serializeAccountingOutcome(
     complete: payload.completeness?.complete ?? true,
     ...payload.completeness,
     displayTruncated: true,
+    outputLimitChars: maxChars,
   };
 
   for (let iter = 0; iter < 200 && serializedLength(payload) > maxChars; iter++) {

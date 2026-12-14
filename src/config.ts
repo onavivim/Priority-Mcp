@@ -11,6 +11,8 @@ import {
   AccountingConfigError,
   loadAccountingConfig,
 } from './lib/accounting/config.js';
+import { readOutputBudget } from './lib/output-budget.js';
+import type { OutputBudget } from './runtime/types.js';
 
 const DEMO_TRUTHY = new Set(['1', 'true', 'yes', 'on']);
 
@@ -134,6 +136,10 @@ const configSchema = z
       .int()
       .positive()
       .default(16 * 1024 * 1024),
+    // Pretty-printed JSON character budget for tool results. The default keeps chat sessions
+    // small; the ceiling is the hard cap a per-call maxOutputChars / rawMode cannot exceed.
+    priorityMaxOutputChars: z.number().int().positive(),
+    priorityMaxOutputCharsCeiling: z.number().int().positive(),
     priorityMaxMetadataBodyBytes: z.coerce
       .number()
       .int()
@@ -206,6 +212,13 @@ const configSchema = z
         message: 'Provide PRIORITY_PAT, or PRIORITY_USERNAME + PRIORITY_PASSWORD',
       });
     }
+    if (cfg.priorityMaxOutputChars > cfg.priorityMaxOutputCharsCeiling) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['priorityMaxOutputChars'],
+        message: 'PRIORITY_MAX_OUTPUT_CHARS exceeds PRIORITY_MAX_OUTPUT_CHARS_CEILING',
+      });
+    }
     if (cfg.priorityAttachmentDir && !isAbsolute(cfg.priorityAttachmentDir)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -224,6 +237,14 @@ export function loadConfig(
   argv: readonly string[] = process.argv,
 ): Config {
   const demo = isDemoRequested(env, argv);
+  let outputBudget: OutputBudget;
+  try {
+    outputBudget = readOutputBudget(env);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`Configuration error:\n  - ${message}`);
+    process.exit(1);
+  }
   const result = configSchema.safeParse({
     priorityServiceRoot: demo ? DEMO_SERVICE_ROOT : env.PRIORITY_SERVICE_ROOT,
     priorityBaseUrl: demo ? undefined : env.PRIORITY_BASE_URL,
@@ -257,6 +278,8 @@ export function loadConfig(
     priorityMaxConcurrency: env.PRIORITY_MAX_CONCURRENCY,
     priorityMaxPending: env.PRIORITY_MAX_PENDING,
     priorityMaxReadBodyBytes: env.PRIORITY_MAX_READ_BODY_BYTES,
+    priorityMaxOutputChars: outputBudget.defaultChars,
+    priorityMaxOutputCharsCeiling: outputBudget.ceiling,
     priorityMaxMetadataBodyBytes: env.PRIORITY_MAX_METADATA_BODY_BYTES,
     rateLimitPerMinute: env.RATE_LIMIT_PER_MINUTE,
     requestTimeoutMs: env.REQUEST_TIMEOUT_MS,

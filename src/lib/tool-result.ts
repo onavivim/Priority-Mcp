@@ -1,7 +1,12 @@
 import { currentOperation, readObservationSnapshot } from '../runtime/operation-context.js';
+import {
+  BUILTIN_DEFAULT_OUTPUT_CHARS,
+  clampOutputChars,
+  resolveOutputLimit,
+} from './output-budget.js';
 
-/** Bounded, valid JSON for legacy text clients and structured MCP consumers. */
-export const MAX_RESULT_CHARS = 24_000;
+/** Historical chat default. The live budget is `resolveOutputLimit()`. */
+export const MAX_RESULT_CHARS = BUILTIN_DEFAULT_OUTPUT_CHARS;
 
 type JsonObject = Record<string, unknown>;
 
@@ -12,24 +17,44 @@ function objectPayload(data: unknown): JsonObject {
     : { value: normalized };
 }
 
-/** Keep small results identical; trim payloads, never the serialized JSON text. */
+function fits(obj: JsonObject, limit: number): boolean {
+  return JSON.stringify(obj, null, 2).length <= limit;
+}
+
+/** Record the budget that was actually applied. Truncation also sets outputTruncated. */
+function stampOutputLimit(
+  obj: JsonObject,
+  limit: number,
+  truncated: boolean,
+  preserveSourceCompleteness = false,
+): void {
+  const existing = obj.meta;
+  const meta: JsonObject =
+    existing && typeof existing === 'object' && !Array.isArray(existing)
+      ? (existing as JsonObject)
+      : {};
+  meta.outputLimitChars = limit;
+  if (truncated) {
+    meta.outputTruncated = true;
+    if ('complete' in meta && !preserveSourceCompleteness) meta.complete = false;
+  }
+  obj.meta = meta;
+}
+
+/** Keep small results intact aside from the effective-limit stamp; trim payloads, never the serialized JSON text. */
 export function boundedPayload(
   data: unknown,
-  maxChars = MAX_RESULT_CHARS,
+  maxChars?: number,
   preserveSourceCompleteness = false,
 ): JsonObject {
+  const limit = maxChars === undefined ? resolveOutputLimit() : clampOutputChars(maxChars);
   const obj = objectPayload(data);
-  if (JSON.stringify(obj, null, 2).length <= maxChars) return obj;
-  if (obj.meta && typeof obj.meta === 'object' && !Array.isArray(obj.meta)) {
-    const meta = obj.meta as JsonObject;
-    if ('complete' in meta) {
-      if (!preserveSourceCompleteness) meta.complete = false;
-      meta.outputTruncated = true;
-    }
-  }
+  stampOutputLimit(obj, limit, false, preserveSourceCompleteness);
+  if (fits(obj, limit)) return obj;
+  stampOutputLimit(obj, limit, true, preserveSourceCompleteness);
   const originalLengths = new Map<string, number>();
   for (let attempt = 0; attempt < 200; attempt++) {
-    if (JSON.stringify(obj, null, 2).length <= maxChars) return obj;
+    if (fits(obj, limit)) return obj;
     let candidate:
       | { parent: JsonObject; key: string; value: unknown; size: number; path: string }
       | undefined;
@@ -78,11 +103,14 @@ export function boundedPayload(
   }
   // Very wide/deep objects of small scalar fields cannot be shortened by the loop above.
   // Replace their largest subtrees with an explicit omission marker until they fit.
-  while (JSON.stringify(obj, null, 2).length > maxChars) {
-    const entries = Object.entries(obj).filter(
-      ([k]) => k !== '_truncated' && !(preserveSourceCompleteness && k === 'meta'),
-    );
-    if (!entries.length) return { _truncated: { note: 'Result omitted: exceeds output budget.' } };
+  while (!fits(obj, limit)) {
+    const entries = Object.entries(obj).filter(([k]) => k !== '_truncated' && k !== 'meta');
+    if (!entries.length) {
+      return {
+        _truncated: { note: 'Result omitted: exceeds output budget.' },
+        meta: { outputTruncated: true, outputLimitChars: limit },
+      };
+    }
     entries.sort((a, b) => JSON.stringify(b[1]).length - JSON.stringify(a[1]).length);
     const [key] = entries[0];
     delete obj[key];
@@ -95,7 +123,7 @@ export function boundedPayload(
   return obj;
 }
 
-export function textResult(data: unknown, maxChars = MAX_RESULT_CHARS) {
+export function textResult(data: unknown, maxChars?: number) {
   const observation = readObservationSnapshot();
   let payload = data;
   if (observation.sensitiveReads > 0) {
@@ -130,7 +158,7 @@ export function textResult(data: unknown, maxChars = MAX_RESULT_CHARS) {
       },
     };
   }
-  const structuredContent = boundedPayload(payload, maxChars);
+  const structuredContent = boundedPayload(payload, resolveOutputLimit(maxChars));
   return {
     content: [{ type: 'text' as const, text: JSON.stringify(structuredContent, null, 2) }],
     structuredContent,

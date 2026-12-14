@@ -22,6 +22,7 @@ describe('bounded summaries', () => {
     expect(result.content[0].text.length).toBeLessThanOrEqual(8000);
     expect(result.structuredContent.meta.complete).toBe(true);
     expect(result.structuredContent.meta.outputTruncated).toBe(true);
+    expect(result.structuredContent.meta.outputLimitChars).toBe(8000);
     expect(result.structuredContent.total).toBe(100);
     expect(result.structuredContent.rows.length).toBeLessThanOrEqual(25);
     expect(evidenceSchema.safeParse(result.structuredContent.meta).success).toBe(true);
@@ -51,6 +52,7 @@ it('preserves the typed workflow envelope when wide data exceeds the summary bud
   ).toBe(true);
   expect(result.content[0].text.length).toBeLessThanOrEqual(8000);
   expect(result.structuredContent.meta.outputTruncated).toBe(true);
+  expect(result.structuredContent.meta.outputLimitChars).toBe(8000);
 });
 
 it('keeps authoritative retained-source age separate from current request observations', async () => {

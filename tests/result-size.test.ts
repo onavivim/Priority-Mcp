@@ -5,7 +5,7 @@ describe('textResult size guard', () => {
   it('returns small results unchanged', () => {
     const data = { invoices: [{ IVNUM: 'IN1', TOTPRICE: 100 }], count: 1 };
     const text = textResult(data).content[0].text;
-    expect(JSON.parse(text)).toEqual(data);
+    expect(JSON.parse(text)).toEqual({ ...data, meta: { outputLimitChars: 24_000 } });
     expect(text).not.toContain('_truncated');
   });
 
@@ -34,7 +34,11 @@ describe('textResult size guard', () => {
       rows: Array.from({ length: 5000 }, (_, i) => ({ id: i, blob: 'y'.repeat(30) })),
     };
     const parsed = JSON.parse(textResult(big).content[0].text);
-    expect(parsed.meta).toEqual({ customer: '10002' });
+    expect(parsed.meta).toEqual({
+      customer: '10002',
+      outputLimitChars: 24_000,
+      outputTruncated: true,
+    });
     expect(parsed.rows.length).toBeLessThan(5000);
   });
 

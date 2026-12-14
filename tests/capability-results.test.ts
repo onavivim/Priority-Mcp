@@ -11,8 +11,14 @@ describe('bounded machine-readable results', () => {
     expect(JSON.stringify(parsed)).toContain('truncated');
   });
   it('makes arrays and scalar results structured without losing the payload', () => {
-    expect(textResult([1, 2]).structuredContent).toEqual({ value: [1, 2] });
-    expect(textResult('ok').structuredContent).toEqual({ value: 'ok' });
+    expect(textResult([1, 2]).structuredContent).toEqual({
+      value: [1, 2],
+      meta: { outputLimitChars: 24_000 },
+    });
+    expect(textResult('ok').structuredContent).toEqual({
+      value: 'ok',
+      meta: { outputLimitChars: 24_000 },
+    });
   });
   it('does not mutate source arrays or the caller object', () => {
     const input = { rows: Array.from({ length: 4000 }, (_, id) => ({ id, text: 'x'.repeat(30) })) };

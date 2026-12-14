@@ -8,6 +8,16 @@ export interface ReadObservations {
   cachedReads: number;
   sensitiveReads: number;
 }
+/** Server pretty-printed JSON output budget for one process, in characters. */
+export interface OutputBudget {
+  defaultChars: number;
+  ceiling: number;
+}
+/** Optional per-call read override. Absent when the caller set neither argument. */
+export interface OutputRequest {
+  maxOutputChars?: number;
+  rawMode?: boolean;
+}
 export interface OperationContext {
   traceId: string;
   toolName: string;
@@ -20,6 +30,10 @@ export interface OperationContext {
   policyScope?: string;
   /** Bounded aggregate timestamps/counts only; no request identifiers. */
   readObservations?: ReadObservations;
+  /** Output budget captured from server config at the start of the tool call. */
+  outputBudget?: OutputBudget;
+  /** Per-call read override. Writes do not receive one. */
+  outputRequest?: OutputRequest;
 }
 export interface EvidenceMeta {
   source: string;

@@ -14,6 +14,8 @@ node --env-file=.env dist/index.js
 
 The environment file must supply either `PRIORITY_SERVICE_ROOT`, or `PRIORITY_BASE_URL` (through the `.ini` segment) plus company, or `PRIORITY_API_URL` (through `/odata/Priority`) plus environment and company. Precedence is in that order. Authentication prefers `PRIORITY_PAT`; the documented classic and legacy PAT forms also work. Read-only is on by default.
 
+Read results stay within `PRIORITY_MAX_OUTPUT_CHARS` characters of pretty-printed JSON (default `24000`). `PRIORITY_MAX_OUTPUT_CHARS_CEILING` (default `1500000`) is the hard cap. Put both in the same process environment as the other server variables and restart after a change. A read call can pass `maxOutputChars` (clamped to the ceiling) or `rawMode: true` (use the ceiling) without a restart. Setting the default above the ceiling fails startup. The cap does not enable writes and does not change form grants.
+
 Per-user tokens, the admin UI, and an office-LAN layout for Linux and Windows are in [permissions.md](permissions.md). Leave `PRIORITY_AUTHZ` unset to keep the single `MCP_HTTP_AUTH_TOKEN` behavior.
 
 ## Hosts that wipe `dist` (self-building start)

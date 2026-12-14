@@ -15,6 +15,12 @@ import type { Config } from '../config.js';
 import type { MetricsCollector } from '../runtime/metrics.js';
 import { createOperation, withOperation } from '../runtime/operation-context.js';
 import { definitionFor } from './capability-definitions.js';
+import {
+  BUILTIN_DEFAULT_OUTPUT_CHARS,
+  BUILTIN_OUTPUT_CHARS_CEILING,
+  outputBudgetShape,
+  outputRequestFrom,
+} from './output-budget.js';
 import { outputSchemaFor } from './result-contracts.js';
 import { policyScopeFor } from './result-handles.js';
 import { rememberToolHelp } from './tool-help.js';
@@ -61,7 +67,8 @@ export function toolRegistry(
               (config.priorityToolProfile === 'operations'
                 ? operationsDescription(name, description)
                 : description),
-            inputSchema,
+            inputSchema:
+              definition.mode === 'read' ? { ...inputSchema, ...outputBudgetShape } : inputSchema,
             outputSchema: outputSchemaFor(name),
             annotations: {
               readOnlyHint: definition.mode !== 'write',
@@ -80,9 +87,16 @@ export function toolRegistry(
               authStarted = gate.started;
             }
             const extra = args[1] as { signal?: AbortSignal } | undefined;
+            const outputRequest =
+              definition.mode === 'read' ? outputRequestFrom(args[0]) : undefined;
             const context = createOperation(name, {
               metrics,
               policyScope: policyScopeFor(config),
+              outputBudget: {
+                defaultChars: config.priorityMaxOutputChars ?? BUILTIN_DEFAULT_OUTPUT_CHARS,
+                ceiling: config.priorityMaxOutputCharsCeiling ?? BUILTIN_OUTPUT_CHARS_CEILING,
+              },
+              ...(outputRequest ? { outputRequest } : {}),
               ...(extra?.signal ? { signal: extra.signal } : {}),
               ...(/report|revenue|sales_by_period/.test(name) &&
               typeof (args[0] as { deadlineMs?: number })?.deadlineMs === 'number'
