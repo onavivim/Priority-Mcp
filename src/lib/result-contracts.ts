@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { EvidenceMeta } from '../runtime/types.js';
+import { defaultOutputChars, resolveOutputLimit } from './output-budget.js';
 import { boundedPayload } from './tool-result.js';
 export const evidenceSchema = z.looseObject({
   source: z.string(),
@@ -31,7 +32,10 @@ export function formatResult(
     };
     visit(value);
   }
-  const budget = options.mode === 'summary' ? 8000 : 24000;
+  const configured = defaultOutputChars();
+  const budget = resolveOutputLimit(
+    options.mode === 'summary' ? Math.min(8_000, configured) : configured,
+  );
   // Preserve the typed envelope even when a very wide section cannot fit. Calculations
   // were already completed; omission is a display fact, separate from source coverage.
   if (value.sections && typeof value.sections === 'object' && !Array.isArray(value.sections)) {

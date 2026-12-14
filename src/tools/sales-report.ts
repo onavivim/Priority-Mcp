@@ -3,13 +3,14 @@ import { z } from 'zod';
 import { toMcpError } from '../client/errors.js';
 import type { PriorityClient } from '../client/priority-client.js';
 import type { Config } from '../config.js';
+import { resolveOutputLimit } from '../lib/output-budget.js';
 import {
   handleBindingFor,
   policyScopeFor,
   queryHashFor,
   resultHandles,
 } from '../lib/result-handles.js';
-import { MAX_RESULT_CHARS, boundedPayload } from '../lib/tool-result.js';
+import { boundedPayload } from '../lib/tool-result.js';
 import { createOperation, currentOperation } from '../runtime/operation-context.js';
 import {
   type SalesParams,
@@ -20,7 +21,7 @@ import { runSalesReport } from '../services/reports/sales-reader.js';
 
 /** Leave room for truthful post-format page counters, then serialize one consistent payload. */
 function formatDetail(data: Record<string, unknown>, offset: number) {
-  const payload = boundedPayload(data, MAX_RESULT_CHARS - 512, true);
+  const payload = boundedPayload(data, Math.max(1, resolveOutputLimit() - 512), true);
   const rows = Array.isArray(payload.rows) ? payload.rows : [];
   const meta = payload.meta as Record<string, unknown> | undefined;
   const detail = meta?.detail as Record<string, unknown> | undefined;

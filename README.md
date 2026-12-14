@@ -410,6 +410,8 @@ All configuration is via environment variables. Validated on startup — the ser
 | `PRIORITY_BLOCKED_TOOLS` | No | — | Comma-separated tool blocklist (these tools are not registered) |
 | `CACHE_TTL_SECONDS` | No | `60` | In-memory cache TTL |
 | `RATE_LIMIT_PER_MINUTE` | No | `90` | Process-local account attempt budget, including retries |
+| `PRIORITY_MAX_OUTPUT_CHARS` | No | `24000` | Default pretty-printed JSON size of a tool result. Minimum 1000. Unset keeps normal chat sessions small |
+| `PRIORITY_MAX_OUTPUT_CHARS_CEILING` | No | `1500000` | Hard cap for one result. Minimum 1000. Supported maximum 4000000 |
 | `LOG_LEVEL` | No | `info` | `trace` / `debug` / `info` / `warn` / `error` |
 | `MCP_TRANSPORT` | No | `stdio` | `stdio` (local) or `http` (remote) |
 | `MCP_HTTP_PORT` | No | `3000` | HTTP port when transport is `http` |
@@ -420,6 +422,22 @@ All configuration is via environment variables. Validated on startup — the ser
 | `PRIORITY_ATTACHMENT_DIR` | No | unset | Absolute directory `localPath` may read. Unset disables `localPath` |
 
 ¹ Provide **either** `PRIORITY_SERVICE_ROOT` **or** (`PRIORITY_API_URL` + `PRIORITY_COMPANY`).
+
+### Read output size
+
+Tool results are pretty-printed JSON. The server trims arrays (and records how many rows were omitted) so a result stays within a character budget. With nothing set, that budget is **24000** characters — the same cap as before — so an ordinary chat is not flooded with invoice lines.
+
+| | |
+|:--|:--|
+| Default | `PRIORITY_MAX_OUTPUT_CHARS` (built-in **24000**, minimum **1000**) |
+| Hard ceiling | `PRIORITY_MAX_OUTPUT_CHARS_CEILING` (built-in **1500000**, supported maximum **4000000**) |
+| Per-call | On read tools, `maxOutputChars` (integer from 1000 to 4000000, clamped to the ceiling) or `rawMode: true` (use the ceiling). If both are set, `rawMode` wins |
+
+Set the variables in the MCP server process environment — the same place as `PRIORITY_PAT` and `PRIORITY_READ_ONLY` (an env file the process loads, a container `environment` block, or the service manager). They are read at startup; restart the process after a change. A per-call argument does not require a restart. Lowering the ceiling below 24000 also lowers the default. Startup fails if the default is above the ceiling, if either value is below 1000, or if the ceiling is above 4000000 (about 4 MB of JSON text per result).
+
+A truncated result sets `meta.outputTruncated` and `meta.outputLimitChars` (the budget actually used), plus `<array>_truncated.omitted` for each shortened array. `pagination.returned` and `pagination.nextSkip` match the rows actually included (`skip` plus that count), so the next page does not skip rows the client never saw. `meta.outputLimitChars` is present even when nothing was cut. Summary workflows and the capabilities summary view still target 8000 characters unless that call passes `maxOutputChars` or `rawMode`. Accounting read results use the same cap and record it on `completeness.outputLimitChars` when the display is trimmed or the cap is not 24000. Accounting write previews, including approval batches, stay at 24000. This does not add write tools and does not change which forms a caller may read.
+
+1500000 is the built-in ceiling because it is about sixty times the chat default (enough for a few hundred expanded rows instead of a handful) and still well under the 16 MB default read-body cap (`PRIORITY_MAX_READ_BODY_BYTES`). Raise it up to 4000000, or lower it, in the process environment if a bulk read needs a different cap.
 
 ### Authentication modes
 
@@ -508,7 +526,7 @@ names with the discovery tools *before* querying or writing.
 | `priority_list_forms` | Read | List the forms (entity sets) on this installation — filter with `prefix` / `contains` / `limit` (~1370 forms here) |
 | `priority_get_entity_metadata` | Read | Field names, types, titles & mandatory flags via `GetMetadataFor` (Priority 25.0+) |
 | `priority_describe_form` | Read | Universal fallback — infers fields from one sample row (`{form}?$top=1`) |
-| `priority_query` | Read | Structured query: `filter` / `select` / `expand` / `orderby` / `top` / `skip` |
+| `priority_query` | Read | Structured query: `filter` / `select` / `expand` / `orderby` / `top` / `skip`, plus optional `maxOutputChars` / `rawMode` |
 | `priority_get_record` | Read | Fetch one record by key, with optional `select` / `expand` |
 | `priority_create_record` | Write | POST a record; supports **deep-insert** (header + sub-form line arrays in one call) |
 | `priority_update_record` | Write | PATCH fields on an existing record |

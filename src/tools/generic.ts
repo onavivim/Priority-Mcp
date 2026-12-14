@@ -174,7 +174,12 @@ Use 'expand' to pull a record's sub-forms (line items) inline, e.g. expand=['AIN
 Discover exact field/sub-form names with priority_get_entity_metadata or priority_describe_form first.
 For large forms, pass 'select' to project only the fields you need — unprojected rows can be large.
 When combining 'select' and 'expand', always include the parent form's entity key field(s) in 'select'
-(e.g. CUST for OBLIGO, IVNUM/DEBIT/IVTYPE for invoice forms) — Priority 23 truncates the JSON response otherwise.`,
+(e.g. CUST for OBLIGO, IVNUM/DEBIT/IVTYPE for invoice forms) — Priority 23 truncates the JSON response otherwise.
+Output size is separate from top/select: the server caps pretty-printed JSON at PRIORITY_MAX_OUTPUT_CHARS
+(default 24000) so a chat session stays small. Pass maxOutputChars to raise this call up to the server
+ceiling, or rawMode=true to use that ceiling (PRIORITY_MAX_OUTPUT_CHARS_CEILING, default 1500000).
+A larger maxOutputChars is clamped. This does not grant access to any additional form.
+Truncated responses set meta.outputTruncated, meta.outputLimitChars, and <array>_truncated.omitted.`,
     {
       form: z.string().min(1).describe("Form/entity name, e.g. 'AINVOICES'"),
       filter: z

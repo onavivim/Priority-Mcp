@@ -1236,6 +1236,7 @@ describe('customers.ts MAX_CREDIT fix and credit-profile enrichment', () => {
       obligo: 2500,
       maxObligo: 15000,
       currency: 'USD',
+      meta: { outputLimitChars: 24_000 },
     });
     expect(urls[0]).toContain('ACC_DEBIT');
     expect(urls[0]).toContain('CHEQUE_DEBIT');

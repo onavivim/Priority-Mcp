@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { PriorityClient } from '../client/priority-client.js';
 import type { Config } from '../config.js';
 import { CapabilityCatalog } from '../lib/capabilities.js';
+import { defaultOutputChars } from '../lib/output-budget.js';
 import { toolHelp } from '../lib/tool-help.js';
 import { textResult } from '../lib/tool-result.js';
 
@@ -62,7 +63,7 @@ export function registerCapabilityTools(server: McpServer, client: PriorityClien
             warnings: ['Live read evidence does not prove writes or business completion.'],
           },
         },
-        p.view === 'summary' ? 8000 : 24000,
+        p.view === 'summary' ? Math.min(8_000, defaultOutputChars()) : undefined,
       );
     },
   );
