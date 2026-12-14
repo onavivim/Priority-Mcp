@@ -2,16 +2,19 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { redactValue } from '../src/authz/redact.js';
 import { loadConfig } from '../src/config.js';
 import { serializeAccountingOutcome } from '../src/lib/accounting/serializer.js';
 import {
+  ABSOLUTE_OUTPUT_CHARS_CEILING,
   BUILTIN_DEFAULT_OUTPUT_CHARS,
   BUILTIN_OUTPUT_CHARS_CEILING,
+  MIN_OUTPUT_CHARS,
   outputBudgetShape,
   readOutputBudget,
 } from '../src/lib/output-budget.js';
 import { formatResult } from '../src/lib/result-contracts.js';
-import { textResult } from '../src/lib/tool-result.js';
+import { boundedPayload, textResult } from '../src/lib/tool-result.js';
 import { createLogger } from '../src/logger.js';
 import { createOperation, withOperation } from '../src/runtime/operation-context.js';
 import type { OutputBudget } from '../src/runtime/types.js';
@@ -61,6 +64,19 @@ describe('output budget env parsing', () => {
       );
     }
     expect(() => readOutputBudget({ PRIORITY_MAX_OUTPUT_CHARS: '2000000' })).toThrow(/exceeds/);
+    expect(() => readOutputBudget({ PRIORITY_MAX_OUTPUT_CHARS: '500' })).toThrow(/minimum of 1000/);
+    expect(() => readOutputBudget({ PRIORITY_MAX_OUTPUT_CHARS_CEILING: '999' })).toThrow(
+      /minimum of 1000/,
+    );
+    expect(() => readOutputBudget({ PRIORITY_MAX_OUTPUT_CHARS_CEILING: '4000001' })).toThrow(
+      /supported maximum of 4000000/,
+    );
+    expect(() => readOutputBudget({ PRIORITY_MAX_OUTPUT_CHARS_CEILING: '999999999999' })).toThrow(
+      /supported maximum of 4000000/,
+    );
+    expect(readOutputBudget({ PRIORITY_MAX_OUTPUT_CHARS_CEILING: '4000000' }).ceiling).toBe(
+      ABSOLUTE_OUTPUT_CHARS_CEILING,
+    );
     expect(() =>
       readOutputBudget({
         PRIORITY_MAX_OUTPUT_CHARS: '100000',
@@ -90,6 +106,12 @@ describe('loadConfig output budget', () => {
       'configuration rejected',
     );
     expect(() => loadConfig({ ...baseEnv, PRIORITY_MAX_OUTPUT_CHARS: '9000000' })).toThrow(
+      'configuration rejected',
+    );
+    expect(() =>
+      loadConfig({ ...baseEnv, PRIORITY_MAX_OUTPUT_CHARS_CEILING: '999999999999' }),
+    ).toThrow('configuration rejected');
+    expect(() => loadConfig({ ...baseEnv, PRIORITY_MAX_OUTPUT_CHARS: '1' })).toThrow(
       'configuration rejected',
     );
     expect(exit).toHaveBeenCalled();
@@ -241,11 +263,115 @@ describe('textResult budget', () => {
   });
 });
 
+describe('pagination, tiny budgets, and required keys', () => {
+  it('sets nested pagination.returned and nextSkip from the rows actually shown', () => {
+    const customers = Array.from({ length: 60 }, (_, id) => ({
+      id: `C${id}`,
+      name: 'n'.repeat(80),
+    }));
+    const result = textResult(
+      {
+        customers,
+        pagination: { returned: 60, skip: 10, top: 60, hasMore: true, nextSkip: 70 },
+      },
+      1_500,
+    );
+    const parsed = result.structuredContent as {
+      customers: unknown[];
+      pagination: { returned: number; skip: number; nextSkip: number; hasMore: boolean };
+    };
+    expect(result.content[0].text.length).toBeLessThanOrEqual(1_500);
+    expect(parsed.customers.length).toBeGreaterThan(0);
+    expect(parsed.customers.length).toBeLessThan(60);
+    expect(parsed.pagination.returned).toBe(parsed.customers.length);
+    expect(parsed.pagination.skip).toBe(10);
+    expect(parsed.pagination.nextSkip).toBe(10 + parsed.customers.length);
+    expect(parsed.pagination.hasMore).toBe(true);
+  });
+
+  it('corrects a full page nextSkip after the default budget trims the list', () => {
+    const customers = Array.from({ length: 500 }, (_, id) => ({ id, blob: 'x'.repeat(200) }));
+    const parsed = textResult({
+      customers,
+      pagination: { returned: 500, skip: 0, top: 500, hasMore: true, nextSkip: 500 },
+    }).structuredContent as {
+      customers: unknown[];
+      pagination: { returned: number; nextSkip: number };
+      meta: { outputLimitChars?: number };
+    };
+    expect(parsed.customers.length).toBeLessThan(500);
+    expect(parsed.pagination.returned).toBe(parsed.customers.length);
+    expect(parsed.pagination.nextSkip).toBe(parsed.customers.length);
+    expect(parsed.meta.outputLimitChars).toBe(24_000);
+  });
+
+  it('stays inside the budget at the minimum and at an exact fit', () => {
+    const over = boundedPayload({ blob: 'x'.repeat(100_000) }, 1);
+    const overText = JSON.stringify(over, null, 2);
+    expect(overText.length).toBeLessThanOrEqual(MIN_OUTPUT_CHARS);
+    expect(over.meta).toMatchObject({ outputTruncated: true, outputLimitChars: MIN_OUTPUT_CHARS });
+
+    const atMin = boundedPayload({ blob: 'y'.repeat(50_000) }, MIN_OUTPUT_CHARS);
+    expect(JSON.stringify(atMin, null, 2).length).toBeLessThanOrEqual(MIN_OUTPUT_CHARS);
+
+    let blob = 'z';
+    let fitted = boundedPayload({ blob }, 1_200);
+    while (!fitted.meta || (fitted.meta as { outputTruncated?: boolean }).outputTruncated) {
+      throw new Error('padding case started truncated');
+    }
+    while (JSON.stringify(fitted, null, 2).length < 1_200) {
+      blob += 'z';
+      const next = boundedPayload({ blob }, 1_200);
+      if ((next.meta as { outputTruncated?: boolean }).outputTruncated) {
+        expect(JSON.stringify(fitted, null, 2).length).toBeLessThanOrEqual(1_200);
+        expect(JSON.stringify(next, null, 2).length).toBeLessThanOrEqual(1_200);
+        return;
+      }
+      fitted = next;
+    }
+    expect(JSON.stringify(fitted, null, 2).length).toBeLessThanOrEqual(1_200);
+  });
+
+  it('keeps the capabilities key when one row cannot fit', () => {
+    const parsed = textResult(
+      {
+        capabilities: [
+          Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`field${i}`, 'v'.repeat(40)])),
+        ],
+        returned: 1,
+        skip: 0,
+        nextSkip: null,
+      },
+      1_000,
+    ).structuredContent as {
+      capabilities?: unknown[];
+      error?: string;
+      meta?: { outputLimitChars?: number; outputTruncated?: boolean };
+    };
+    expect(parsed).toHaveProperty('capabilities');
+    expect(Array.isArray(parsed.capabilities)).toBe(true);
+    expect(JSON.stringify(parsed, null, 2).length).toBeLessThanOrEqual(1_000);
+    expect(parsed.meta?.outputTruncated).toBe(true);
+    expect(parsed.meta?.outputLimitChars).toBe(1_000);
+    if (parsed.capabilities?.length === 0) expect(parsed.error).toBe('budget too small');
+  });
+});
+
 describe('per-call schema', () => {
   const schema = z.object(outputBudgetShape);
 
   it('rejects invalid maxOutputChars and rawMode values', () => {
-    for (const maxOutputChars of [-1, 0, 1.5, '1000', Number.POSITIVE_INFINITY, Number.NaN]) {
+    for (const maxOutputChars of [
+      -1,
+      0,
+      1,
+      999,
+      1.5,
+      '1000',
+      4_000_001,
+      Number.POSITIVE_INFINITY,
+      Number.NaN,
+    ]) {
       expect(schema.safeParse({ maxOutputChars }).success).toBe(false);
     }
     expect(schema.safeParse({ rawMode: 'yes' }).success).toBe(false);
@@ -254,7 +380,9 @@ describe('per-call schema', () => {
 
   it('accepts omitted arguments, a safe integer above the built-in ceiling, and rawMode', () => {
     expect(schema.safeParse({}).success).toBe(true);
-    expect(schema.safeParse({ maxOutputChars: 5_000_000 }).success).toBe(true);
+    expect(schema.safeParse({ maxOutputChars: 1_000 }).success).toBe(true);
+    expect(schema.safeParse({ maxOutputChars: 2_000_000 }).success).toBe(true);
+    expect(schema.safeParse({ maxOutputChars: 5_000_000 }).success).toBe(false);
     expect(schema.safeParse({ rawMode: true }).success).toBe(true);
     expect(schema.safeParse({ rawMode: false }).success).toBe(true);
     expect(schema.safeParse({ maxOutputChars: 30_000, rawMode: true }).success).toBe(true);
@@ -318,6 +446,105 @@ describe('formatResult and accounting reads share the ceiling', () => {
         expect(parsed.rows).toHaveLength(80);
         expect(parsed.completeness.outputLimitChars).toBe(200_000);
         expect(parsed.completeness.displayTruncated).toBeUndefined();
+      },
+    );
+  });
+});
+
+describe('approval previews and hidden columns', () => {
+  it('keeps an accounting write preview at 24000 when the read default is higher', async () => {
+    const marker = 'PREVIEW_ROW_MARKER';
+    const preview = {
+      status: 'preview' as const,
+      step: 'acct_je_post',
+      verified: false,
+      nextAction: 'needs-approval' as const,
+      approval: { required: true },
+      items: Array.from({ length: 80 }, (_, id) => ({
+        id,
+        details: `${marker}-${id}-${'x'.repeat(400)}`,
+      })),
+    };
+    await withOperation(
+      createOperation('acct_je_post', {
+        outputBudget: { defaultChars: 200_000, ceiling: 200_000 },
+      }),
+      async () => {
+        const approved = serializeAccountingOutcome(preview, { isTier3Approval: true });
+        const approvedText = (approved.content[0] as { text: string }).text;
+        expect(approved.isError).toBe(true);
+        expect(approvedText).toContain('APPROVAL_PAYLOAD_TOO_LARGE');
+        expect(approvedText).not.toContain(`${marker}-79`);
+        expect(approvedText.length).toBeLessThanOrEqual(24_000);
+
+        const dryRun = serializeAccountingOutcome({ ...preview, approval: undefined });
+        const dryText = (dryRun.content[0] as { text: string }).text;
+        expect(dryText.length).toBeLessThanOrEqual(24_000);
+        const dryBody = dryRun.structuredContent as {
+          items?: unknown[];
+          status: string;
+          completeness?: { outputLimitChars?: number };
+        };
+        expect(dryBody.status === 'preview' || dryBody.status === 'refused').toBe(true);
+        if (Array.isArray(dryBody.items)) expect(dryBody.items.length).toBeLessThan(80);
+        expect(dryBody.completeness?.outputLimitChars ?? 24_000).toBe(24_000);
+      },
+    );
+  });
+
+  it('keeps a hidden column as [hidden] under rawMode and under truncation', async () => {
+    const secret = 'zzSECRET_PHONE_VALUE_zz';
+    const rules = [{ entity: 'CUSTOMERS', pattern: 'PHONE' }];
+    const hide = (payload: unknown) =>
+      redactValue(payload, rules, 'CUSTOMERS', 0, 'priority_query');
+    const page = Array.from({ length: 30 }, (_, id) => ({
+      CUSTNAME: `C${id}`,
+      PHONE: `${secret}-${id}`,
+      NOTE: 'n'.repeat(300),
+    }));
+
+    const clipped = textResult(
+      {
+        value: page,
+        pagination: {
+          returned: page.length,
+          skip: 0,
+          top: page.length,
+          hasMore: false,
+          nextSkip: null,
+        },
+      },
+      2_500,
+    );
+    const clippedHidden = hide(clipped.structuredContent) as {
+      value: Array<{ PHONE?: string }>;
+    };
+    const clippedJson = JSON.stringify(clippedHidden);
+    expect(clippedJson).not.toContain(secret);
+    expect(clippedJson).toContain('[hidden]');
+    expect(clippedHidden.value.length).toBeGreaterThan(0);
+    expect(clippedHidden.value.every((row) => row.PHONE === '[hidden]')).toBe(true);
+
+    const longSecret = `zzSECRET_${'p'.repeat(5_000)}`;
+    const one = textResult({ value: [{ CUSTNAME: 'C1', PHONE: longSecret, NOTE: 'n' }] }, 4_000);
+    const oneHidden = hide(one.structuredContent) as { value: Array<{ PHONE?: string }> };
+    const oneJson = JSON.stringify(oneHidden);
+    expect(oneJson).not.toContain('zzSECRET');
+    expect(oneJson).toContain('[hidden]');
+    expect(oneHidden.value[0]?.PHONE).toBe('[hidden]');
+
+    await withOperation(
+      createOperation('priority_query', {
+        outputBudget: { defaultChars: 24_000, ceiling: 1_500_000 },
+        outputRequest: { rawMode: true },
+      }),
+      async () => {
+        const full = textResult({ value: page });
+        const hidden = hide(full.structuredContent) as { value: Array<{ PHONE?: string }> };
+        const json = JSON.stringify(hidden);
+        expect(json).not.toContain(secret);
+        expect(hidden.value).toHaveLength(30);
+        expect(hidden.value.every((row) => row.PHONE === '[hidden]')).toBe(true);
       },
     );
   });

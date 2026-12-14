@@ -19,6 +19,19 @@ export const BUILTIN_DEFAULT_OUTPUT_CHARS = 24_000;
  */
 export const BUILTIN_OUTPUT_CHARS_CEILING = 1_500_000;
 
+/**
+ * Smallest budget the server will apply. Below this, the truncation marker itself
+ * is larger than the cap, so a call cannot promise to stay inside the limit.
+ */
+export const MIN_OUTPUT_CHARS = 1_000;
+
+/**
+ * Largest ceiling an operator may set. About 4 MB of pretty-printed JSON per result.
+ * Higher values are rejected at startup: a multi-megabyte cap times concurrent calls
+ * retains several copies of each payload in memory.
+ */
+export const ABSOLUTE_OUTPUT_CHARS_CEILING = 4_000_000;
+
 export const DEFAULT_OUTPUT_CHARS_ENV = 'PRIORITY_MAX_OUTPUT_CHARS';
 export const OUTPUT_CHARS_CEILING_ENV = 'PRIORITY_MAX_OUTPUT_CHARS_CEILING';
 
@@ -43,6 +56,17 @@ function parsePositiveInt(name: string, raw: string | undefined, fallback: numbe
   return value;
 }
 
+function assertInSupportedRange(name: string, value: number): void {
+  if (value < MIN_OUTPUT_CHARS) {
+    throw new OutputBudgetError(`${name} (${value}) is below the minimum of ${MIN_OUTPUT_CHARS}`);
+  }
+  if (value > ABSOLUTE_OUTPUT_CHARS_CEILING) {
+    throw new OutputBudgetError(
+      `${name} (${value}) exceeds the supported maximum of ${ABSOLUTE_OUTPUT_CHARS_CEILING}`,
+    );
+  }
+}
+
 /** Server default and ceiling. An unset default is lowered to the ceiling; an explicit default above the ceiling is rejected. */
 export function readOutputBudget(env: NodeJS.ProcessEnv = process.env): OutputBudget {
   const ceiling = parsePositiveInt(
@@ -50,6 +74,7 @@ export function readOutputBudget(env: NodeJS.ProcessEnv = process.env): OutputBu
     env[OUTPUT_CHARS_CEILING_ENV],
     BUILTIN_OUTPUT_CHARS_CEILING,
   );
+  assertInSupportedRange(OUTPUT_CHARS_CEILING_ENV, ceiling);
   const explicit = env[DEFAULT_OUTPUT_CHARS_ENV];
   const parsedDefault = parsePositiveInt(
     DEFAULT_OUTPUT_CHARS_ENV,
@@ -57,6 +82,7 @@ export function readOutputBudget(env: NodeJS.ProcessEnv = process.env): OutputBu
     BUILTIN_DEFAULT_OUTPUT_CHARS,
   );
   const defaultWasSet = explicit !== undefined && explicit.trim() !== '';
+  if (defaultWasSet) assertInSupportedRange(DEFAULT_OUTPUT_CHARS_ENV, parsedDefault);
   if (defaultWasSet && parsedDefault > ceiling) {
     throw new OutputBudgetError(
       `${DEFAULT_OUTPUT_CHARS_ENV} (${parsedDefault}) exceeds ${OUTPUT_CHARS_CEILING_ENV} (${ceiling})`,
@@ -77,10 +103,11 @@ export function outputCharsCeiling(): number {
   return activeBudget().ceiling;
 }
 
-/** Clamp a requested size onto [1, ceiling]. Non-finite or non-positive values fall back to the server default. */
+/** Clamp a requested size onto [MIN_OUTPUT_CHARS, ceiling]. Non-finite values fall back to the server default. */
 export function clampOutputChars(value: number, budget: OutputBudget = activeBudget()): number {
-  if (!Number.isFinite(value) || value < 1) return budget.defaultChars;
-  return Math.max(1, Math.min(Math.floor(value), budget.ceiling));
+  const fallback = Math.min(budget.ceiling, Math.max(MIN_OUTPUT_CHARS, budget.defaultChars));
+  if (!Number.isFinite(value) || value < 1) return fallback;
+  return Math.min(budget.ceiling, Math.max(MIN_OUTPUT_CHARS, Math.floor(value)));
 }
 
 /**
@@ -112,8 +139,9 @@ export const outputBudgetShape = {
   maxOutputChars: z
     .number()
     .int()
-    .positive()
+    .min(MIN_OUTPUT_CHARS)
+    .max(ABSOLUTE_OUTPUT_CHARS_CEILING)
     .optional()
-    .describe('JSON character cap for this read. Clamped to the server ceiling.'),
+    .describe('JSON character cap for this read (1000 to 4000000), clamped to the server ceiling.'),
   rawMode: z.boolean().optional().describe('Use the server output ceiling for this read.'),
 };

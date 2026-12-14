@@ -4,8 +4,9 @@ import { BUILTIN_DEFAULT_OUTPUT_CHARS, resolveOutputLimit } from '../output-budg
 /**
  * Core-protected accounting serializer.
  *
- * The display cap defaults to the shared tool-result budget (24,000 characters unless
+ * The display cap for reads defaults to the shared tool-result budget (24,000 characters unless
  * PRIORITY_MAX_OUTPUT_CHARS / a per-call read override raises it, still clamped to the ceiling).
+ * Approval and other `preview` payloads stay at 24,000 even when that read default is higher.
  * Unlike `boundedPayload` in `src/lib/tool-result.ts` (which can delete large top-level fields
  * including totals), this serializer:
  *  1. Locks core financial/control fields (`status`, `step`, `attemptId`, `disposition`,
@@ -158,7 +159,12 @@ export function serializeAccountingOutcome(
   outcome: AccountingOutcome,
   options: SerializeAccountingOptions = {},
 ): CallToolResult {
-  const maxChars = resolveOutputLimit(options.maxChars);
+  // Write previews, including approval batches, stay at the fixed chat cap. A raised read
+  // default must not enlarge the payload an owner is asked to approve.
+  const maxChars =
+    outcome.status === 'preview'
+      ? BUILTIN_DEFAULT_OUTPUT_CHARS
+      : resolveOutputLimit(options.maxChars);
   const payload = deepCloneJson(outcome) as AccountingOutcome;
   if (payload.completeness && maxChars !== BUILTIN_DEFAULT_OUTPUT_CHARS) {
     payload.completeness = { ...payload.completeness, outputLimitChars: maxChars };
