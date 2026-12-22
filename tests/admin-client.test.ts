@@ -731,4 +731,161 @@ describe('admin client behavior', () => {
     expect(module.open).toBe(true);
     expect(customers.open).toBe(true);
   });
+
+  it('filters פתוחים בלבד by Priority marks even when local toggles are off', () => {
+    const search = h('input', { id: 'screen-search', type: 'search', 'data-screen-search': '' });
+    const all = h(
+      'button',
+      { type: 'button', class: 'pill on', 'data-screen-filter': 'all', 'aria-pressed': 'true' },
+      ['הכול'],
+    );
+    const enabled = h(
+      'button',
+      { type: 'button', class: 'pill', 'data-screen-filter': 'enabled', 'aria-pressed': 'false' },
+      ['פתוחים בלבד'],
+    );
+    const contacts = h(
+      'div',
+      {
+        class: 'priv-node priv-leaf',
+        'data-tree-node': '',
+        'data-tree-kind': 'screen',
+        'data-screen': '',
+        'data-code': 'CUSTPERSONNEL_SUBFORM',
+        'data-label': 'אנשי קשר (CUSTPERSONNEL_SUBFORM)',
+        'data-enabled': '0',
+        'data-own-mark': 'X',
+        'data-mark': 'X',
+      },
+      [h('span', {}, ['אנשי קשר'])],
+    );
+    const customers = h(
+      'details',
+      {
+        class: 'priv-node priv-screen',
+        'data-tree-node': '',
+        'data-tree-kind': 'screen',
+        'data-screen': '',
+        'data-code': 'CUSTOMERS',
+        'data-label': 'לקוחות (CUSTOMERS)',
+        'data-enabled': '0',
+        'data-own-mark': 'W',
+        'data-mark': '!',
+      },
+      [h('summary', {}, ['לקוחות']), contacts],
+    );
+    const orders = h(
+      'div',
+      {
+        class: 'priv-node priv-leaf',
+        'data-tree-node': '',
+        'data-tree-kind': 'screen',
+        'data-screen': '',
+        'data-code': 'ORDERS',
+        'data-label': 'הזמנות (ORDERS)',
+        'data-enabled': '0',
+        'data-own-mark': 'R',
+        'data-mark': 'R',
+      },
+      [h('span', {}, ['הזמנות'])],
+    );
+    const porders = h(
+      'div',
+      {
+        class: 'priv-node priv-leaf',
+        'data-tree-node': '',
+        'data-tree-kind': 'screen',
+        'data-screen': '',
+        'data-code': 'PORDERS',
+        'data-label': 'הזמנות רכש (PORDERS)',
+        'data-enabled': '0',
+        'data-own-mark': 'X',
+        'data-mark': 'X',
+      },
+      [h('span', {}, ['הזמנות רכש'])],
+    );
+    const crm = h(
+      'details',
+      {
+        class: 'priv-node priv-module',
+        'data-tree-node': '',
+        'data-tree-kind': 'module',
+        'data-label': 'קשרי לקוחות',
+        'data-code': 'crm',
+      },
+      [h('summary', {}, ['קשרי לקוחות']), customers],
+    );
+    const sales = h(
+      'details',
+      {
+        class: 'priv-node priv-module',
+        'data-tree-node': '',
+        'data-tree-kind': 'module',
+        'data-label': 'מכירות',
+        'data-code': 'sales',
+      },
+      [h('summary', {}, ['מכירות']), orders],
+    );
+    const purchasing = h(
+      'details',
+      {
+        class: 'priv-node priv-module',
+        'data-tree-node': '',
+        'data-tree-kind': 'module',
+        'data-label': 'רכש',
+        'data-code': 'purchasing',
+      },
+      [h('summary', {}, ['רכש']), porders],
+    );
+    const root = h(
+      'details',
+      {
+        class: 'priv-node priv-root',
+        'data-tree-node': '',
+        'data-tree-kind': 'root',
+        'data-label': 'תפריט ראשי',
+        'data-code': '',
+      },
+      [h('summary', {}, ['תפריט ראשי']), crm, sales, purchasing],
+    );
+    root.open = true;
+    const tree = h('div', { 'data-priv-tree': '', 'data-read-only': '0', 'data-can-write': '1' }, [
+      root,
+    ]);
+    const count = h('p', { 'data-screen-count': '' }, ['']);
+    const empty = h('p', { 'data-screen-empty': '' }, ['אין מסכים שתואמים לחיפוש או לסינון.']);
+    empty.hidden = true;
+    const doc = mount([search, all, enabled, count, empty, tree]);
+    install(doc, async () => ({ ok: true, status: 200, text: async () => '' }));
+
+    enabled.dispatch('click');
+    expect(customers.hidden).toBe(false);
+    expect(orders.hidden).toBe(false);
+    expect(contacts.hidden).toBe(true);
+    expect(porders.hidden).toBe(true);
+    expect(crm.hidden).toBe(false);
+    expect(sales.hidden).toBe(false);
+    expect(purchasing.hidden).toBe(true);
+    expect(root.hidden).toBe(false);
+    expect(empty.hidden).toBe(true);
+    expect(count.textContent).toContain('מציג');
+
+    search.value = 'הזמנות רכש';
+    search.dispatch('input');
+    expect(porders.hidden).toBe(true);
+    expect(orders.hidden).toBe(true);
+    expect(empty.hidden).toBe(false);
+
+    search.value = 'לקוחות';
+    search.dispatch('input');
+    expect(customers.hidden).toBe(false);
+    expect(orders.hidden).toBe(true);
+    expect(empty.hidden).toBe(true);
+
+    all.dispatch('click');
+    search.value = '';
+    search.dispatch('input');
+    expect(porders.hidden).toBe(false);
+    expect(contacts.hidden).toBe(false);
+  });
 });
