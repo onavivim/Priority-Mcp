@@ -173,7 +173,58 @@ details.card > summary, details > summary { cursor: pointer; font-weight: 750 }
 .stack.screen > details > summary { margin-bottom: 8px }
 .stack.screen .stack { padding-inline-start: 12px }
 .people-tools { display: grid; gap: 10px; margin: 4px 0 14px }
-.screen-finder { margin: 0 0 12px; max-width: 28rem }
+.screen-finder { margin: 0; max-width: 28rem }
+.priv-tools { display: grid; gap: 12px; margin: 8px 0 14px }
+.priv-legend {
+  display: flex; flex-wrap: wrap; gap: 8px 16px; list-style: none; margin: 0; padding: 10px 12px;
+  background: #fff; border: 1px solid var(--line); border-radius: 12px; font-size: 13px;
+}
+.priv-legend li { display: flex; align-items: center; gap: 6px }
+.priv-actions { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center }
+.priv-tree {
+  background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 8px 6px 10px;
+}
+.priv-node { margin: 0 }
+.priv-children { padding-inline-start: 18px; border-inline-start: 1px dashed #e0b7d4; margin-inline-start: 11px }
+.priv-row {
+  display: flex; align-items: center; justify-content: flex-start; gap: 8px;
+  padding: 6px 8px; border-radius: 8px;
+}
+.priv-row:hover { background: #f7f1ea }
+.priv-row-main { display: flex; align-items: flex-start; gap: 8px; min-width: 0; flex: 1 1 auto }
+.priv-head {
+  display: flex; align-items: flex-start; justify-content: flex-start; gap: 8px;
+}
+.priv-head > .priv-toggle { margin-top: 4px }
+.priv-head > details.priv-screen { flex: 1 1 auto; min-width: 0 }
+.priv-head > .priv-toggle { margin-inline-start: auto }
+.priv-name { min-width: 0 }
+.priv-name strong { display: block }
+.priv-name small { display: block; color: var(--muted); font-weight: 500 }
+.priv-ceiling { color: #1d4f91 !important }
+.priv-lock { color: var(--danger) !important; font-weight: 650 !important }
+.priv-manual { color: var(--warn) !important }
+.priv-mark {
+  flex: 0 0 auto; width: 1.35rem; height: 1.35rem; border-radius: 4px;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-weight: 800; font-size: 12px; line-height: 1; font-family: ui-monospace, "Cascadia Mono", monospace;
+}
+.priv-mark.w { background: #e5f4ee; color: #0c6b52 }
+.priv-mark.r { background: #e7f0fb; color: #1d4f91 }
+.priv-mark.x { background: #fdecea; color: #8d2f24 }
+.priv-mark.mixed { background: #fde8f2; color: #b4236a }
+.priv-toggle { margin: 0; margin-inline-start: auto; flex: 0 0 auto }
+.priv-leaf > .priv-row { cursor: default }
+details.priv-node > summary { cursor: pointer; font-weight: 650; list-style: none }
+details.priv-node > summary::-webkit-details-marker { display: none }
+details.priv-node > summary::before {
+  content: "+"; display: inline-flex; width: 1.1rem; justify-content: center;
+  color: var(--muted); font-weight: 800; flex: 0 0 auto;
+}
+details.priv-node[open] > summary::before { content: "–" }
+details.priv-screen > summary { display: flex; justify-content: flex-start }
+.priv-columns { margin: 4px 8px 10px 28px }
+.priv-columns > summary { font-weight: 650; color: var(--muted) }
 .people-tools p { margin: 0 }
 .pills { display: flex; flex-wrap: wrap; gap: 8px }
 .count-line { font-size: 13px }

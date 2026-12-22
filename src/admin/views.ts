@@ -7,6 +7,13 @@ import type {
 } from '../authz/store.js';
 import type { Grant } from '../authz/types.js';
 import { STARTERS, heFieldChoice, heFormChoice } from './copy.js';
+import {
+  type PrivilegeMark,
+  type ScreenModule,
+  type TreeScreen,
+  accessAllowsWrite,
+  buildPrivilegeTree,
+} from './screen-tree.js';
 
 const NOTICES: Record<string, string> = {
   saved: 'נשמר.',
@@ -36,12 +43,7 @@ export interface ConfirmRequest {
   id: string;
 }
 
-export interface ScreenToggle {
-  form: string;
-  label: string;
-  allowed: boolean;
-  locked: boolean;
-  note: string;
+export interface ScreenToggle extends TreeScreen {
   children?: ScreenToggle[];
   columns?: FieldToggle[];
 }
@@ -56,6 +58,7 @@ export interface FieldToggle {
 
 export interface PersonAccess {
   readOnly: boolean;
+  canWrite: boolean;
   screens: ScreenToggle[];
   fields: FieldToggle[];
   others: { id: string; label: string }[];
@@ -446,7 +449,7 @@ export function rolePage(
     ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}
     ${grantConfirm(session.csrf, path, permissions, confirm)}
     ${roleSummary(permissions)}
-    ${tree.length ? `<section class="card"><h2>מסכים ועמודות בתבנית</h2><p class="muted">פתיחת מסך לא פותחת את התת-מסכים. הסתרת עמודה חלה על כל מי שהתבנית משויכת אליו, גם אם לאדם יש חריג שמרשה את העמודה.</p>${screenFinder()}${screenForms(session.csrf, path, tree)}</section>` : ''}
+    ${tree.length ? `<section class="card"><h2>מסכים ועמודות בתבנית</h2><p class="muted">פתיחת מסך לא פותחת את התת-מסכים. הסתרת עמודה חלה על כל מי שהתבנית משויכת אליו, גם אם לאדם יש חריג שמרשה את העמודה.</p>${privilegeTree(session.csrf, path, tree, { readOnly: false, canWrite: accessAllowsWrite(permissions) })}</section>` : ''}
     ${people.length ? applyTemplateForm(session.csrf, path, people) : ''}
     <form method="post" action="${esc(path)}/delete" class="card">${csrfField(session.csrf)}
       <h2>מחיקת התבנית</h2>
@@ -496,6 +499,7 @@ export function auditPage(
 function emptyAccess(user: UserRecord): PersonAccess {
   return {
     readOnly: false,
+    canWrite: false,
     screens: [],
     fields: [],
     others: [],
@@ -639,19 +643,90 @@ function applyTemplateForm(
   </form>`;
 }
 
-function screenFinder(): string {
-  return `<p class="screen-finder"><label class="field" for="screen-search">חיפוש מסך</label>
-    <input id="screen-search" type="search" data-screen-search placeholder="שם בעברית או קוד המסך" autocomplete="off" spellcheck="false"></p>`;
+function privilegeLegend(): string {
+  return `<ul class="priv-legend" aria-label="מקרא סימוני גישה">
+      <li><span class="priv-mark w" aria-hidden="true">W</span> פתוח לקריאה ולשינוי</li>
+      <li><span class="priv-mark r" aria-hidden="true">R</span> פתוח לקריאה בלבד</li>
+      <li><span class="priv-mark x" aria-hidden="true">X</span> סגור או חסום</li>
+      <li><span class="priv-mark mixed" aria-hidden="true">!</span> חלקי: ערבוב של פתוח וסגור, או של קריאה ושינוי</li>
+    </ul>`;
+}
+
+function privilegeToolbar(): string {
+  return `<div class="priv-tools">
+      ${privilegeLegend()}
+      <p class="screen-finder"><label class="field" for="screen-search">חיפוש מסך</label>
+        <input id="screen-search" type="search" data-screen-search placeholder="שם בעברית או קוד המסך" autocomplete="off" spellcheck="false"></p>
+      <div class="priv-actions">
+        <div class="pills" role="group" aria-label="סינון מסכים">
+          <button type="button" class="pill on" data-screen-filter="all" aria-pressed="true">הכול</button>
+          <button type="button" class="pill" data-screen-filter="enabled" aria-pressed="false">פתוחים בלבד</button>
+        </div>
+        <div class="pills" role="group" aria-label="פתיחת העץ">
+          <button type="button" class="pill" data-tree-expand="all">פתיחת הכול</button>
+          <button type="button" class="pill" data-tree-expand="none">סגירת הכול</button>
+        </div>
+      </div>
+      <p class="muted count-line" data-screen-count></p>
+      <p class="empty" data-screen-empty hidden>אין מסכים שתואמים לחיפוש או לסינון.</p>
+    </div>`;
+}
+
+function markClass(mark: PrivilegeMark): string {
+  if (mark === 'W') return 'w';
+  if (mark === 'R') return 'r';
+  if (mark === '!') return 'mixed';
+  return 'x';
+}
+
+function markLabel(mark: PrivilegeMark): string {
+  if (mark === 'W') return 'פתוח לקריאה ולשינוי';
+  if (mark === 'R') return 'פתוח לקריאה בלבד';
+  if (mark === '!') return 'גישה חלקית';
+  return 'סגור או חסום';
+}
+
+function privilegeMark(mark: PrivilegeMark): string {
+  return `<span class="priv-mark ${markClass(mark)}" data-mark="${esc(mark)}" title="${esc(markLabel(mark))}" aria-label="${esc(markLabel(mark))}">${esc(mark)}</span>`;
+}
+
+function privilegeTree(
+  csrf: string,
+  path: string,
+  screens: TreeScreen[],
+  ctx: { readOnly: boolean; canWrite: boolean },
+): string {
+  const tree = buildPrivilegeTree(screens, ctx);
+  return `${privilegeToolbar()}
+    <div class="priv-tree" data-priv-tree data-read-only="${ctx.readOnly ? '1' : '0'}" data-can-write="${ctx.canWrite ? '1' : '0'}">
+      <details class="priv-node priv-root" data-tree-node data-tree-kind="root" data-label="תפריט ראשי" data-code="" open>
+        <summary class="priv-row">
+          ${privilegeMark(tree.mark)}
+          <span class="priv-name"><strong>תפריט ראשי</strong></span>
+        </summary>
+        <div class="priv-children">${tree.modules.map((module) => moduleBranch(csrf, path, module)).join('')}</div>
+      </details>
+    </div>`;
+}
+
+function moduleBranch(csrf: string, path: string, module: ScreenModule): string {
+  return `<details class="priv-node priv-module" data-tree-node data-tree-kind="module" data-label="${esc(module.label)}" data-code="${esc(module.id)}">
+      <summary class="priv-row">
+        ${privilegeMark(module.mark)}
+        <span class="priv-name"><strong>${esc(module.label)}</strong></span>
+      </summary>
+      <div class="priv-children">${module.screens.map((screen) => screenNode(csrf, path, screen)).join('')}</div>
+    </details>`;
 }
 
 function screenSection(csrf: string, path: string, user: UserRecord, access: PersonAccess): string {
   const manualNote = access.manualPermissions
-    ? 'כל מסך מתחיל סגור. לחצו על השם כדי לראות את התת-מסכים ואת העמודות. סימון מסך לא פותח את התת-מסכים.'
-    : 'אפשר לסמן רק מסך שכבר פתוח לאדם הזה בפריוריטי. מסך נעול נשאר סגור גם אם מנסים לאפשר אותו.';
+    ? 'כל מסך מתחיל סגור. פתיחת מסך לא פותחת את התת-מסכים. הסימון ליד כל שורה הוא הגישה בפועל.'
+    : 'אפשר לפתוח רק מסך שכבר פתוח לאדם הזה בפריוריטי. פריוריטי הוא תקרה: מסך נעול שם נשאר סגור גם אם מנסים לאפשר אותו כאן.';
   if (!user.ceilingEnforced) {
     return `<section class="card"><h2>מסכים</h2>
       <p class="empty">קודם מעדכנים את האנשים מפריוריטי. בלי זה אי אפשר לדעת אילו מסכים פתוחים לו שם, ולכן לא פותחים כאן כלום אוטומטית.</p>
-      ${access.screens.length ? `${screenFinder()}${screenForms(csrf, path, access.screens)}` : ''}
+      ${access.screens.length ? privilegeTree(csrf, path, access.screens, access) : ''}
     </section>`;
   }
   if (access.screens.length === 0) {
@@ -659,50 +734,109 @@ function screenSection(csrf: string, path: string, user: UserRecord, access: Per
       <p class="empty">אין מסכים שאפשר לפתוח. או שפריוריטי לא שיתף את ההרשאות, או שלאדם הזה אין שם גישה למסכים.</p>
     </section>`;
   }
-  const nestedColumns = access.screens.some((screen) => (screen.columns?.length ?? 0) > 0);
+  const nestedColumns = access.screens.some(
+    (screen) =>
+      (screen.columns?.length ?? 0) > 0 ||
+      (screen.children ?? []).some((child) => (child.columns?.length ?? 0) > 0),
+  );
+  const leftover = nestedColumns
+    ? access.fields.filter(
+        (field) =>
+          !access.screens.some(
+            (screen) =>
+              screen.columns?.some(
+                (column) => column.form === field.form && column.field === field.field,
+              ) ||
+              (screen.children ?? []).some((child) =>
+                child.columns?.some(
+                  (column) => column.form === field.form && column.field === field.field,
+                ),
+              ),
+          ),
+      )
+    : access.fields;
   return `<section class="card"><h2>מסכים</h2>
     <p class="muted">${manualNote}</p>
-    ${screenFinder()}
-    ${screenForms(csrf, path, access.screens)}
-    ${!nestedColumns && access.fields.length ? fieldForms(csrf, path, access.fields) : ''}
+    ${privilegeTree(csrf, path, access.screens, access)}
+    ${leftover.length ? fieldForms(csrf, path, leftover) : ''}
   </section>`;
 }
 
-function screenAttrs(screen: ScreenToggle): string {
-  return ` data-screen="" data-code="${esc(screen.form)}" data-label="${esc(screen.label)}"`;
-}
-
-function screenForms(csrf: string, path: string, screens: ScreenToggle[]): string {
-  return screens
-    .map((screen) => {
-      const locked = screen.locked ? ' disabled' : '';
-      const toggle = `<form method="post" action="${esc(path)}/screens" class="choice" data-toggle="screen">${csrfField(csrf)}
+function screenNode(csrf: string, path: string, screen: ScreenToggle | TreeScreen): string {
+  const own = screen.ownMark ?? screen.mark ?? (screen.allowed && !screen.locked ? 'R' : 'X');
+  const mark = screen.mark ?? own;
+  const locked = screen.locked ? ' disabled' : '';
+  const lockNote = lockCaption(screen);
+  const ceilingNote = ceilingCaption(screen);
+  const enabled = screen.allowed && !screen.locked ? '1' : '0';
+  const toggle = `<form method="post" action="${esc(path)}/screens" class="priv-toggle" data-toggle="screen">${csrfField(csrf)}
         <input type="hidden" name="form" value="${esc(screen.form)}">
         <input type="hidden" name="allowed" value="${screen.allowed ? '0' : '1'}">
-        <span><strong>${esc(screen.label)}</strong><small>${esc(screen.note)}</small></span>
         <button class="toggle ${screen.allowed ? 'on' : 'off'}" type="submit" data-state="${
           screen.allowed ? 'open' : 'closed'
         }" aria-pressed="${screen.allowed ? 'true' : 'false'}"${locked}>${
           screen.allowed ? 'פתוח' : 'סגור'
         }</button>
       </form>`;
-      const children = screen.children?.length
-        ? `<div class="stack">${screenForms(csrf, path, screen.children)}</div>`
-        : '';
-      const columns = screen.columns?.length
-        ? fieldForms(
-            csrf,
-            path,
-            screen.columns,
-            'לחצו כדי להסתיר. עמודה מוסתרת לא תופיע אצל העובד, גם אם המסך פתוח.',
-          )
-        : '';
-      const attrs = screenAttrs(screen);
-      if (!children && !columns) return `<div class="stack"${attrs}>${toggle}</div>`;
-      const summary = children && columns ? 'תת-מסכים ועמודות' : children ? 'תת-מסכים' : 'עמודות';
-      return `<div class="stack screen"${attrs}>${toggle}<details><summary>${summary}</summary>${children}${columns}</details></div>`;
-    })
-    .join('');
+  const children = screen.children?.length
+    ? `<div class="priv-children">${screen.children.map((child) => screenNode(csrf, path, child)).join('')}</div>`
+    : '';
+  const columns = screen.columns?.length
+    ? `<details class="priv-columns"><summary>עמודות</summary>${fieldForms(
+        csrf,
+        path,
+        screen.columns,
+        'לחצו כדי להסתיר. עמודה מוסתרת לא תופיע אצל העובד, גם אם המסך פתוח.',
+      )}</details>`
+    : '';
+  const body = `${children}${columns}`;
+  const attrs = ` data-tree-node data-tree-kind="screen" data-screen="" data-code="${esc(screen.form)}" data-label="${esc(screen.label)}" data-own-mark="${esc(own)}" data-mark="${esc(mark)}" data-enabled="${enabled}" data-locked="${screen.locked ? '1' : '0'}" data-ceiling="${esc(screen.ceilingAccess ?? '')}"`;
+  const identity = `<span class="priv-row-main">
+        ${privilegeMark(mark)}
+        <span class="priv-name"><strong>${esc(screen.label)}</strong>
+          <small>${esc(screen.note)}</small>
+          ${ceilingNote}${lockNote}
+        </span>
+      </span>`;
+  if (!body) {
+    return `<div class="priv-node priv-leaf"${attrs}><div class="priv-row">${identity}${toggle}</div></div>`;
+  }
+  return `<div class="priv-head"${attrs}>
+      <details class="priv-node priv-screen">
+        <summary class="priv-row">${identity}</summary>
+        ${body}
+      </details>
+      ${toggle}
+    </div>`;
+}
+
+function ceilingCaption(screen: ScreenToggle | TreeScreen): string {
+  if (screen.ceilingAccess === 'write') {
+    return '<small class="priv-ceiling">תקרת פריוריטי: אפשר גם לשנות</small>';
+  }
+  if (screen.ceilingAccess === 'read') {
+    return '<small class="priv-ceiling">תקרת פריוריטי: קריאה בלבד</small>';
+  }
+  return '';
+}
+
+function lockCaption(screen: ScreenToggle | TreeScreen): string {
+  if (screen.lockKind === 'priority') {
+    return '<small class="priv-lock">נעול לפי פריוריטי: אין גישה</small>';
+  }
+  if (screen.lockKind === 'unimported') {
+    return '<small class="priv-lock">נעול לפי פריוריטי: התקרה לא יובאה</small>';
+  }
+  if (screen.lockKind === 'unlinked') {
+    return '<small class="priv-lock">נעול: האדם לא מקושר לפריוריטי</small>';
+  }
+  if (screen.locked) {
+    return '<small class="priv-lock">נעול לפי פריוריטי</small>';
+  }
+  if (!screen.allowed) {
+    return '<small class="priv-manual">כבוי ידנית כאן</small>';
+  }
+  return '';
 }
 
 function fieldForms(csrf: string, path: string, fields: FieldToggle[], hint?: string): string {

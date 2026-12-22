@@ -2503,8 +2503,11 @@ describe('manual permissions', () => {
     const customers = personHtml.slice(personHtml.indexOf('לקוחות (CUSTOMERS)'));
     expect(customers.startsWith('לקוחות (CUSTOMERS)')).toBe(true);
     const group = customers.slice(0, customers.indexOf('פריטים (LOGPART)'));
-    expect(group).toContain('<details><summary>תת-מסכים ועמודות</summary>');
-    expect(group).not.toContain('<details open');
+    expect(personHtml).toContain('תפריט ראשי');
+    expect(personHtml).toContain('data-label="קשרי לקוחות"');
+    expect(group).toContain('data-code="CUSTPERSONNEL_SUBFORM"');
+    expect(group).toContain('<summary>עמודות</summary>');
+    expect(group).not.toContain('<details class="priv-node priv-screen" open');
     expect(group).toContain('אנשי קשר');
     expect(group).toContain('יתרת לקוח');
     expect(group).toContain('מסגרת אשראי');

@@ -636,4 +636,99 @@ describe('admin client behavior', () => {
     expect(contacts.hidden).toBe(false);
     expect(documents.hidden).toBe(false);
   });
+
+  it('expands matching privilege-tree branches and can filter to enabled screens', () => {
+    const search = h('input', { id: 'screen-search', type: 'search', 'data-screen-search': '' });
+    const expand = h('button', { type: 'button', 'data-tree-expand': 'all' }, ['פתיחת הכול']);
+    const collapse = h('button', { type: 'button', 'data-tree-expand': 'none' }, ['סגירת הכול']);
+    const all = h(
+      'button',
+      { type: 'button', class: 'pill on', 'data-screen-filter': 'all', 'aria-pressed': 'true' },
+      ['הכול'],
+    );
+    const enabled = h(
+      'button',
+      { type: 'button', class: 'pill', 'data-screen-filter': 'enabled', 'aria-pressed': 'false' },
+      ['פתוחים בלבד'],
+    );
+    const contacts = h(
+      'div',
+      {
+        class: 'priv-node priv-leaf',
+        'data-tree-node': '',
+        'data-tree-kind': 'screen',
+        'data-screen': '',
+        'data-code': 'CUSTPERSONNEL_SUBFORM',
+        'data-label': 'אנשי קשר (CUSTPERSONNEL_SUBFORM)',
+        'data-enabled': '0',
+        'data-own-mark': 'X',
+      },
+      [h('span', {}, ['אנשי קשר'])],
+    );
+    const customers = h(
+      'details',
+      {
+        class: 'priv-node priv-screen',
+        'data-tree-node': '',
+        'data-tree-kind': 'screen',
+        'data-screen': '',
+        'data-code': 'CUSTOMERS',
+        'data-label': 'לקוחות (CUSTOMERS)',
+        'data-enabled': '1',
+        'data-own-mark': 'R',
+      },
+      [h('summary', {}, ['לקוחות']), contacts],
+    );
+    const module = h(
+      'details',
+      {
+        class: 'priv-node priv-module',
+        'data-tree-node': '',
+        'data-tree-kind': 'module',
+        'data-label': 'קשרי לקוחות',
+        'data-code': 'crm',
+      },
+      [h('summary', {}, ['קשרי לקוחות']), customers],
+    );
+    const root = h(
+      'details',
+      {
+        class: 'priv-node priv-root',
+        'data-tree-node': '',
+        'data-tree-kind': 'root',
+        'data-label': 'תפריט ראשי',
+        'data-code': '',
+      },
+      [h('summary', {}, ['תפריט ראשי']), module],
+    );
+    root.open = true;
+    const tree = h('div', { 'data-priv-tree': '', 'data-read-only': '1', 'data-can-write': '0' }, [
+      root,
+    ]);
+    const count = h('p', { 'data-screen-count': '' }, ['']);
+    const empty = h('p', { 'data-screen-empty': '' }, ['אין מסכים']);
+    const doc = mount([search, expand, collapse, all, enabled, count, empty, tree]);
+    install(doc, async () => ({ ok: true, status: 200, text: async () => '' }));
+
+    search.value = 'אנשי קשר';
+    search.dispatch('input');
+    expect(contacts.hidden).toBe(false);
+    expect(customers.hidden).toBe(false);
+    expect(module.hidden).toBe(false);
+    expect(module.open).toBe(true);
+    expect(customers.open).toBe(true);
+
+    search.value = '';
+    search.dispatch('input');
+    enabled.dispatch('click');
+    expect(customers.hidden).toBe(false);
+    expect(contacts.hidden).toBe(true);
+
+    collapse.dispatch('click');
+    expect(root.open).toBe(true);
+    expect(module.open).toBe(false);
+    expand.dispatch('click');
+    expect(module.open).toBe(true);
+    expect(customers.open).toBe(true);
+  });
 });

@@ -588,7 +588,11 @@ describe('admin UI', () => {
     expect(html).toContain('>סגור<');
     expect(html).toContain('>גלוי<');
     expect(html).toContain('>מוסתר<');
-    expect(html).toContain('<details><summary>תת-מסכים ועמודות</summary>');
+    expect(html).toContain('תפריט ראשי');
+    expect(html).toContain('data-priv-tree');
+    expect(html).toContain('data-label="קשרי לקוחות"');
+    expect(html).toContain('priv-mark');
+    expect(html).toContain('<summary>עמודות</summary>');
     const customers = screenForm(html, 'CUSTOMERS');
     expect(customers).toContain('class="toggle on"');
     expect(customers).toContain('name="allowed" value="0"');
@@ -830,7 +834,9 @@ describe('admin UI', () => {
     const roleAgain = await app.request(`${origin}/roles/${role.id}`, {
       headers: { cookie: session },
     });
-    expect(screenForm(await roleAgain.text(), 'DOCUMENTS_D')).toContain('class="toggle on"');
+    const roleAgainHtml = await roleAgain.text();
+    expect(screenForm(roleAgainHtml, 'DOCUMENTS_D')).toContain('class="toggle on"');
+    expect(roleAgainHtml).toContain('תפריט ראשי');
     expect(
       store
         .permissionsFor('role', role.id)
@@ -844,6 +850,125 @@ describe('admin UI', () => {
     expect(script).not.toMatch(
       /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\s*\(/,
     );
+  });
+
+  it('renders the privilege tree with ceiling locks, read-only marks, and mixed branches', async () => {
+    const { store, app } = boot();
+    open.push(store);
+    const imported = store.importPriorityUser({
+      login: 'liron',
+      priorityUserId: '7',
+      displayName: 'לירון גיל',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [
+        { form: 'CUSTOMERS', access: 'write' },
+        { form: 'CUSTPERSONNEL_SUBFORM', access: 'read' },
+        { form: 'LOGPART', access: 'read' },
+      ],
+      fields: [],
+    });
+    if (imported.status !== 'saved') throw new Error('expected the person to link');
+    store.replaceApiForms(['CUSTOMERS', 'LOGPART']);
+    store.grant({
+      subjectType: 'user',
+      subjectId: imported.id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'write',
+    });
+    store.setScreen(imported.id, 'CUSTOMERS', true);
+    const session = await signIn(app);
+    const page = await app.request(`${origin}/users/${imported.id}`, {
+      headers: { cookie: session },
+    });
+    const html = await page.text();
+    expect(page.status).toBe(200);
+    assertHebrew(html);
+    expect(html).toContain('תפריט ראשי');
+    expect(html).toContain('data-label="קשרי לקוחות"');
+    expect(html).toContain('data-label="ניהול מלאי"');
+    expect(html).toContain('פתיחת הכול');
+    expect(html).toContain('סגירת הכול');
+    expect(html).toContain('פתוחים בלבד');
+    expect(html).toContain('data-screen-search');
+    expect(html).toContain('>W</span>');
+    expect(html).toContain('>R</span>');
+    expect(html).toContain('>X</span>');
+    expect(html).toContain('>!</span>');
+    const customers = html.match(/data-code="CUSTOMERS"[\s\S]*?<\/(?:details|div)>/)?.[0] ?? html;
+    expect(html).toContain('data-code="CUSTOMERS"');
+    expect(html).toContain('data-own-mark="R"');
+    expect(html).toContain('תקרת פריוריטי: אפשר גם לשנות');
+    expect(html).toContain('נעול לפי פריוריטי: אין גישה');
+    expect(screenForm(html, 'ORDERS')).toContain('disabled');
+    expect(screenForm(html, 'CUSTOMERS')).not.toContain('disabled');
+    expect(screenForm(html, 'CUSTOMERS')).toContain('>פתוח<');
+    expect(customers.length).toBeGreaterThan(0);
+
+    const blocked = await app.request(`${origin}/users/${imported.id}/screens`, {
+      method: 'POST',
+      headers: {
+        origin,
+        cookie: session,
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        csrf: hidden(html, 'csrf'),
+        form: 'ORDERS',
+        allowed: '1',
+      }),
+    });
+    expect(blocked.status).toBe(400);
+    expect(await blocked.text()).toContain('סגור לאדם הזה בפריוריטי');
+    expect(
+      store
+        .permissionsFor('user', imported.id)
+        .some(
+          (grant) =>
+            grant.scope === 'entity' && grant.value === 'ORDERS' && grant.effect === 'allow',
+        ),
+    ).toBe(false);
+  });
+
+  it('shows W on an open writable screen when the server is not read-only', async () => {
+    const store = new AuthzStore(':memory:');
+    store.upsertAdmin('root', passwordHash);
+    const app = createAdminApp(store, { secureCookie: false, readOnly: false });
+    open.push(store);
+    const imported = store.importPriorityUser({
+      login: 'liron',
+      priorityUserId: '8',
+      displayName: 'לירון גיל',
+      inactive: false,
+      syncStatus: 'ok',
+      syncDetail: '',
+      formsKnown: true,
+      fieldsKnown: true,
+      forms: [{ form: 'CUSTOMERS', access: 'write' }],
+      fields: [],
+    });
+    if (imported.status !== 'saved') throw new Error('expected the person to link');
+    store.replaceApiForms(['CUSTOMERS']);
+    store.grant({
+      subjectType: 'user',
+      subjectId: imported.id,
+      effect: 'allow',
+      scope: 'access',
+      value: 'write',
+    });
+    store.setScreen(imported.id, 'CUSTOMERS', true);
+    const session = await signIn(app);
+    const html = await (
+      await app.request(`${origin}/users/${imported.id}`, { headers: { cookie: session } })
+    ).text();
+    expect(html).toContain('data-code="CUSTOMERS"');
+    expect(html).toContain('data-own-mark="W"');
+    expect(html).toContain('data-read-only="0"');
+    expect(html).toContain('פתוח לקריאה ולשינוי');
   });
 });
 

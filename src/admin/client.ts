@@ -80,10 +80,13 @@ export const clientScript = `(function () {
   }
 
   var screenSearch = document.querySelector('[data-screen-search]');
-  if (screenSearch) {
-    var applyScreens = function () {
-      var query = String(screenSearch.value || '').trim().toLowerCase();
-      var rows = document.querySelectorAll('[data-screen]');
+  var screenFilter = 'all';
+  var screenTree = document.querySelector('[data-priv-tree]');
+  var applyScreens = function () {};
+  if (screenSearch || screenTree) {
+    applyScreens = function () {
+      var query = screenSearch ? String(screenSearch.value || '').trim().toLowerCase() : '';
+      var rows = collectScreenRows(document);
       for (var i = 0; i < rows.length; i++) {
         var row = rows[i];
         var hay =
@@ -91,20 +94,22 @@ export const clientScript = `(function () {
         var hit = query.length === 0 || hay.toLowerCase().indexOf(query) !== -1;
         row.setAttribute('data-hit', hit ? '1' : '0');
       }
+      var shown = 0;
+      var screens = 0;
       for (var j = 0; j < rows.length; j++) {
         var item = rows[j];
         var selfHit = item.getAttribute('data-hit') === '1';
-        var nested = item.querySelectorAll('[data-screen]');
+        var nested = collectScreenRows(item);
         var childHit = false;
         for (var k = 0; k < nested.length; k++) {
-          if (nested[k].getAttribute('data-hit') === '1') childHit = true;
+          if (nested[k] !== item && nested[k].getAttribute('data-hit') === '1') childHit = true;
         }
         var parentHit = false;
         var node = item.parentNode;
         while (node) {
           if (
             node.getAttribute &&
-            node.getAttribute('data-screen') != null &&
+            (node.getAttribute('data-tree-node') != null || node.getAttribute('data-screen') != null) &&
             node.getAttribute('data-hit') === '1'
           ) {
             parentHit = true;
@@ -112,14 +117,66 @@ export const clientScript = `(function () {
           }
           node = node.parentNode;
         }
-        item.hidden = query.length > 0 && !selfHit && !childHit && !parentHit;
-        if (query.length > 0 && childHit) {
+        var enabledOk = true;
+        if (screenFilter === 'enabled') {
+          if (item.getAttribute('data-tree-kind') === 'screen') {
+            enabledOk = item.getAttribute('data-enabled') === '1';
+          } else {
+            var leaves = item.querySelectorAll('[data-tree-kind="screen"]');
+            enabledOk = false;
+            for (var e = 0; e < leaves.length; e++) {
+              if (leaves[e].getAttribute('data-enabled') === '1') enabledOk = true;
+            }
+            if (item.getAttribute('data-tree-kind') === 'screen') {
+              enabledOk = item.getAttribute('data-enabled') === '1';
+            }
+          }
+        }
+        var queryOk = query.length === 0 || selfHit || childHit || parentHit;
+        item.hidden = !(queryOk && enabledOk);
+        if (item.getAttribute('data-tree-kind') === 'screen' || item.getAttribute('data-screen') != null) {
+          screens += 1;
+          if (!item.hidden) shown += 1;
+        }
+        if ((query.length > 0 && (childHit || selfHit)) || screenFilter === 'enabled') {
+          if (item.tagName === 'DETAILS' && !item.hidden && (childHit || screenFilter === 'enabled')) {
+            item.open = true;
+          }
           var details = item.querySelector('details');
-          if (details) details.open = true;
+          if (details && childHit) details.open = true;
         }
       }
+      var count = document.querySelector('[data-screen-count]');
+      if (count) count.textContent = 'מציג ' + shown + ' מתוך ' + screens;
+      var empty = document.querySelector('[data-screen-empty]');
+      if (empty) empty.hidden = shown !== 0 || screens === 0;
     };
-    screenSearch.addEventListener('input', applyScreens);
+    if (screenSearch) screenSearch.addEventListener('input', applyScreens);
+    var filterPills = document.querySelectorAll('[data-screen-filter]');
+    filterPills.forEach(function (pill) {
+      pill.addEventListener('click', function () {
+        screenFilter = pill.getAttribute('data-screen-filter') || 'all';
+        filterPills.forEach(function (other) {
+          var on = other === pill;
+          other.classList.toggle('on', on);
+          other.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        applyScreens();
+      });
+    });
+    document.querySelectorAll('[data-tree-expand]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var open = button.getAttribute('data-tree-expand') === 'all';
+        var tree = document.querySelector('[data-priv-tree]');
+        var nodes = tree ? tree.querySelectorAll('details') : [];
+        for (var i = 0; i < nodes.length; i++) nodes[i].open = open;
+        if (!open && tree) {
+          var roots = tree.querySelectorAll('details');
+          if (roots[0]) roots[0].open = true;
+        }
+      });
+    });
+    applyScreens();
   }
 
   document.addEventListener('submit', function (event) {
@@ -188,11 +245,87 @@ export const clientScript = `(function () {
       var open = params.get('allowed') === '1';
       paintToggle(button, open ? 'on' : 'off', open ? 'פתוח' : 'סגור');
       setNamed(form, 'allowed', open ? '0' : '1');
+      refreshScreenMarks(form, open);
+      applyScreens();
       return;
     }
     var hidden = params.get('hidden') === '1';
     paintToggle(button, hidden ? 'hidden' : 'shown', hidden ? 'מוסתר' : 'גלוי');
     setNamed(form, 'hidden', hidden ? '0' : '1');
+  }
+
+  function refreshScreenMarks(form, open) {
+    var screen = form;
+    while (screen && !(screen.getAttribute && screen.getAttribute('data-tree-kind') === 'screen')) {
+      screen = screen.parentNode;
+    }
+    if (!screen) return;
+    var locked = screen.getAttribute('data-locked') === '1';
+    screen.setAttribute('data-enabled', open && !locked ? '1' : '0');
+    var own = leafMark(screen, open && !locked);
+    screen.setAttribute('data-own-mark', own);
+    paintBranch(screen);
+    var node = screen.parentNode;
+    while (node) {
+      if (node.getAttribute && node.getAttribute('data-tree-node') != null) paintBranch(node);
+      node = node.parentNode;
+    }
+  }
+
+  function leafMark(screen, open) {
+    if (!open || screen.getAttribute('data-locked') === '1') return 'X';
+    var tree = document.querySelector('[data-priv-tree]');
+    if (tree && tree.getAttribute('data-read-only') === '1') return 'R';
+    if (screen.getAttribute('data-ceiling') === 'read') return 'R';
+    if (tree && tree.getAttribute('data-can-write') !== '1') return 'R';
+    return 'W';
+  }
+
+  function descendantMarks(node) {
+    var marks = [];
+    if (node.getAttribute && node.getAttribute('data-tree-kind') === 'screen') {
+      marks.push(node.getAttribute('data-own-mark') || 'X');
+    }
+    var kids = node.querySelectorAll('[data-tree-kind="screen"]');
+    for (var i = 0; i < kids.length; i++) {
+      if (kids[i] === node) continue;
+      marks.push(kids[i].getAttribute('data-own-mark') || 'X');
+    }
+    return marks;
+  }
+
+  function rollup(marks) {
+    if (!marks.length) return 'X';
+    var first = marks[0];
+    for (var i = 1; i < marks.length; i++) if (marks[i] !== first) return '!';
+    return first;
+  }
+
+  function paintBranch(node) {
+    var mark = node.getAttribute('data-tree-kind') === 'screen' && !node.querySelector('[data-tree-kind="screen"]')
+      ? node.getAttribute('data-own-mark') || 'X'
+      : rollup(descendantMarks(node));
+    node.setAttribute('data-mark', mark);
+    var badge = node.querySelector('.priv-mark');
+    if (!badge) return;
+    badge.textContent = mark;
+    badge.setAttribute('data-mark', mark);
+    badge.classList.remove('w');
+    badge.classList.remove('r');
+    badge.classList.remove('x');
+    badge.classList.remove('mixed');
+    badge.classList.add(mark === 'W' ? 'w' : mark === 'R' ? 'r' : mark === '!' ? 'mixed' : 'x');
+  }
+
+  function collectScreenRows(root) {
+    var rows = [];
+    var treeNodes = root.querySelectorAll('[data-tree-node]');
+    var screens = root.querySelectorAll('[data-screen]');
+    for (var i = 0; i < treeNodes.length; i++) rows.push(treeNodes[i]);
+    for (var j = 0; j < screens.length; j++) {
+      if (rows.indexOf(screens[j]) === -1) rows.push(screens[j]);
+    }
+    return rows;
   }
 
   function paintToggle(button, state, label) {
