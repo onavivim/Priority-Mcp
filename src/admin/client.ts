@@ -120,15 +120,12 @@ export const clientScript = `(function () {
         var enabledOk = true;
         if (screenFilter === 'enabled') {
           if (item.getAttribute('data-tree-kind') === 'screen') {
-            enabledOk = item.getAttribute('data-enabled') === '1';
+            enabledOk = privilegeOpen(item);
           } else {
             var leaves = item.querySelectorAll('[data-tree-kind="screen"]');
             enabledOk = false;
             for (var e = 0; e < leaves.length; e++) {
-              if (leaves[e].getAttribute('data-enabled') === '1') enabledOk = true;
-            }
-            if (item.getAttribute('data-tree-kind') === 'screen') {
-              enabledOk = item.getAttribute('data-enabled') === '1';
+              if (privilegeOpen(leaves[e])) enabledOk = true;
             }
           }
         }
@@ -270,6 +267,11 @@ export const clientScript = `(function () {
       if (node.getAttribute && node.getAttribute('data-tree-node') != null) paintBranch(node);
       node = node.parentNode;
     }
+  }
+
+  function privilegeOpen(node) {
+    var mark = node.getAttribute('data-mark') || node.getAttribute('data-own-mark') || 'X';
+    return mark === 'W' || mark === 'R' || mark === '!';
   }
 
   function leafMark(screen, open) {

@@ -522,6 +522,9 @@ describe('admin tree after EXECUSERPRIV sync', () => {
     expect(ownMark(html, 'ORDERS')).toBe('R');
     expect(ownMark(html, 'LOGPART')).toBe('R');
     expect(ownMark(html, 'PORDERS')).toBe('X');
+    expect(html).toMatch(/data-code="CUSTOMERS"[^>]*data-enabled="0"/);
+    expect(html).toMatch(/data-code="ORDERS"[^>]*data-enabled="0"/);
+    expect(html).toMatch(/data-code="PORDERS"[^>]*data-enabled="0"/);
     expect(html).toContain('>!</span>');
     expect(html).toContain('data-code="CUSTOMERS"');
     expect(html).toMatch(/data-code="CUSTOMERS"[\s\S]*?>סגור</);
