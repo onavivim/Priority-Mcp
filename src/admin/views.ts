@@ -645,9 +645,9 @@ function applyTemplateForm(
 
 function privilegeLegend(): string {
   return `<ul class="priv-legend" aria-label="מקרא סימוני גישה">
-      <li><span class="priv-mark w" aria-hidden="true">W</span> פתוח לקריאה ולשינוי</li>
-      <li><span class="priv-mark r" aria-hidden="true">R</span> פתוח לקריאה בלבד</li>
-      <li><span class="priv-mark x" aria-hidden="true">X</span> סגור או חסום</li>
+      <li><span class="priv-mark w" aria-hidden="true">W</span> פתוח בפריוריטי לקריאה ולשינוי</li>
+      <li><span class="priv-mark r" aria-hidden="true">R</span> פתוח בפריוריטי לקריאה בלבד</li>
+      <li><span class="priv-mark x" aria-hidden="true">X</span> סגור בפריוריטי או חסום</li>
       <li><span class="priv-mark mixed" aria-hidden="true">!</span> חלקי: ערבוב של פתוח וסגור, או של קריאה ושינוי</li>
     </ul>`;
 }
@@ -763,7 +763,18 @@ function screenSection(csrf: string, path: string, user: UserRecord, access: Per
 }
 
 function screenNode(csrf: string, path: string, screen: ScreenToggle | TreeScreen): string {
-  const own = screen.ownMark ?? screen.mark ?? (screen.allowed && !screen.locked ? 'R' : 'X');
+  const own =
+    screen.ownMark ??
+    screen.mark ??
+    (screen.locked
+      ? 'X'
+      : screen.ceilingAccess === 'write'
+        ? 'W'
+        : screen.ceilingAccess === 'read'
+          ? 'R'
+          : screen.allowed
+            ? 'R'
+            : 'X');
   const mark = screen.mark ?? own;
   const locked = screen.locked ? ' disabled' : '';
   const lockNote = lockCaption(screen);

@@ -2,7 +2,7 @@
 
 The admin UI syncs people from the on-prem Priority company using the **one** API user already configured on the server (`PRIORITY_PAT`, sent as Basic `<token>:PAT`, or `PRIORITY_USERNAME` / `PRIORITY_PASSWORD`). Nobody types a Priority password into this server, and end users never log in to Priority. Each of them gets a `pmcp_` token instead.
 
-When `EXECUSERPRIV` is open, the sync reads that per-user privilege list first. Otherwise it probes a fixed list of OData forms. A form that is missing, empty of recognised columns, or not in the service document is recorded as **not imported**. It is never treated as "this person may do everything".
+When `EXECUSERPRIV` is open, the sync reads that per-user privilege list first, including when the service document omitted that form. Otherwise it probes a fixed list of OData forms. A form that is missing, empty of recognised columns, or not in the service document is recorded as **not imported**. It is never treated as "this person may do everything".
 
 ## What can be imported
 
@@ -13,7 +13,7 @@ When `EXECUSERPRIV` is open, the sync reads that per-user privilege list first. 
 | Screens a person may open | `EXECUSERPRIV` when that form is listed (or the service document could not be read), otherwise direct rows or a join of user→privilege and privilege→screen. | `EXECUSERPRIV` rows are kept only when `TYPE` is `F`. `PRIV` `W` is write. `R`, `Q`, and `V` are read. `X`, `N`, `D`, empty, and unknown codes grant nothing. The query is batched by the MCP catalog form names so an unfiltered read cannot hit the row cap. A successful `EXECUSERPRIV` read is imported even when every row for a person is `X`. Fallback forms: `EXEC` / `QUERY` / `READ` = `Y` is read. `INSERT` / `UPDATE` / `DELETE` / `WRITE` = `Y` is write (which includes read). A screen is stored only when a recognised flag is explicitly yes: `EXEC`, `QUERY`, or `READ` for read, and `INSERT`, `UPDATE`, `DELETE`, or `WRITE` for write. A row that only names the screen, or that uses some other column such as `PERMISSION: NONE` or `LEVEL: 0`, does not grant access. If no fallback row has an explicit yes, screen privileges stay not imported and every screen stays closed. |
 | Columns Priority hides or locks | Direct rows, or an expand of a column subform. | A row names `COLUMNNAME` / `FIELDNAME` / `CNAME` / `COLNAME` and `HIDDEN` or `READONLY` is `Y`. |
 
-Preferred screen form: `EXECUSERPRIV`, requested as `TYPE eq 'F'` plus a short `ENAME` batch. `400`, `404`, and `501` fall back to the older probes.
+Preferred screen form: `EXECUSERPRIV`, requested as `TYPE eq 'F'` plus a short `ENAME` batch. If that combined filter returns `400`, the sync retries one form at a time and then `TYPE eq 'F'`. `404` and `501`, or a retry that still fails, fall back to the older probes. A later batch that still cannot be read discards the ceiling.
 
 Direct screen forms, tried in order: `USERFORMPRIV`, `FORMPRIV`, `FORMEXEC`, `PRIVEXEC`, `EXECFORMS`, `USEREXEC`.
 
