@@ -37,6 +37,8 @@ export interface UserRecord {
   fieldsKnown: boolean;
   /** The latest column read failed, and the previous hide list is still in force. */
   fieldsStale: boolean;
+  /** Priority system-user ACTIVE was `Y` on the latest successful user sync. */
+  priorityActive: boolean;
 }
 
 export interface TokenRecord {
@@ -651,6 +653,7 @@ export class AuthzStore {
     addUser('fields_known', 'fields_known INTEGER NOT NULL DEFAULT 0');
     addUser('fields_stale', 'fields_stale INTEGER NOT NULL DEFAULT 0');
     addUser('priority_login_key', "priority_login_key TEXT NOT NULL DEFAULT ''");
+    addUser('priority_active', 'priority_active INTEGER NOT NULL DEFAULT 1');
     const auditColumnsEarly = this.db.prepare('PRAGMA table_info(audit_log)').all() as Array<{
       name?: string;
     }>;
@@ -932,6 +935,16 @@ export class AuthzStore {
       .prepare('SELECT * FROM users ORDER BY username COLLATE NOCASE')
       .all() as Row[];
     return rows.map((row) => this.userFromRow(row));
+  }
+
+  /**
+   * People who may appear in admin selection lists. A linked Priority user is
+   * listed only while the latest sync saw system-user ACTIVE = `Y`. Local
+   * accounts that are not linked stay listed so an admin can still open them.
+   * Inactive linked rows stay in the database for history.
+   */
+  listSelectableUsers(): UserRecord[] {
+    return this.listUsers().filter((user) => !user.priorityLogin || user.priorityActive);
   }
 
   userById(id: string): UserRecord | undefined {
@@ -1697,7 +1710,8 @@ export class AuthzStore {
       .prepare(
         `UPDATE users
          SET display_name=?, priority_login=?, priority_login_key=?, priority_user_id=?, ceiling_enforced=1,
-             sync_status=?, synced_at=?, sync_detail=?, forms_known=?, fields_known=?, fields_stale=?, disabled=?
+             sync_status=?, synced_at=?, sync_detail=?, forms_known=?, fields_known=?, fields_stale=?, disabled=?,
+             priority_active=?
          WHERE id=?`,
       )
       .run(
@@ -1712,6 +1726,7 @@ export class AuthzStore {
         input.fieldsKnown || keepFields ? 1 : 0,
         keepFields ? 1 : 0,
         disable || current.disabled ? 1 : 0,
+        input.inactive ? 0 : 1,
         id,
       );
     if (disable) this.db.prepare('DELETE FROM admin_sessions WHERE user_id=?').run(id);
@@ -1775,7 +1790,9 @@ export class AuthzStore {
   listPendingLinks(): { login: string; displayName: string }[] {
     return (
       this.db
-        .prepare('SELECT login, display_name FROM priority_link_pending ORDER BY login')
+        .prepare(
+          'SELECT login, display_name FROM priority_link_pending WHERE inactive=0 ORDER BY login',
+        )
         .all() as Row[]
     ).map((row) => ({ login: String(row.login), displayName: String(row.display_name ?? '') }));
   }
@@ -1816,7 +1833,8 @@ export class AuthzStore {
       .prepare(
         `UPDATE users
          SET priority_login=?, priority_login_key=?, priority_user_id=?, ceiling_enforced=1,
-             sync_status=?, synced_at=?, sync_detail=?, forms_known=?, fields_known=?, fields_stale=?, disabled=?
+             sync_status=?, synced_at=?, sync_detail=?, forms_known=?, fields_known=?, fields_stale=?, disabled=?,
+             priority_active=?
          WHERE id=?`,
       )
       .run(
@@ -1830,6 +1848,7 @@ export class AuthzStore {
         pendingFieldsKnown || keepFields ? 1 : 0,
         keepFields ? 1 : 0,
         disable || user.disabled ? 1 : 0,
+        inactive ? 0 : 1,
         user.id,
       );
     this.replaceUserCeiling(user.id, forms, pendingFieldsKnown ? fields : [], keepFields);
@@ -2442,6 +2461,7 @@ export class AuthzStore {
       formsKnown: Number(row.forms_known ?? 0) === 1,
       fieldsKnown: Number(row.fields_known ?? 0) === 1,
       fieldsStale: Number(row.fields_stale ?? 0) === 1,
+      priorityActive: Number(row.priority_active ?? 1) === 1,
     };
   }
 

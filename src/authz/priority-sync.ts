@@ -64,18 +64,20 @@ function applyInside(store: AuthzStore, report: DirectoryReport): SyncApplyResul
         fields: fieldsKnown ? user.fields : [],
       });
       if (saved.status === 'needs-link') {
-        store.savePendingLink({
-          login: user.login,
-          priorityUserId: user.priorityId,
-          displayName: user.displayName,
-          inactive: user.inactive,
-          syncStatus: status,
-          syncDetail: detail,
-          formsKnown,
-          fieldsKnown,
-          forms: formsKnown ? user.forms : [],
-          fields: fieldsKnown ? user.fields : [],
-        });
+        if (!user.inactive) {
+          store.savePendingLink({
+            login: user.login,
+            priorityUserId: user.priorityId,
+            displayName: user.displayName,
+            inactive: user.inactive,
+            syncStatus: status,
+            syncDetail: detail,
+            formsKnown,
+            fieldsKnown,
+            forms: formsKnown ? user.forms : [],
+            fields: fieldsKnown ? user.fields : [],
+          });
+        }
         skipped.push(user.login);
         continue;
       }
@@ -105,7 +107,16 @@ function applyInside(store: AuthzStore, report: DirectoryReport): SyncApplyResul
 function hebrewDetail(report: DirectoryReport): string {
   const parts: string[] = [];
   if (report.coverage.users === 'imported') {
-    parts.push(`נקראו ${report.users.length} אנשים מפריוריטי.`);
+    const active = report.users.filter((user) => !user.inactive).length;
+    parts.push(`נקראו ${report.users.length} אנשים מפריוריטי, מהם ${active} פעילים.`);
+  } else if (
+    report.coverage.notes.some(
+      (note) => note.name === 'PRIVUSERS/ACTIVE' || note.name.endsWith('/USERPRIV_SUBFORM'),
+    )
+  ) {
+    parts.push(
+      'לא הצלחנו לקרוא מי פעיל בפריוריטי, ולכן רשימת האנשים לא עודכנה. הרשימה הקודמת נשמרה.',
+    );
   } else {
     parts.push('לא הצלחנו לקרוא את רשימת האנשים מפריוריטי.');
   }

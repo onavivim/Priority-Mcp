@@ -38,9 +38,54 @@ function source(pages: Record<string, unknown>): ODataSource {
     async get(path: string) {
       const key = path.split('?')[0] ?? path;
       const body = pages[path] ?? pages[key];
-      if (body === undefined) return { status: 404, body: null };
+      if (body === undefined) {
+        if (key === 'PRIVUSERS' && pages.USERS) {
+          const synthesized = privUsersFromUsers(pages.USERS);
+          return {
+            status: 200,
+            body: path.includes('$filter=') ? onlyActivePrivUsers(synthesized) : synthesized,
+          };
+        }
+        return { status: 404, body: null };
+      }
+      if (key === 'PRIVUSERS' && path.includes('$filter=') && body && typeof body === 'object') {
+        return { status: 200, body: onlyActivePrivUsers(body) };
+      }
       return { status: 200, body };
     },
+  };
+}
+
+function privUsersFromUsers(usersBody: unknown): {
+  value: { USERLOGIN: string; ACTIVE: string | null }[];
+} {
+  const rows =
+    usersBody &&
+    typeof usersBody === 'object' &&
+    Array.isArray((usersBody as { value?: unknown }).value)
+      ? ((usersBody as { value: Record<string, unknown>[] }).value ?? [])
+      : [];
+  return {
+    value: rows.map((row) => ({
+      USERLOGIN: String(row.USERLOGIN ?? row.LOGIN ?? ''),
+      ACTIVE: row.INACTIVE === 'Y' ? null : 'Y',
+    })),
+  };
+}
+
+function onlyActivePrivUsers(body: unknown): unknown {
+  if (!body || typeof body !== 'object' || !Array.isArray((body as { value?: unknown }).value)) {
+    return body;
+  }
+  const record = body as { value: { ACTIVE?: unknown }[] };
+  return {
+    ...record,
+    value: record.value.filter(
+      (row) =>
+        String(row.ACTIVE ?? '')
+          .trim()
+          .toUpperCase() === 'Y',
+    ),
   };
 }
 
@@ -1725,6 +1770,9 @@ describe('schema migration', () => {
             if (path.includes('$skip')) return { status: 200, body: { value: [] } };
             return { status: 200, body };
           }
+          if (key === 'PRIVUSERS') {
+            return { status: 200, body: { value: [{ USERLOGIN: 'ada', ACTIVE: 'Y' }] } };
+          }
           const page = { '': service, USERS: usersPage, FORMPRIV: forms }[key];
           if (page === undefined) return { status: 404, body: null };
           return { status: 200, body: page };
@@ -1751,6 +1799,9 @@ describe('schema migration', () => {
           async get(path: string) {
             const key = path.split('?')[0] ?? path;
             if (key === 'FORMCLMNPRIV') return { status, body: { value: [] } };
+            if (key === 'PRIVUSERS') {
+              return { status: 200, body: { value: [{ USERLOGIN: 'ada', ACTIVE: 'Y' }] } };
+            }
             const page = { '': service, USERS: usersPage, FORMPRIV: forms }[key];
             if (page === undefined) return { status: 404, body: null };
             return { status: 200, body: page };

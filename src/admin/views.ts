@@ -250,7 +250,7 @@ export function usersPage(
         data-name="${esc(user.displayName || user.username)}"
         data-user="${esc(user.username)}"
         data-login="${esc(user.priorityLogin || '')}"
-        data-active="${user.disabled ? '0' : '1'}"
+        data-active="${user.disabled || (user.priorityLogin && !user.priorityActive) ? '0' : '1'}"
         data-key="${token?.active ? '1' : '0'}">
         <td data-label="אדם"><a href="/users/${esc(user.id)}">${text(user.displayName || user.username)}</a>
           <div class="muted code">${esc(user.priorityLogin || user.username)}</div></td>

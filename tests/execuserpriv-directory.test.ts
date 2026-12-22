@@ -139,6 +139,14 @@ function execSource(options: {
         return { status: 200, body: options.listed };
       }
       if (key === 'USERS') return { status: 200, body: users };
+      if (key === 'PRIVUSERS') {
+        const rows = users.value.map((row) => ({ USERLOGIN: row.USERLOGIN, ACTIVE: 'Y' }));
+        const filtered = path.includes('$filter=');
+        return {
+          status: 200,
+          body: { value: filtered ? rows.filter((row) => row.ACTIVE === 'Y') : rows },
+        };
+      }
       if (key === EXECUSERPRIV_FORM) {
         if (options.execStatus && options.execStatus !== 200) {
           return { status: options.execStatus, body: null };
