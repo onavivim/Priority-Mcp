@@ -25,6 +25,7 @@ import {
 } from './copy.js';
 import { fetchFieldNames } from './metadata.js';
 import { prioritySourceFromEnv } from './priority-source.js';
+import { accessAllowsWrite, buildPrivilegeTree, nestScreenToggles } from './screen-tree.js';
 import { styles } from './styles.js';
 import * as views from './views.js';
 
@@ -754,30 +755,38 @@ async function showRole(
       .filter((grant) => grant.effect === 'deny' && grant.scope === 'field')
       .map((grant) => grant.value),
   );
-  const tree = SCREEN_GROUPS.map((group) => ({
-    form: group.form,
-    label: heFormChoice(group.form),
-    allowed: allowed.has(group.form),
-    locked: false,
-    note: 'סגור עד שמסמנים. תת-מסך נפרד.',
-    children: group.children.map((child) => ({
-      form: child,
-      label: heFormChoice(child),
-      allowed: allowed.has(child),
-      locked: false,
-      note: 'לא נפתח עם המסך הראשי',
-    })),
-    columns: (COLUMN_PICKS[group.form] ?? []).map((field) => ({
+  const canWrite = accessAllowsWrite(permissions);
+  const tree = buildPrivilegeTree(
+    SCREEN_GROUPS.map((group) => ({
       form: group.form,
-      field,
-      label: heFieldChoice(`${group.form}.${field}`),
-      hidden:
-        hidden.has(`${group.form}.${field}`) ||
-        hidden.has(field) ||
-        hidden.has('sensitive-cost-price'),
+      label: heFormChoice(group.form),
+      allowed: allowed.has(group.form),
       locked: false,
+      note: allowed.has(group.form) ? 'פתוח בתבנית. תת-מסך נפרד.' : 'סגור עד שמסמנים. תת-מסך נפרד.',
+      ceilingAccess: '' as const,
+      lockKind: '' as const,
+      children: group.children.map((child) => ({
+        form: child,
+        label: heFormChoice(child),
+        allowed: allowed.has(child),
+        locked: false,
+        note: allowed.has(child) ? 'פתוח בתבנית' : 'לא נפתח עם המסך הראשי',
+        ceilingAccess: '' as const,
+        lockKind: '' as const,
+      })),
+      columns: (COLUMN_PICKS[group.form] ?? []).map((field) => ({
+        form: group.form,
+        field,
+        label: heFieldChoice(`${group.form}.${field}`),
+        hidden:
+          hidden.has(`${group.form}.${field}`) ||
+          hidden.has(field) ||
+          hidden.has('sensitive-cost-price'),
+        locked: false,
+      })),
     })),
-  }));
+    { readOnly: false, canWrite },
+  ).screens;
   const people = store.listUsers().map((user) => ({
     id: user.id,
     label: user.displayName || user.username,
@@ -1000,26 +1009,46 @@ function personAccess(
   const names = manual
     ? SCREEN_GROUPS.flatMap((group) => [group.form, ...group.children])
     : [...new Set([...ceilingForms.map((form) => form.form), ...COMMON_FORMS])];
+  const canWrite = accessAllowsWrite(merged);
   const flat = names.map((form) => {
     const cap = ceilingForms.find((item) => item.form === form);
     const locked = manual
       ? !(form.endsWith('_SUBFORM') || apiForms.has(form))
       : user.ceilingEnforced && (!user.formsKnown || !cap);
+    const lockKind: views.ScreenToggle['lockKind'] = !user.ceilingEnforced
+      ? 'unlinked'
+      : locked && manual
+        ? 'priority'
+        : locked && !user.formsKnown
+          ? 'unimported'
+          : locked
+            ? 'priority'
+            : '';
+    const open = allowed.has(form) && !denied.has(form) && !denied.has('*');
+    const allowedHere = open && !locked;
     const note = !user.ceilingEnforced
       ? 'לא מקושר לפריוריטי'
-      : manual && !locked
-        ? 'סגור עד שתפתחו אותו כאן. תת-מסך נפתח בנפרד.'
-        : !user.formsKnown
-          ? 'פריוריטי לא שיתף אילו מסכים פתוחים'
-          : !cap
-            ? 'אין גישה בפריוריטי'
-            : cap.access === 'write'
-              ? 'בפריוריטי אפשר גם לשנות'
-              : 'בפריוריטי אפשר רק לראות';
-    const open = allowed.has(form) && !denied.has(form) && !denied.has('*');
-    return { form, label: heFormChoice(form), allowed: open && !locked, locked, note };
+      : locked && !user.formsKnown && !manual
+        ? 'פריוריטי לא שיתף אילו מסכים פתוחים'
+        : locked
+          ? 'אין גישה בפריוריטי'
+          : allowedHere
+            ? readOnly || cap?.access === 'read' || !canWrite
+              ? 'פתוח לקריאה בלבד'
+              : 'פתוח לקריאה ולשינוי'
+            : manual
+              ? 'סגור עד שתפתחו אותו כאן. תת-מסך נפתח בנפרד.'
+              : 'כבוי ידנית כאן. פריוריטי עדיין מתיר את המסך.';
+    return {
+      form,
+      label: heFormChoice(form),
+      allowed: allowedHere,
+      locked,
+      note,
+      ceilingAccess: cap?.access ?? ('' as const),
+      lockKind,
+    };
   });
-  const byForm = new Map(flat.map((screen) => [screen.form, screen]));
   const columnToggle = (form: string, field: string): views.FieldToggle => {
     const hiddenByGrant = merged.some(
       (grant) =>
@@ -1040,21 +1069,17 @@ function personAccess(
       locked: Boolean(cap) && !manual,
     };
   };
-  const screens: views.ScreenToggle[] = manual
-    ? SCREEN_GROUPS.flatMap((group) => {
-        const parent = byForm.get(group.form);
-        if (!parent) return [];
-        const node: views.ScreenToggle = {
-          ...parent,
-          children: group.children.flatMap((child) => {
-            const nested = byForm.get(child);
-            return nested ? [nested] : [];
-          }),
-          columns: (COLUMN_PICKS[group.form] ?? []).map((field) => columnToggle(group.form, field)),
-        };
-        return [node];
-      })
-    : flat;
+  const nested = nestScreenToggles(flat).map((screen) => {
+    const extraFields = ceilingFields
+      .filter((field) => field.form === screen.form)
+      .map((field) => field.field);
+    const columnNames = [...new Set([...(COLUMN_PICKS[screen.form] ?? []), ...extraFields])];
+    return {
+      ...screen,
+      columns: columnNames.map((field) => columnToggle(screen.form, field)),
+    };
+  });
+  const screens = buildPrivilegeTree(nested, { readOnly, canWrite }).screens;
   const columns = new Map<string, { form: string; field: string }>();
   const customerFields = manual
     ? ['PRICE', 'COST', 'CUSTBALANCE', 'MAX_CREDIT']
@@ -1101,6 +1126,7 @@ function personAccess(
           : user.syncDetail || 'ההרשאות הוגבלו לפי מה שפתוח בפריוריטי.';
   return {
     readOnly,
+    canWrite,
     screens: user.ceilingEnforced ? screens : [],
     fields: user.ceilingEnforced ? fields : [],
     others: store
