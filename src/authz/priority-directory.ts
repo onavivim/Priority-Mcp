@@ -363,13 +363,14 @@ async function readExecUserPrivileges(
   options: DirectoryReadOptions,
   bundle: PrivilegeBundle,
 ): Promise<'imported' | 'truncated' | 'fallback'> {
+  // A service document can omit EXECUSERPRIV even when the form answers.
+  // Try the read anyway; 400/404/501 still fall back to the older probes.
   if (listed && !listed.has(EXECUSERPRIV_FORM)) {
     notes.push({
       name: EXECUSERPRIV_FORM,
       status: 'missing',
-      note: 'Not in the API form list.',
+      note: 'Not in the API form list. Trying the form directly.',
     });
-    return 'fallback';
   }
   const forms = privilegeFormNames(options.forms);
   if (forms.length === 0) return 'fallback';
@@ -377,11 +378,7 @@ async function readExecUserPrivileges(
   let sawEmpty = false;
   for (let index = 0; index < forms.length; index += EXEC_BATCH_SIZE) {
     const batch = forms.slice(index, index + EXEC_BATCH_SIZE);
-    const path = execUserPrivPath(batch);
-    const page = await readForm(source, path, notes, EXECUSERPRIV_FORM, {
-      pageCap: EXEC_PAGE_CAP,
-      rowCap: EXEC_ROW_CAP,
-    });
+    const page = await readExecUserPrivBatch(source, batch, notes);
     if (!page) {
       if (index === 0) return 'fallback';
       bundle.truncated = true;
@@ -455,6 +452,63 @@ export function execUserPrivFilter(forms: readonly string[]): string {
 function execUserPrivPath(forms: readonly string[]): string {
   const encoded = encodeURIComponent(execUserPrivFilter(forms)).replaceAll("'", '%27');
   return `${EXECUSERPRIV_FORM}?$filter=${encoded}`;
+}
+
+function execUserPrivTypePath(): string {
+  const encoded = encodeURIComponent("TYPE eq 'F'").replaceAll("'", '%27');
+  return `${EXECUSERPRIV_FORM}?$filter=${encoded}`;
+}
+
+function execUserPrivFormPath(form: string): string {
+  const encoded = encodeURIComponent(`TYPE eq 'F' and ENAME eq '${form}'`).replaceAll("'", '%27');
+  return `${EXECUSERPRIV_FORM}?$filter=${encoded}`;
+}
+
+/**
+ * Read one catalog batch. A 400 on the combined `or` filter retries each form,
+ * then `TYPE eq 'F'`, so one rejected batch does not discard the ceiling.
+ */
+async function readExecUserPrivBatch(
+  source: ODataSource,
+  batch: readonly string[],
+  notes: DirectorySourceNote[],
+): Promise<{ rows: RawRow[]; complete: boolean; unreliable: boolean } | undefined> {
+  const caps = { pageCap: EXEC_PAGE_CAP, rowCap: EXEC_ROW_CAP };
+  const page = await readForm(source, execUserPrivPath(batch), notes, EXECUSERPRIV_FORM, caps);
+  if (page) return page;
+  const last = notes.at(-1);
+  if (last?.name === EXECUSERPRIV_FORM && last.note === 'HTTP 404') return undefined;
+  if (last?.name === EXECUSERPRIV_FORM && last.note === 'HTTP 501') return undefined;
+  const rows: RawRow[] = [];
+  let complete = true;
+  let unreliable = false;
+  let sawPage = false;
+  for (const form of batch) {
+    const single = await readForm(
+      source,
+      execUserPrivFormPath(form),
+      notes,
+      EXECUSERPRIV_FORM,
+      caps,
+    );
+    if (!single) {
+      complete = false;
+      break;
+    }
+    sawPage = true;
+    rows.push(...single.rows);
+    if (!single.complete) complete = false;
+    if (single.unreliable) unreliable = true;
+  }
+  if (sawPage && complete) return { rows, complete, unreliable };
+  const typed = await readForm(source, execUserPrivTypePath(), notes, EXECUSERPRIV_FORM, caps);
+  if (!typed) return undefined;
+  const allowed = new Set(batch);
+  return {
+    rows: typed.rows.filter((row) => allowed.has(formOf(row))),
+    complete: typed.complete,
+    unreliable: typed.unreliable,
+  };
 }
 
 interface FieldBundle {
@@ -556,8 +610,11 @@ function attachPrivileges(
   return users.map((user) => {
     const forms = new Map<string, 'read' | 'write'>();
     const key = priorityLoginKey(user.login);
-    const direct = privileges.direct.get(key);
-    if (direct) {
+    for (const direct of [
+      privileges.direct.get(key),
+      privileges.direct.get(userIdKey(user.priorityId)),
+    ]) {
+      if (!direct) continue;
       for (const [form, access] of direct) widen(forms, form, access);
     }
     for (const link of privileges.links) {
@@ -644,7 +701,7 @@ async function readForm(
       next = undefined;
       break;
     }
-    const followed = safeContinuation(link, path);
+    const followed = safeContinuation(link, next);
     if (!followed || pages >= caps.pageCap || rows.length >= caps.rowCap) {
       complete = false;
       next = undefined;
@@ -667,10 +724,11 @@ function applyExecUserPrivRows(
     recognized += 1;
     sawFormRow = true;
     if (parsed.access === 'none') continue;
-    const key = priorityLoginKey(parsed.login);
-    const map = bundle.direct.get(key) ?? new Map();
-    widen(map, parsed.form, parsed.access);
-    bundle.direct.set(key, map);
+    for (const key of parsed.keys) {
+      const map = bundle.direct.get(key) ?? new Map();
+      widen(map, parsed.form, parsed.access);
+      bundle.direct.set(key, map);
+    }
   }
   return { recognized: recognized > 0, sawFormRow };
 }
@@ -775,13 +833,22 @@ function execTypeIgnored(row: RawRow): boolean {
 
 function execUserPrivFromRow(
   row: RawRow,
-): { login: string; form: string; access: 'read' | 'write' | 'none' } | undefined {
+): { keys: string[]; form: string; access: 'read' | 'write' | 'none' } | undefined {
   if (execTypeIgnored(row)) return undefined;
   const login = loginOf(row);
+  const userId = textOf(row, ['USER', 'USERID']);
   const form = formOf(row);
-  if (!login || !form) return undefined;
+  if ((!login && !userId) || !form) return undefined;
   if (!hasPrivColumn(row)) return undefined;
-  return { login, form, access: execPrivAccess(row) };
+  const keys = [
+    ...(login ? [priorityLoginKey(login)] : []),
+    ...(userId ? [userIdKey(userId)] : []),
+  ];
+  return { keys, form, access: execPrivAccess(row) };
+}
+
+function userIdKey(id: string): string {
+  return `id:${id.trim()}`;
 }
 
 function hasPrivColumn(row: RawRow): boolean {
@@ -1023,20 +1090,24 @@ export function safeContinuation(link: string, currentPath: string): string | un
   const form = currentPath.split('?')[0] ?? '';
   if (!/^[A-Z][A-Z0-9_]*$/.test(form)) return undefined;
   const trimmed = link.trim();
-  if (
-    trimmed.length > 2000 ||
-    trimmed.includes('..') ||
-    trimmed.includes('\\') ||
-    trimmed.includes('@')
-  ) {
+  if (trimmed.length > 2000 || trimmed.includes('..') || trimmed.includes('\\')) {
     return undefined;
   }
   if (/[\s<>]/.test(trimmed)) return undefined;
   const marker = `${form}?`;
   const index = trimmed.lastIndexOf(marker);
   if (index < 0) return undefined;
-  const query = trimmed.slice(index + marker.length);
+  const head = trimmed.slice(0, index);
+  if (head.includes('@') || head.includes('\\')) return undefined;
+  let query = trimmed.slice(index + marker.length);
   if (!query || query.length > 1800) return undefined;
+  const currentQuery = currentPath.includes('?') ? (currentPath.split('?')[1] ?? '') : '';
+  const currentFilter = new URLSearchParams(currentQuery).get('$filter');
+  const nextFilter = new URLSearchParams(query).get('$filter');
+  if (currentFilter && !nextFilter) {
+    query = `${query}&$filter=${encodeURIComponent(currentFilter).replaceAll("'", '%27')}`;
+  }
+  if (query.length > 1800) return undefined;
   return `${form}?${query}`;
 }
 

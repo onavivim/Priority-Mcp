@@ -35,9 +35,24 @@ describe('privilege marks', () => {
     ).toBe('X');
   });
 
-  it('marks an open screen as R when the server is read-only or the ceiling is read', () => {
+  it('shows the Priority ceiling even when the local MCP toggle is still off', () => {
     expect(
-      leafMark(screen('CUSTOMERS', { allowed: true, ceilingAccess: 'write' }), {
+      leafMark(screen('CUSTOMERS', { allowed: false, ceilingAccess: 'write' }), {
+        readOnly: true,
+        canWrite: false,
+      }),
+    ).toBe('W');
+    expect(
+      leafMark(screen('ORDERS', { allowed: false, ceilingAccess: 'read' }), {
+        readOnly: false,
+        canWrite: true,
+      }),
+    ).toBe('R');
+  });
+
+  it('marks a screen with no ceiling as R when the server is read-only or write is not granted', () => {
+    expect(
+      leafMark(screen('CUSTOMERS', { allowed: true }), {
         readOnly: true,
         canWrite: true,
       }),
@@ -49,7 +64,7 @@ describe('privilege marks', () => {
       }),
     ).toBe('R');
     expect(
-      leafMark(screen('CUSTOMERS', { allowed: true, ceilingAccess: 'write' }), {
+      leafMark(screen('CUSTOMERS', { allowed: true }), {
         readOnly: false,
         canWrite: false,
       }),
@@ -116,7 +131,7 @@ describe('privilege tree grouping', () => {
     expect(tree.modules.map((module) => module.label)).toEqual(['קשרי לקוחות', 'ניהול מלאי']);
     expect(tree.modules[0]?.screens[0]?.form).toBe('CUSTOMERS');
     expect(tree.modules[0]?.screens[0]?.ownMark).toBe('W');
-    expect(tree.modules[0]?.screens[0]?.children?.[0]?.ownMark).toBe('X');
+    expect(tree.modules[0]?.screens[0]?.children?.[0]?.ownMark).toBe('R');
     expect(tree.modules[0]?.screens[0]?.mark).toBe('!');
     expect(tree.modules[0]?.mark).toBe('!');
     expect(tree.modules[1]?.mark).toBe('X');

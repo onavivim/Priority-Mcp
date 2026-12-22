@@ -112,12 +112,26 @@ function execSource(options: {
   clmnPriv?: unknown;
   pageSize?: number;
   honorTypeFilter?: boolean;
+  rejectOrFilter?: boolean;
+  nextLinkStyle?: 'relative' | 'absolute' | 'at' | 'drop-filter';
+  rejectUnsafePath?: boolean;
   requests?: string[];
 }): ODataSource {
   const rows = options.rows ?? liveRows;
   return {
     async get(path: string) {
       options.requests?.push(path);
+      if (options.rejectUnsafePath) {
+        const head = path.split('?')[0] ?? path;
+        if (
+          head.includes('://') ||
+          head.includes('@') ||
+          path.includes('..') ||
+          path.includes('\\')
+        ) {
+          throw new Error('Rejected Priority path.');
+        }
+      }
       const key = path.split('?')[0] ?? path;
       if (path === '' || key === '') {
         if (options.listed === undefined) return { status: 200, body: listedService() };
@@ -129,24 +143,34 @@ function execSource(options: {
         if (options.execStatus && options.execStatus !== 200) {
           return { status: options.execStatus, body: null };
         }
+        const filter = decodedFilter(path);
+        if (options.rejectOrFilter && filter.includes(' or ')) {
+          return { status: 400, body: null };
+        }
         const names = new Set(filterNames(path));
         const typeOnly = options.honorTypeFilter !== false;
-        let matched = rows.filter((row) => names.has(row.ENAME));
+        let matched = names.size === 0 ? rows : rows.filter((row) => names.has(row.ENAME));
         if (typeOnly) matched = matched.filter((row) => row.TYPE === 'F');
-        const skip = Number(new URLSearchParams(path.split('?')[1] ?? '').get('$skiptoken') ?? '0');
+        const skipToken = new URLSearchParams(path.split('?')[1] ?? '').get('$skiptoken') ?? '0';
+        const skip = Number.parseInt(skipToken, 10) || 0;
         const size = options.pageSize ?? matched.length;
         const page = matched.slice(skip, skip + size);
         const next = skip + size < matched.length ? skip + size : undefined;
-        const filter = decodedFilter(path);
+        const nextLink =
+          next === undefined
+            ? undefined
+            : options.nextLinkStyle === 'absolute'
+              ? `https://priority.example/odata/Priority/tabula.ini/demo/${EXECUSERPRIV_FORM}?$filter=${encodeURIComponent(filter)}&$skiptoken=${next}`
+              : options.nextLinkStyle === 'at'
+                ? `${EXECUSERPRIV_FORM}?$filter=${encodeURIComponent(filter)}&$skiptoken=${next}@page`
+                : options.nextLinkStyle === 'drop-filter'
+                  ? `${EXECUSERPRIV_FORM}?$skiptoken=${next}`
+                  : `${EXECUSERPRIV_FORM}?$filter=${encodeURIComponent(filter)}&$skiptoken=${next}`;
         return {
           status: 200,
           body: {
             value: page,
-            ...(next === undefined
-              ? {}
-              : {
-                  '@odata.nextLink': `${EXECUSERPRIV_FORM}?$filter=${encodeURIComponent(filter)}&$skiptoken=${next}`,
-                }),
+            ...(nextLink ? { '@odata.nextLink': nextLink } : {}),
           },
         };
       }
@@ -292,11 +316,87 @@ describe('EXECUSERPRIV directory import', () => {
     expect(report.coverage.formPrivileges).toBe('imported');
   });
 
+  it('still reads EXECUSERPRIV when the service document omitted that form', async () => {
+    const requests: string[] = [];
+    const report = await readPriorityDirectory(
+      execSource({
+        requests,
+        listed: {
+          value: [
+            { name: 'USERS', url: 'USERS' },
+            { name: 'CUSTOMERS', url: 'CUSTOMERS' },
+            { name: 'ORDERS', url: 'ORDERS' },
+          ],
+        },
+      }),
+    );
+    expect(requests.some((path) => path.startsWith(`${EXECUSERPRIV_FORM}?$filter=`))).toBe(true);
+    expect(report.coverage.formPrivileges).toBe('imported');
+    expect(report.users.find((user) => user.login === 'liron')?.forms).toEqual(
+      expect.arrayContaining([{ form: 'CUSTOMERS', access: 'write' }]),
+    );
+  });
+
+  it('retries a rejected batch filter and keeps the ceiling', async () => {
+    const report = await readPriorityDirectory(execSource({ rejectOrFilter: true }));
+    expect(report.coverage.formPrivileges).toBe('imported');
+    expect(report.coverage.truncated).toBe(false);
+    expect(report.users.find((user) => user.login === 'liron')?.forms).toEqual(
+      expect.arrayContaining([
+        { form: 'CUSTOMERS', access: 'write' },
+        { form: 'ORDERS', access: 'read' },
+      ]),
+    );
+  });
+
   it('follows @odata.nextLink inside a batch', async () => {
     const requests: string[] = [];
     const report = await readPriorityDirectory(execSource({ requests, pageSize: 2 }));
     expect(requests.some((path) => path.includes('$skiptoken='))).toBe(true);
     expect(report.coverage.formPrivileges).toBe('imported');
+    expect(report.users.find((user) => user.login === 'liron')?.forms).toEqual(
+      expect.arrayContaining([
+        { form: 'CUSTOMERS', access: 'write' },
+        { form: 'ORDERS', access: 'read' },
+      ]),
+    );
+  });
+
+  it('follows an absolute nextLink and a skiptoken that contains @', async () => {
+    for (const nextLinkStyle of ['absolute', 'at', 'drop-filter'] as const) {
+      const requests: string[] = [];
+      const report = await readPriorityDirectory(
+        execSource({
+          requests,
+          pageSize: 1,
+          nextLinkStyle,
+          rejectUnsafePath: true,
+        }),
+      );
+      expect(report.coverage.formPrivileges, nextLinkStyle).toBe('imported');
+      expect(report.coverage.truncated, nextLinkStyle).toBe(false);
+      expect(report.users.find((user) => user.login === 'liron')?.forms).toEqual(
+        expect.arrayContaining([
+          { form: 'CUSTOMERS', access: 'write' },
+          { form: 'ORDERS', access: 'read' },
+        ]),
+      );
+      expect(requests.some((path) => path.includes('$skiptoken='))).toBe(true);
+      expect(
+        requests.every((path) => !path.includes('://') && !path.split('?')[0]?.includes('@')),
+      ).toBe(true);
+    }
+  });
+
+  it('matches EXECUSERPRIV rows by Priority user id when the login differs', async () => {
+    const report = await readPriorityDirectory(
+      execSource({
+        rows: [
+          { ENAME: 'CUSTOMERS', TYPE: 'F', USERLOGIN: 'other-login', PRIV: 'W', USER: 7 },
+          { ENAME: 'ORDERS', TYPE: 'F', USERLOGIN: 'liron', PRIV: 'R', USER: 7 },
+        ],
+      }),
+    );
     expect(report.users.find((user) => user.login === 'liron')?.forms).toEqual(
       expect.arrayContaining([
         { form: 'CUSTOMERS', access: 'write' },
@@ -346,7 +446,89 @@ describe('EXECUSERPRIV directory import', () => {
   });
 });
 
+function ownMark(html: string, form: string): string | undefined {
+  return html.match(new RegExp(`data-code="${form}"[^>]*data-own-mark="([^"]+)"`))?.[1];
+}
+
 describe('admin tree after EXECUSERPRIV sync', () => {
+  it('shows Priority W and R after sync even when MCP screen toggles stay off', async () => {
+    const db = new AuthzStore(':memory:');
+    open.push(db);
+    db.upsertAdmin('root', passwordHash);
+    const app = createAdminApp(db, {
+      secureCookie: false,
+      readOnly: false,
+      directory: execSource({}),
+    });
+    const loginPage = await app.request(`${origin}/login`);
+    const loginHtml = await loginPage.text();
+    const loginCookie =
+      loginPage.headers
+        .getSetCookie()
+        .find((value) => value.startsWith('priority_admin_login_csrf='))
+        ?.split(';')[0] ?? '';
+    const login = await app.request(`${origin}/login`, {
+      method: 'POST',
+      headers: {
+        origin,
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: loginCookie,
+      },
+      body: new URLSearchParams({
+        csrf: loginHtml.match(/name="csrf" value="([^"]+)"/)?.[1] ?? '',
+        username: 'root',
+        password,
+      }),
+    });
+    const session =
+      login.headers
+        .getSetCookie()
+        .find((value) => value.startsWith('priority_admin_session='))
+        ?.split(';')[0] ?? '';
+    const home = await app.request(`${origin}/?confirm=sync`, { headers: { cookie: session } });
+    const homeHtml = await home.text();
+    const synced = await app.request(`${origin}/sync`, {
+      method: 'POST',
+      headers: {
+        origin,
+        cookie: session,
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        csrf: homeHtml.match(/name="csrf" value="([^"]+)"/)?.[1] ?? '',
+      }),
+    });
+    expect(synced.status).toBe(303);
+    const user = db.userByUsername('liron');
+    expect(user?.formsKnown).toBe(true);
+    expect(db.formCeilingFor(user?.id ?? '')).toEqual(
+      expect.arrayContaining([
+        { form: 'CUSTOMERS', access: 'write' },
+        { form: 'ORDERS', access: 'read' },
+      ]),
+    );
+    expect(
+      db
+        .permissionsFor('user', user?.id ?? '')
+        .some((grant) => grant.scope === 'entity' && grant.effect === 'allow'),
+    ).toBe(false);
+    const page = await app.request(`${origin}/users/${user?.id}`, {
+      headers: { cookie: session },
+    });
+    const html = await page.text();
+    expect(page.status).toBe(200);
+    expect(ownMark(html, 'CUSTOMERS')).toBe('W');
+    expect(ownMark(html, 'AINVOICES')).toBe('W');
+    expect(ownMark(html, 'ORDERS')).toBe('R');
+    expect(ownMark(html, 'LOGPART')).toBe('R');
+    expect(ownMark(html, 'PORDERS')).toBe('X');
+    expect(html).toContain('>!</span>');
+    expect(html).toContain('data-code="CUSTOMERS"');
+    expect(html).toMatch(/data-code="CUSTOMERS"[\s\S]*?>סגור</);
+    expect(html).toContain('נעול לפי פריוריטי: אין גישה');
+    expect(html).toContain('תקרת פריוריטי: אפשר גם לשנות');
+  });
+
   it('renders W, R, X, and mixed module marks from imported privileges', async () => {
     const db = new AuthzStore(':memory:');
     open.push(db);

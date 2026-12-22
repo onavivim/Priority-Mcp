@@ -273,10 +273,13 @@ export const clientScript = `(function () {
   }
 
   function leafMark(screen, open) {
-    if (!open || screen.getAttribute('data-locked') === '1') return 'X';
+    if (screen.getAttribute('data-locked') === '1') return 'X';
+    var ceiling = screen.getAttribute('data-ceiling');
+    if (ceiling === 'write') return 'W';
+    if (ceiling === 'read') return 'R';
+    if (!open) return 'X';
     var tree = document.querySelector('[data-priv-tree]');
     if (tree && tree.getAttribute('data-read-only') === '1') return 'R';
-    if (screen.getAttribute('data-ceiling') === 'read') return 'R';
     if (tree && tree.getAttribute('data-can-write') !== '1') return 'R';
     return 'W';
   }

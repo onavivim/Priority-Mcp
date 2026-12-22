@@ -25,11 +25,15 @@ export function prioritySourceFromEnv(
   const base = new URL(`${root}/`);
   return {
     async get(path: string) {
+      const cut = path.indexOf('?');
+      const head = cut < 0 ? path : path.slice(0, cut);
+      const query = cut < 0 ? '' : path.slice(cut + 1);
       if (
         path.includes('..') ||
         path.includes('\\') ||
-        path.includes('@') ||
-        path.includes('://')
+        head.includes('@') ||
+        head.includes('://') ||
+        query.includes('://')
       ) {
         throw new Error('Rejected Priority path.');
       }

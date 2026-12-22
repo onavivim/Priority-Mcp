@@ -137,14 +137,21 @@ export function moduleLabel(id: string): string {
   return SCREEN_MODULES.find((module) => module.id === id)?.label ?? 'מסכים נוספים';
 }
 
-/** Effective leaf mark after the MCP toggle, Priority ceiling, and server read-only mode. */
+/**
+ * Leaf mark for the privilege tree.
+ * When Priority published a ceiling, the mark is that right (W / R), even if the
+ * local MCP toggle is still off. The toggle cannot raise a closed Priority screen.
+ * Rows with no ceiling (manual mode, templates) still follow the local grant.
+ */
 export function leafMark(
   screen: Pick<TreeScreen, 'allowed' | 'locked' | 'ceilingAccess'>,
   ctx: PrivilegeContext,
 ): PrivilegeMark {
-  if (screen.locked || !screen.allowed) return 'X';
-  if (ctx.readOnly) return 'R';
+  if (screen.locked) return 'X';
+  if (screen.ceilingAccess === 'write') return 'W';
   if (screen.ceilingAccess === 'read') return 'R';
+  if (!screen.allowed) return 'X';
+  if (ctx.readOnly) return 'R';
   if (!ctx.canWrite) return 'R';
   return 'W';
 }
