@@ -2,7 +2,7 @@
 
 The admin UI syncs people from the on-prem Priority company using the **one** API user already configured on the server (`PRIORITY_PAT`, sent as Basic `<token>:PAT`, or `PRIORITY_USERNAME` / `PRIORITY_PASSWORD`). Nobody types a Priority password into this server, and end users never log in to Priority. Each of them gets a `pmcp_` token instead.
 
-Priority does not offer one privilege API. The sync probes a fixed list of OData forms. A form that is missing, empty of recognised columns, or not in the service document is recorded as **not imported**. It is never treated as "this person may do everything".
+When `EXECUSERPRIV` is open, the sync reads that per-user privilege list first. Otherwise it probes a fixed list of OData forms. A form that is missing, empty of recognised columns, or not in the service document is recorded as **not imported**. It is never treated as "this person may do everything".
 
 ## What can be imported
 
@@ -10,8 +10,10 @@ Priority does not offer one privilege API. The sync probes a fixed list of OData
 | --- | --- | --- |
 | API-enabled forms | OData service document (`GET` the service root). Entity set `name` / `url` values. | The document returns at least one form name. A top-level screen not in this list is denied (`api_form_disabled`). Subforms (`*_SUBFORM`) are not entity sets, so they are not looked up here. |
 | People | First readable form among `USERS`, `USERSB`, `SYSTEMUSERS`. | A row has a login in `USERLOGIN`, `LOGIN`, `USRLOGIN`, or `WUSERLOGIN`. Name comes from `SNAME`, `DNAME`, `FULLNAME`, `ENAME`, `NAME`, or `USERNAME`. `INACTIVE` / `EXPIRED` / `DISABLED` = `Y` turns the local user off (an admin account is left on). |
-| Screens a person may open | Direct rows, or a join of user→privilege and privilege→screen. | See the form list below. `EXEC` / `QUERY` / `READ` = `Y` is read. `INSERT` / `UPDATE` / `DELETE` / `WRITE` = `Y` is write (which includes read). A screen is stored only when a recognised flag is explicitly yes: `EXEC`, `QUERY`, or `READ` for read, and `INSERT`, `UPDATE`, `DELETE`, or `WRITE` for write. A row that only names the screen, or that uses some other column such as `PERMISSION: NONE` or `LEVEL: 0`, does not grant access. If no row in the read has an explicit yes, screen privileges stay not imported and every screen stays closed. |
+| Screens a person may open | `EXECUSERPRIV` when that form is listed (or the service document could not be read), otherwise direct rows or a join of user→privilege and privilege→screen. | `EXECUSERPRIV` rows are kept only when `TYPE` is `F`. `PRIV` `W` is write. `R`, `Q`, and `V` are read. `X`, `N`, `D`, empty, and unknown codes grant nothing. The query is batched by the MCP catalog form names so an unfiltered read cannot hit the row cap. A successful `EXECUSERPRIV` read is imported even when every row for a person is `X`. Fallback forms: `EXEC` / `QUERY` / `READ` = `Y` is read. `INSERT` / `UPDATE` / `DELETE` / `WRITE` = `Y` is write (which includes read). A screen is stored only when a recognised flag is explicitly yes: `EXEC`, `QUERY`, or `READ` for read, and `INSERT`, `UPDATE`, `DELETE`, or `WRITE` for write. A row that only names the screen, or that uses some other column such as `PERMISSION: NONE` or `LEVEL: 0`, does not grant access. If no fallback row has an explicit yes, screen privileges stay not imported and every screen stays closed. |
 | Columns Priority hides or locks | Direct rows, or an expand of a column subform. | A row names `COLUMNNAME` / `FIELDNAME` / `CNAME` / `COLNAME` and `HIDDEN` or `READONLY` is `Y`. |
+
+Preferred screen form: `EXECUSERPRIV`, requested as `TYPE eq 'F'` plus a short `ENAME` batch. `400`, `404`, and `501` fall back to the older probes.
 
 Direct screen forms, tried in order: `USERFORMPRIV`, `FORMPRIV`, `FORMEXEC`, `PRIVEXEC`, `EXECFORMS`, `USEREXEC`.
 
@@ -31,7 +33,7 @@ These stay outside the ceiling. The safe behaviour is deny, not a guess.
 - **Column and form rights that are not enabled for the API.** On a default company the privilege screens are not in the OData service. The sync then reports that screen privileges were not imported, and every screen stays closed until a later sync can read them. An admin toggle cannot open one.
 - **The logged-in user's `formStart` privileges from the Web SDK.** That call describes only the user who authenticated. Signing in as each person would need a paid API license per person, which this server does not do.
 - **Write vs read, when the privilege row has no flag columns.** The row is stored as read. A later sync that returns `UPDATE=Y` can raise it to write.
-- **Anything not in the snapshot.** An unknown screen, a failed sync, or a linked user who disappeared from a complete user list is denied. Paging that stops early does not mark missing people as removed. If a privilege or column read itself stops early (more than 2000 rows or 20 pages), the whole ceiling from that sync is discarded and access stays closed.
+- **Anything not in the snapshot.** An unknown screen, a failed sync, or a linked user who disappeared from a complete user list is denied. Paging that stops early does not mark missing people as removed. If a privilege or column read itself stops early (more than 2000 rows or 20 pages on the fallback forms, or more than 5000 rows or 150 pages in one `EXECUSERPRIV` batch), the whole ceiling from that sync is discarded and access stays closed. A `CLMNPRIV` list of protected columns without `USERLOGIN` is not a per-user hide list; that leaves column privileges unavailable and does not by itself discard an imported screen ceiling.
 - **Turning someone back on.** If Priority marks a person inactive, the local account is switched off (an admin account is left on). A later sync that shows them active again does not switch them back on. An admin turns them on from this page.
 
 ## Manual permissions

@@ -1,3 +1,4 @@
+import { knownForms } from './entities.js';
 import { priorityLoginKey } from './login-key.js';
 
 /**
@@ -5,12 +6,13 @@ import { priorityLoginKey } from './login-key.js';
  * column privileges those users already have. The dedicated API user is the
  * only Priority login. People are never asked for a Priority password.
  *
- * Priority does not publish one stable privilege API. The probe below tries
- * the form names used by the Windows client and by sites that enable those
- * screens for REST. A 404 or columns we do not recognise is recorded as not
- * imported. A column form that answers 200 with an empty row list is imported
- * as "no column hides". It is never treated as "this person may do everything"
- * when the form could not be read.
+ * When `EXECUSERPRIV` is open, it is the per-user effective privilege list and
+ * is queried in small `$filter` batches of the MCP catalog forms. Otherwise
+ * the probe tries the form names used by the Windows client and by sites that
+ * enable those screens for REST. A 404 or columns we do not recognise is
+ * recorded as not imported. A column form that answers 200 with an empty row
+ * list is imported as "no column hides". It is never treated as "this person
+ * may do everything" when the form could not be read.
  */
 
 export interface ODataSource {
@@ -56,6 +58,9 @@ export interface DirectoryReport {
 /** User master screens, first readable one wins. */
 export const USER_FORMS = ['USERS', 'USERSB', 'SYSTEMUSERS'] as const;
 
+/** Per-user effective privileges for every form, menu, report, and procedure. */
+export const EXECUSERPRIV_FORM = 'EXECUSERPRIV';
+
 /** Direct "this login may open this screen" forms. */
 export const DIRECT_FORM_PRIVILEGE_FORMS = [
   'USERFORMPRIV',
@@ -90,17 +95,35 @@ export const USER_EXPANDS = [
 
 const PAGE_CAP = 20;
 const ROW_CAP = 2000;
+/** EXECUSERPRIV is read in catalog-form batches, so each batch can hold many users. */
+const EXEC_PAGE_CAP = 150;
+const EXEC_ROW_CAP = 5000;
+const EXEC_BATCH_SIZE = 12;
+const FORM_NAME = /^[A-Z][A-Z0-9_]{0,40}$/;
 
 interface RawRow {
   [key: string]: unknown;
 }
 
-export async function readPriorityDirectory(source: ODataSource): Promise<DirectoryReport> {
+interface ReadCaps {
+  pageCap: number;
+  rowCap: number;
+}
+
+export interface DirectoryReadOptions {
+  /** Extra Priority form names to include in EXECUSERPRIV `$filter` batches. */
+  forms?: readonly string[];
+}
+
+export async function readPriorityDirectory(
+  source: ODataSource,
+  options: DirectoryReadOptions = {},
+): Promise<DirectoryReport> {
   const notes: DirectorySourceNote[] = [];
   const api = await readApiForms(source, notes);
   const listed = api.forms ? new Set(api.forms) : null;
   const users = await readUsers(source, listed, notes);
-  const privileges = await readPrivileges(source, listed, users.form, notes);
+  const privileges = await readPrivileges(source, listed, users.form, notes, options);
   const fields = await readFields(source, listed, users.form, notes);
   const merged = attachPrivileges(users.users, privileges, fields);
   return {
@@ -208,6 +231,7 @@ async function readPrivileges(
   listed: Set<string> | null,
   userForm: string,
   notes: DirectorySourceNote[],
+  options: DirectoryReadOptions,
 ): Promise<PrivilegeBundle> {
   const bundle: PrivilegeBundle = {
     known: false,
@@ -216,6 +240,8 @@ async function readPrivileges(
     links: [],
     byPriv: new Map(),
   };
+  const exec = await readExecUserPrivileges(source, listed, notes, options, bundle);
+  if (exec === 'imported' || exec === 'truncated') return bundle;
   if (userForm) {
     for (const expand of USER_EXPANDS) {
       if (expand.includes('CLMN')) continue;
@@ -323,6 +349,112 @@ async function readPrivileges(
     bundle.byPriv.clear();
   }
   return bundle;
+}
+
+/**
+ * Read EXECUSERPRIV in catalog-form batches. Returns `imported` when the form
+ * answered with TYPE F rows (including PRIV X), `truncated` when a batch
+ * stopped early, and `fallback` when the form is missing or unreadable.
+ */
+async function readExecUserPrivileges(
+  source: ODataSource,
+  listed: Set<string> | null,
+  notes: DirectorySourceNote[],
+  options: DirectoryReadOptions,
+  bundle: PrivilegeBundle,
+): Promise<'imported' | 'truncated' | 'fallback'> {
+  if (listed && !listed.has(EXECUSERPRIV_FORM)) {
+    notes.push({
+      name: EXECUSERPRIV_FORM,
+      status: 'missing',
+      note: 'Not in the API form list.',
+    });
+    return 'fallback';
+  }
+  const forms = privilegeFormNames(options.forms);
+  if (forms.length === 0) return 'fallback';
+  let sawFormRow = false;
+  let sawEmpty = false;
+  for (let index = 0; index < forms.length; index += EXEC_BATCH_SIZE) {
+    const batch = forms.slice(index, index + EXEC_BATCH_SIZE);
+    const path = execUserPrivPath(batch);
+    const page = await readForm(source, path, notes, EXECUSERPRIV_FORM, {
+      pageCap: EXEC_PAGE_CAP,
+      rowCap: EXEC_ROW_CAP,
+    });
+    if (!page) {
+      if (index === 0) return 'fallback';
+      bundle.truncated = true;
+      notes.push({
+        name: EXECUSERPRIV_FORM,
+        status: 'error',
+        note: 'Stopped early. Screen privileges were not kept.',
+      });
+      wipePrivileges(bundle);
+      return 'truncated';
+    }
+    if (!page.complete) {
+      bundle.truncated = true;
+      notes.push({
+        name: EXECUSERPRIV_FORM,
+        status: 'error',
+        note: 'Stopped early. Screen privileges were not kept.',
+      });
+      wipePrivileges(bundle);
+      return 'truncated';
+    }
+    if (page.rows.length === 0) {
+      sawEmpty = true;
+      continue;
+    }
+    const formRows = page.rows.filter((row) => !execTypeIgnored(row));
+    if (formRows.length === 0) continue;
+    const applied = applyExecUserPrivRows(formRows, bundle);
+    if (!applied.recognized) {
+      notes.push({
+        name: EXECUSERPRIV_FORM,
+        status: 'unrecognized',
+        note: 'Rows came back without login, form, and privilege columns we recognise.',
+      });
+      wipePrivileges(bundle);
+      return 'fallback';
+    }
+    if (applied.sawFormRow) sawFormRow = true;
+  }
+  if (!sawFormRow && !sawEmpty) return 'fallback';
+  bundle.known = true;
+  notes.push({
+    name: EXECUSERPRIV_FORM,
+    status: 'used',
+    note: 'Per-user form privileges.',
+  });
+  return 'imported';
+}
+
+function wipePrivileges(bundle: PrivilegeBundle) {
+  bundle.known = false;
+  bundle.direct.clear();
+  bundle.links = [];
+  bundle.byPriv.clear();
+}
+
+function privilegeFormNames(extra: readonly string[] | undefined): string[] {
+  const names = new Set<string>();
+  for (const form of [...knownForms(), ...(extra ?? [])]) {
+    const name = form.trim().toUpperCase();
+    if (FORM_NAME.test(name)) names.add(name);
+  }
+  return [...names].sort();
+}
+
+export function execUserPrivFilter(forms: readonly string[]): string {
+  const clauses = forms.map((form) => `ENAME eq '${form}'`);
+  return `TYPE eq 'F' and (${clauses.join(' or ')})`;
+}
+
+function execUserPrivPath(forms: readonly string[]): string {
+  const encoded = encodeURIComponent(execUserPrivFilter(forms)).replaceAll("'", '%27');
+  return `${EXECUSERPRIV_FORM}?$filter=${encoded}`;
 }
 
 interface FieldBundle {
@@ -465,6 +597,7 @@ async function readForm(
   path: string,
   notes: DirectorySourceNote[],
   label = path.split('?')[0] ?? path,
+  caps: ReadCaps = { pageCap: PAGE_CAP, rowCap: ROW_CAP },
 ): Promise<{ rows: RawRow[]; complete: boolean; unreliable: boolean } | undefined> {
   const rows: RawRow[] = [];
   let next: string | undefined = path;
@@ -472,7 +605,7 @@ async function readForm(
   let complete = true;
   let unreliable = false;
   let declaredTotal: number | undefined;
-  while (next && pages < PAGE_CAP && rows.length < ROW_CAP) {
+  while (next && pages < caps.pageCap && rows.length < caps.rowCap) {
     pages += 1;
     let response: { status: number; body: unknown };
     try {
@@ -501,7 +634,7 @@ async function readForm(
     if (parsed.rows.length === 0 && parsed.next) unreliable = true;
     rows.push(...parsed.rows);
     const link = parsed.next;
-    if (rows.length > ROW_CAP) {
+    if (rows.length > caps.rowCap) {
       complete = false;
       next = undefined;
       break;
@@ -512,14 +645,34 @@ async function readForm(
       break;
     }
     const followed = safeContinuation(link, path);
-    if (!followed || pages >= PAGE_CAP || rows.length >= ROW_CAP) {
+    if (!followed || pages >= caps.pageCap || rows.length >= caps.rowCap) {
       complete = false;
       next = undefined;
       break;
     }
     next = followed;
   }
-  return { rows: rows.slice(0, ROW_CAP), complete, unreliable };
+  return { rows: rows.slice(0, caps.rowCap), complete, unreliable };
+}
+
+function applyExecUserPrivRows(
+  rows: RawRow[],
+  bundle: PrivilegeBundle,
+): { recognized: boolean; sawFormRow: boolean } {
+  let recognized = 0;
+  let sawFormRow = false;
+  for (const row of rows) {
+    const parsed = execUserPrivFromRow(row);
+    if (!parsed) continue;
+    recognized += 1;
+    sawFormRow = true;
+    if (parsed.access === 'none') continue;
+    const key = priorityLoginKey(parsed.login);
+    const map = bundle.direct.get(key) ?? new Map();
+    widen(map, parsed.form, parsed.access);
+    bundle.direct.set(key, map);
+  }
+  return { recognized: recognized > 0, sawFormRow };
 }
 
 function applyFormRows(rows: RawRow[], bundle: PrivilegeBundle): boolean {
@@ -603,6 +756,8 @@ function formPrivilegeFromRow(row: RawRow):
       access: 'read' | 'write' | 'none';
     }
   | undefined {
+  const type = textOf(row, ['TYPE']).toUpperCase();
+  if (type && type !== 'F') return undefined;
   const form = formOf(row);
   if (!form) return undefined;
   return {
@@ -611,6 +766,36 @@ function formPrivilegeFromRow(row: RawRow):
     form,
     access: accessOf(row),
   };
+}
+
+function execTypeIgnored(row: RawRow): boolean {
+  const type = textOf(row, ['TYPE']).toUpperCase();
+  return Boolean(type) && type !== 'F';
+}
+
+function execUserPrivFromRow(
+  row: RawRow,
+): { login: string; form: string; access: 'read' | 'write' | 'none' } | undefined {
+  if (execTypeIgnored(row)) return undefined;
+  const login = loginOf(row);
+  const form = formOf(row);
+  if (!login || !form) return undefined;
+  if (!hasPrivColumn(row)) return undefined;
+  return { login, form, access: execPrivAccess(row) };
+}
+
+function hasPrivColumn(row: RawRow): boolean {
+  return cell(row, 'PRIV') !== undefined;
+}
+
+/** Map EXECUSERPRIV.PRIV. Empty, X, N, D, and unknown codes deny the form. */
+function execPrivAccess(row: RawRow): 'read' | 'write' | 'none' {
+  const raw = cell(row, 'PRIV');
+  if (raw == null) return 'none';
+  const code = String(raw).trim().toUpperCase();
+  if (code === 'W') return 'write';
+  if (code === 'R' || code === 'Q' || code === 'V') return 'read';
+  return 'none';
 }
 
 function linkFromRow(row: RawRow): { login: string; priv: string } | undefined {
@@ -687,7 +872,16 @@ function accessOf(row: RawRow): 'read' | 'write' | 'none' {
   const read = anyFlag(row, ['EXEC', 'CANEXEC', 'QUERY', 'CANQUERY', 'READ', 'CANREAD']);
   if (write === true) return 'write';
   if (read === true) return 'read';
+  // PRIV is a privilege-group name on USERPRIV / PRIVUSERS. Treat it as an
+  // access code only on EXECUSERPRIV-shaped rows, which carry TYPE.
+  if (textOf(row, ['TYPE']) && privLooksLikeAccessCode(row)) return execPrivAccess(row);
   return 'none';
+}
+
+function privLooksLikeAccessCode(row: RawRow): boolean {
+  const raw = cell(row, 'PRIV');
+  if (raw == null) return true;
+  return String(raw).trim().length <= 1;
 }
 
 function anyFlag(row: RawRow, keys: string[]): boolean | undefined {
