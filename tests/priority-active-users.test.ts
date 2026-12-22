@@ -362,10 +362,55 @@ describe('Priority active system users', () => {
     ];
     expect((await sync(app, session)).status).toBe(303);
     expect(db.userByUsername('amir')?.priorityActive).toBe(true);
+    expect(db.userByUsername('amir')?.disabled).toBe(false);
     expect(db.listSelectableUsers().map((user) => user.username)).toContain('amir');
     const shown = await (
       await app.request(`${origin}/users`, { headers: { cookie: session } })
     ).text();
     expect(shown).toContain('אמיר');
+    expect(shown).toMatch(/data-login="amir"[\s\S]*?data-active="1"/);
+  });
+
+  it('leaves disabled unchanged when a sync sees ACTIVE null', async () => {
+    const db = store();
+    applyPriorityDirectory(
+      db,
+      await readPriorityDirectory(
+        activeSource({
+          privRows: [
+            { USERLOGIN: 'noa', ACTIVE: 'Y' },
+            { USERLOGIN: 'amir', ACTIVE: 'Y' },
+          ],
+          usersBody: {
+            value: [
+              { USERLOGIN: 'noa', SNAME: 'נועה', USERID: 7 },
+              { USERLOGIN: 'amir', SNAME: 'אמיר', USERID: 8 },
+            ],
+          },
+        }),
+      ),
+    );
+    expect(db.userByUsername('amir')?.disabled).toBe(false);
+    applyPriorityDirectory(
+      db,
+      await readPriorityDirectory(
+        activeSource({
+          privRows: [
+            { USERLOGIN: 'noa', ACTIVE: 'Y' },
+            { USERLOGIN: 'amir', ACTIVE: null },
+          ],
+          usersBody: {
+            value: [
+              { USERLOGIN: 'noa', SNAME: 'נועה', USERID: 7 },
+              { USERLOGIN: 'amir', SNAME: 'אמיר', USERID: 8 },
+            ],
+          },
+        }),
+      ),
+    );
+    expect(db.userByUsername('amir')?.disabled).toBe(false);
+    expect(db.userByUsername('amir')?.priorityActive).toBe(false);
+    expect(db.listUsers().some((user) => user.username === 'amir')).toBe(true);
+    expect(db.listSelectableUsers().map((user) => user.username)).not.toContain('amir');
   });
 });

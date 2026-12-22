@@ -789,7 +789,7 @@ describe('fail closed', () => {
     expect(listed.tools.map((tool) => tool.name)).toContain('priority_healthcheck');
   });
 
-  it('does not re-enable someone who was switched off from Priority', () => {
+  it('does not change the local disabled flag when Priority ACTIVE is not Y', () => {
     const db = store();
     db.importPriorityUser({
       login: 'noa',
@@ -803,7 +803,10 @@ describe('fail closed', () => {
       forms: [],
       fields: [],
     });
-    expect(db.userByUsername('noa')?.disabled).toBe(true);
+    expect(db.userByUsername('noa')?.disabled).toBe(false);
+    expect(db.userByUsername('noa')?.priorityActive).toBe(false);
+    const id = db.userByUsername('noa')?.id ?? '';
+    db.setDisabled(id, true);
     db.importPriorityUser({
       login: 'noa',
       priorityUserId: '7',
@@ -817,6 +820,7 @@ describe('fail closed', () => {
       fields: [],
     });
     expect(db.userByUsername('noa')?.disabled).toBe(true);
+    expect(db.userByUsername('noa')?.priorityActive).toBe(true);
   });
 });
 

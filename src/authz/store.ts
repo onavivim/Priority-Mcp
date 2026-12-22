@@ -1701,7 +1701,6 @@ export class AuthzStore {
     const display = created
       ? safeDisplay(input.displayName, current.displayName || username)
       : current.displayName || safeDisplay(input.displayName, username);
-    const disable = input.inactive && !current.isAdmin;
     const previousHides = this.fieldCeilingFor(id);
     const emptyAfterHides =
       current.fieldsKnown && previousHides.length > 0 && input.fields.length === 0;
@@ -1710,7 +1709,7 @@ export class AuthzStore {
       .prepare(
         `UPDATE users
          SET display_name=?, priority_login=?, priority_login_key=?, priority_user_id=?, ceiling_enforced=1,
-             sync_status=?, synced_at=?, sync_detail=?, forms_known=?, fields_known=?, fields_stale=?, disabled=?,
+             sync_status=?, synced_at=?, sync_detail=?, forms_known=?, fields_known=?, fields_stale=?,
              priority_active=?
          WHERE id=?`,
       )
@@ -1725,11 +1724,9 @@ export class AuthzStore {
         input.formsKnown ? 1 : 0,
         input.fieldsKnown || keepFields ? 1 : 0,
         keepFields ? 1 : 0,
-        disable || current.disabled ? 1 : 0,
         input.inactive ? 0 : 1,
         id,
       );
-    if (disable) this.db.prepare('DELETE FROM admin_sessions WHERE user_id=?').run(id);
     this.replaceUserCeiling(id, input.forms, input.fieldsKnown ? input.fields : [], keepFields);
     return { status: 'saved', id, created };
   }
@@ -1799,8 +1796,7 @@ export class AuthzStore {
 
   /**
    * Bind a local account to a Priority login that sync refused to attach on its own.
-   * Keeps the local display name. Does not turn an admin back on, and does not
-   * re-enable someone who was switched off here.
+   * Keeps the local display name. Does not change the local disabled flag.
    */
   linkPriorityUser(
     userId: string,
@@ -1821,7 +1817,6 @@ export class AuthzStore {
     const forms = parseForms(pending.forms_json);
     const fields = parseFields(pending.fields_json);
     const inactive = Number(pending.inactive) === 1;
-    const disable = inactive && !user.isAdmin;
     const pendingFieldsKnown = Number(pending.fields_known) === 1;
     const sameLogin = priorityLoginKey(previousLogin) === key;
     const previousHides = this.fieldCeilingFor(user.id);
@@ -1833,7 +1828,7 @@ export class AuthzStore {
       .prepare(
         `UPDATE users
          SET priority_login=?, priority_login_key=?, priority_user_id=?, ceiling_enforced=1,
-             sync_status=?, synced_at=?, sync_detail=?, forms_known=?, fields_known=?, fields_stale=?, disabled=?,
+             sync_status=?, synced_at=?, sync_detail=?, forms_known=?, fields_known=?, fields_stale=?,
              priority_active=?
          WHERE id=?`,
       )
@@ -1847,7 +1842,6 @@ export class AuthzStore {
         Number(pending.forms_known) === 1 ? 1 : 0,
         pendingFieldsKnown || keepFields ? 1 : 0,
         keepFields ? 1 : 0,
-        disable || user.disabled ? 1 : 0,
         inactive ? 0 : 1,
         user.id,
       );
