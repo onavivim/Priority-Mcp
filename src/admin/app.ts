@@ -238,7 +238,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     return c.html(
       views.usersPage(
         session,
-        store.listUsers(),
+        store.listSelectableUsers(),
         roleNamesByUser(store),
         c.req.query('notice'),
         undefined,
@@ -265,7 +265,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
       return c.html(
         views.usersPage(
           session,
-          store.listUsers(),
+          store.listSelectableUsers(),
           roleNamesByUser(store),
           undefined,
           error.message,
@@ -584,7 +584,9 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     const chosen = [...selected];
     let assigned = 0;
     let removed = 0;
+    const selectable = new Set(store.listSelectableUsers().map((user) => user.id));
     for (const user of store.listUsers()) {
+      if (!selectable.has(user.id)) continue;
       const has = store.rolesForUser(user.id).some((role) => role.id === id);
       const want = selected.has(user.id);
       if (want && !has) {
@@ -787,7 +789,7 @@ async function showRole(
     })),
     { readOnly: false, canWrite },
   ).screens;
-  const people = store.listUsers().map((user) => ({
+  const people = store.listSelectableUsers().map((user) => ({
     id: user.id,
     label: user.displayName || user.username,
     assigned: store.rolesForUser(user.id).some((item) => item.id === role.id),
@@ -1130,7 +1132,7 @@ function personAccess(
     screens: user.ceilingEnforced ? screens : [],
     fields: user.ceilingEnforced ? fields : [],
     others: store
-      .listUsers()
+      .listSelectableUsers()
       .filter((item) => item.id !== user.id)
       .map((item) => ({ id: item.id, label: item.displayName || item.username })),
     pending: store.listPendingLinks(),

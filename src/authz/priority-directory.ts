@@ -58,6 +58,11 @@ export interface DirectoryReport {
 /** User master screens, first readable one wins. */
 export const USER_FORMS = ['USERS', 'USERSB', 'SYSTEMUSERS'] as const;
 
+/** System privileges for users. ACTIVE here is the system-user flag, not the employee card. */
+export const PRIVUSERS_FORM = 'PRIVUSERS';
+export const USERPRIV_SUBFORM = 'USERPRIV_SUBFORM';
+const ACTIVE_FILTER = "ACTIVE eq 'Y'";
+
 /** Per-user effective privileges for every form, menu, report, and procedure. */
 export const EXECUSERPRIV_FORM = 'EXECUSERPRIV';
 
@@ -123,15 +128,16 @@ export async function readPriorityDirectory(
   const api = await readApiForms(source, notes);
   const listed = api.forms ? new Set(api.forms) : null;
   const users = await readUsers(source, listed, notes);
-  const privileges = await readPrivileges(source, listed, users.form, notes, options);
-  const fields = await readFields(source, listed, users.form, notes);
-  const merged = attachPrivileges(users.users, privileges, fields);
+  const flagged = await applySystemUserActive(source, listed, notes, users);
+  const privileges = await readPrivileges(source, listed, flagged.form, notes, options);
+  const fields = await readFields(source, listed, flagged.form, notes);
+  const merged = attachPrivileges(flagged.users, privileges, fields);
   return {
     apiForms: api.forms,
     users: merged,
-    usersComplete: users.complete,
+    usersComplete: flagged.complete,
     coverage: {
-      users: users.users.length > 0 || users.imported ? 'imported' : 'unavailable',
+      users: flagged.imported ? 'imported' : 'unavailable',
       formPrivileges: privileges.known && !privileges.truncated ? 'imported' : 'unavailable',
       fieldPrivileges: fields.known && !fields.truncated ? 'imported' : 'unavailable',
       apiForms: api.forms ? 'imported' : 'unavailable',
@@ -216,6 +222,174 @@ async function readUsers(
     (note) => note.status === 'used' && (USER_FORMS as readonly string[]).includes(note.name),
   );
   return { users: [], imported: sawList, form: '', complete: true };
+}
+
+/**
+ * A system user is active only when ACTIVE equals `Y`. Null, blank, and any
+ * other value are inactive. USERS has no ACTIVE column, and USERSB.EMPINACTIVE
+ * is the employee-card flag, so neither is used here.
+ */
+async function applySystemUserActive(
+  source: ODataSource,
+  listed: Set<string> | null,
+  notes: DirectorySourceNote[],
+  users: { users: DirectoryUser[]; imported: boolean; form: string; complete: boolean },
+): Promise<{ users: DirectoryUser[]; imported: boolean; form: string; complete: boolean }> {
+  if (!users.imported || users.users.length === 0) return users;
+  const active = await readActiveSystemUsers(source, listed, notes, users.form);
+  if (!active) {
+    notes.push({
+      name: `${PRIVUSERS_FORM}/ACTIVE`,
+      status: 'error',
+      note: 'Could not read which system users are active.',
+    });
+    return { users: [], imported: false, form: users.form, complete: false };
+  }
+  return {
+    ...users,
+    users: users.users.map((user) => ({
+      ...user,
+      inactive: !active.has(priorityLoginKey(user.login)),
+    })),
+  };
+}
+
+async function readActiveSystemUsers(
+  source: ODataSource,
+  listed: Set<string> | null,
+  notes: DirectorySourceNote[],
+  userForm: string,
+): Promise<Set<string> | undefined> {
+  const fromPrivUsers = await readPrivUsersActive(source, listed, notes);
+  if (fromPrivUsers) return fromPrivUsers;
+  if (!userForm) return undefined;
+  return readExpandedActive(source, notes, userForm);
+}
+
+async function readPrivUsersActive(
+  source: ODataSource,
+  listed: Set<string> | null,
+  notes: DirectorySourceNote[],
+): Promise<Set<string> | undefined> {
+  if (listed && !listed.has(PRIVUSERS_FORM)) {
+    notes.push({
+      name: PRIVUSERS_FORM,
+      status: 'missing',
+      note: 'Not in the API form list. Trying the form directly.',
+    });
+  }
+  const filtered = await readForm(source, privUsersActivePath(true), notes, PRIVUSERS_FORM);
+  if (filtered) return activeLoginsFromPrivUsers(filtered, notes);
+  const last = notes.at(-1);
+  if (last?.name === PRIVUSERS_FORM && last.note === 'HTTP 400') {
+    const unfiltered = await readForm(source, privUsersActivePath(false), notes, PRIVUSERS_FORM);
+    if (unfiltered) return activeLoginsFromPrivUsers(unfiltered, notes);
+  }
+  return undefined;
+}
+
+function privUsersActivePath(filtered: boolean): string {
+  const select = '$select=USERLOGIN,ACTIVE';
+  if (!filtered) return `${PRIVUSERS_FORM}?${select}`;
+  const encoded = encodeURIComponent(ACTIVE_FILTER).replaceAll("'", '%27');
+  return `${PRIVUSERS_FORM}?${select}&$filter=${encoded}`;
+}
+
+function activeLoginsFromPrivUsers(
+  page: { rows: RawRow[]; complete: boolean; unreliable: boolean },
+  notes: DirectorySourceNote[],
+): Set<string> | undefined {
+  if (!page.complete || page.unreliable) {
+    notes.push({
+      name: PRIVUSERS_FORM,
+      status: 'error',
+      note: 'Stopped early. Active users were not kept.',
+    });
+    return undefined;
+  }
+  if (page.rows.length === 0) {
+    notes.push({ name: PRIVUSERS_FORM, status: 'used', note: 'No active system users.' });
+    return new Set();
+  }
+  const logins = new Set<string>();
+  let sawLogin = false;
+  let sawActive = false;
+  for (const row of page.rows) {
+    const login = loginOf(row);
+    if (!login) continue;
+    sawLogin = true;
+    if (cell(row, 'ACTIVE') !== undefined) sawActive = true;
+    if (systemUserActive(cell(row, 'ACTIVE'))) logins.add(priorityLoginKey(login));
+  }
+  if (!sawLogin || !sawActive) {
+    notes.push({
+      name: PRIVUSERS_FORM,
+      status: 'unrecognized',
+      note: 'Rows came back without USERLOGIN and ACTIVE.',
+    });
+    return undefined;
+  }
+  notes.push({
+    name: PRIVUSERS_FORM,
+    status: 'used',
+    note: `${logins.size} active system users`,
+  });
+  return logins;
+}
+
+async function readExpandedActive(
+  source: ODataSource,
+  notes: DirectorySourceNote[],
+  userForm: string,
+): Promise<Set<string> | undefined> {
+  const path = `${userForm}?$select=USERLOGIN,SNAME&$expand=${USERPRIV_SUBFORM}($select=ACTIVE)`;
+  const page = await readForm(source, path, notes, `${userForm}/${USERPRIV_SUBFORM}`);
+  if (!page) return undefined;
+  if (!page.complete || page.unreliable) {
+    notes.push({
+      name: `${userForm}/${USERPRIV_SUBFORM}`,
+      status: 'error',
+      note: 'Stopped early. Active users were not kept.',
+    });
+    return undefined;
+  }
+  if (page.rows.length === 0) return new Set();
+  const logins = new Set<string>();
+  let sawLogin = false;
+  let sawSubform = false;
+  for (const row of page.rows) {
+    const login = loginOf(row);
+    if (!login) continue;
+    sawLogin = true;
+    const nested = row[USERPRIV_SUBFORM];
+    if (nested === undefined) continue;
+    sawSubform = true;
+    const children = Array.isArray(nested) ? nested : rowsOf(nested);
+    const active = children.some(
+      (child) =>
+        child && typeof child === 'object' && systemUserActive(cell(child as RawRow, 'ACTIVE')),
+    );
+    if (active) logins.add(priorityLoginKey(login));
+  }
+  if (!sawLogin || !sawSubform) {
+    notes.push({
+      name: `${userForm}/${USERPRIV_SUBFORM}`,
+      status: 'unrecognized',
+      note: 'Rows came back without USERPRIV_SUBFORM.',
+    });
+    return undefined;
+  }
+  notes.push({
+    name: `${userForm}/${USERPRIV_SUBFORM}`,
+    status: 'used',
+    note: `${logins.size} active system users`,
+  });
+  return logins;
+}
+
+/** Live Priority data: only the letter Y means the system user is active. */
+function systemUserActive(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().toUpperCase() === 'Y';
 }
 
 interface PrivilegeBundle {
@@ -800,7 +974,9 @@ function userFromRow(row: RawRow): DirectoryUser | undefined {
     login,
     priorityId: id || login,
     displayName: name || login,
-    inactive: inactiveOf(row),
+    // ACTIVE is applied later from PRIVUSERS / USERPRIV_SUBFORM. Until then the
+    // row is not treated as an active system user.
+    inactive: true,
     forms: [],
     fields: [],
   };
@@ -959,13 +1135,6 @@ function anyFlag(row: RawRow, keys: string[]): boolean | undefined {
     if (value === false) seen = true;
   }
   return seen ? false : undefined;
-}
-
-function inactiveOf(row: RawRow): boolean {
-  const value = flag(row, ['INACTIVE', 'EXPIRED', 'DISABLED']);
-  if (value !== undefined) return value;
-  const status = textOf(row, ['STATDES', 'STATUS']).toLowerCase();
-  return status === 'inactive' || status === 'לא פעיל';
 }
 
 function flag(row: RawRow, keys: string[]): boolean | undefined {
