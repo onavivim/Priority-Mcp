@@ -95,14 +95,13 @@ PRIORITY_USERNAME=apiuser
 PRIORITY_PASSWORD=replace-me
 PRIORITY_READ_ONLY=true
 MCP_TRANSPORT=http
-# Bind to this server's LAN address. 192.168.1.10 is an example; use the address
-# of the office app server. Do not use 0.0.0.0 if the machine also has a public NIC.
-MCP_HTTP_HOST=192.168.1.10
+# Use a local TLS reverse proxy for remote clients.
+MCP_HTTP_HOST=127.0.0.1
 MCP_HTTP_PORT=3000
 PRIORITY_AUTHZ=on
 PRIORITY_AUTHZ_DB=/var/lib/priority-mcp/authz.sqlite
 PRIORITY_AUTHZ_STDIO_USER=local-agent
-PRIORITY_ADMIN_HOST=192.168.1.10
+PRIORITY_ADMIN_HOST=127.0.0.1
 PRIORITY_ADMIN_PORT=8787
 # Set when a TLS proxy terminates HTTPS in front of the admin UI.
 PRIORITY_ADMIN_SECURE=1
@@ -146,9 +145,9 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 ```
 
-Bind both processes to the server's LAN address (the example above uses `192.168.1.10`). Open TCP 3000 and 8787 only from the office subnet in the host firewall. Do not publish either port to the internet.
+Keep both processes on loopback. Only expose the HTTPS proxy ports to the office subnet.
 
-Put TLS in front if browsers or MCP clients should use HTTPS. A reverse proxy on the same machine can listen on `192.168.1.10:443` for MCP and on `192.168.1.10:8443` for the admin UI, and forward to `127.0.0.1:3000` and `127.0.0.1:8787`. In that setup bind the two Node processes to `127.0.0.1` and set `PRIORITY_ADMIN_SECURE=1` so the admin cookie is marked Secure. The admin app serves its own site from `/` (`/login`, `/users`, `/roles`, `/audit`). It does not live under an `/admin` prefix, so the proxy must forward the whole admin host or port, not a path on the MCP site. Example Caddy snippet, still using the example LAN address:
+Require HTTPS for remote access. A reverse proxy on the same machine can listen on `192.168.1.10:443` for MCP and on `192.168.1.10:8443` for the admin UI, and forward to `127.0.0.1:3000` and `127.0.0.1:8787`. In that setup bind the two Node processes to `127.0.0.1` and set `PRIORITY_ADMIN_SECURE=1` so the admin cookie is marked Secure. The admin app serves its own site from `/` (`/login`, `/users`, `/roles`, `/audit`). It does not live under an `/admin` prefix, so the proxy must forward the whole admin host or port, not a path on the MCP site. Example Caddy snippet, still using the example LAN address:
 
 ```caddy
 https://192.168.1.10 {
@@ -183,7 +182,7 @@ node --env-file=C:\PriorityMCP\priority-mcp.env dist\index.js
 node --env-file=C:\PriorityMCP\priority-mcp.env dist\admin\index.js
 ```
 
-6. Bind `MCP_HTTP_HOST` and `PRIORITY_ADMIN_HOST` to the server's LAN address (example `192.168.1.10`), not to every interface. In Windows Firewall, allow inbound TCP 3000 and 8787 from the office subnet only. Prefer a TLS reverse proxy and `PRIORITY_ADMIN_SECURE=1`, as in the Linux section.
+6. Keep MCP and admin bound to loopback. Configure the local HTTPS proxy and secure cookies as above. Allow only its TLS ports from the office subnet.
 
 `PRIORITY_ATTACHMENT_DIR`, if you use `localPath` uploads, must be an absolute directory such as `C:\PriorityMCP\inbox`. Paths outside it are rejected. Leave it unset to disable `localPath` (base64 `fileContent` still works, subject to the tool grant).
 

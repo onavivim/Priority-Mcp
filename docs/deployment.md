@@ -37,18 +37,11 @@ Use the script directly for a stdio server. `npm start` runs the same script, bu
 banner to stdout, which corrupts the stdio protocol. A pull followed by a restart is therefore a
 deployment: the next start builds and runs the pulled code.
 
-## Docker HTTP
+## Remote access and approvals
 
-Prepare a private `.env` with the connection/authentication and a strong `MCP_HTTP_AUTH_TOKEN`; keep `PRIORITY_READ_ONLY=true` for verification.
+Bind both MCP and admin to 127.0.0.1. Direct LAN listeners now refuse startup, including 0.0.0.0 in Docker. Run an HTTPS reverse proxy in the same network namespace and publish only its TLS port. Set PRIORITY_ADMIN_SECURE=1 behind HTTPS, restrict trusted proxies and allowed origins, and keep per-user authentication enabled. Test both services in read-only mode before switching clients. Each user has five sessions by default (PRIORITY_MCP_MAX_SESSIONS_PER_USER). The global cap is 100.
 
-```sh
-docker build -t priority-mcp-server:0.2.0 .
-docker run --rm -p 127.0.0.1:3000:3000 --env-file .env \
-  -e MCP_TRANSPORT=http -e MCP_HTTP_HOST=0.0.0.0 \
-  priority-mcp-server:0.2.0
-```
-
-Container binding must be `0.0.0.0` for port forwarding; host publishing above stays loopback. Non-loopback binding without the token fails closed. For remote clients use a private/authenticated TLS ingress and explicitly allowed browser origins. Do not assume a platform's port variable is read: set `MCP_HTTP_PORT` yourself. Session idle lifetime is 30 minutes and concurrent session count is capped at 100.
+Invoice close requires approval. On HTTP, configure an external issuer and PRIORITY_ACCOUNTING_STATE_KEY even when accounting is off. With accounting off, stdio requests interactive confirmation from the client. Out-of-band delivery requires an injected private notifier. No plaintext approval file is produced. Without a notifier use issuer delivery for accounting writes. Do not give agents access to issuer secrets or server state.
 
 `GET /health` checks process liveness only. Call `priority_healthcheck({checkBackend:true})` for an explicit read-only backend probe. `priority_get_capabilities({refresh:true,domain:"invoices"})` checks the forms on that page; it does not prove write permissions or procedure execution.
 
@@ -65,3 +58,15 @@ Cloud Run/Railway or other deployments require explicit host, port, token and TL
 ## Unreleased runtime update
 
 See [rollout and rollback](performance-rollout.md) before activating the new runtime. The default account attempt budget is90/minute, with 4 active and 100 pending. `PRIORITY_TOOL_PROFILE=operations` is opt-in; full legacy discovery is default. Account-scope rate sharing never merges credential-specific caches. No live deployment is implied by local tests.
+
+## Independent approval test and cutover
+
+The optional operator channel is disabled unless PRIORITY_APPROVAL_REQUEST_DIR is an absolute path. Use a dedicated directory outside the checkout, mode 0700, and limit access to the service and the independently authenticated operator. Do not give an agent shell access to this identity. Use a private runtime directory with a ten minute cleanup policy. Pending requests contain business data. They expire after ten minutes and new previews also remove expired files.
+
+Set PRIORITY_ACCOUNTING_STATE_KEY through protected service configuration and supply the same high entropy key to the separate operator terminal. Never pass it on the command line. Keep PRIORITY_READ_ONLY=true until separately approved for writes. The operator command is for a trusted terminal on a host with the protected request directory and a trusted build.
+
+    node dist/lib/accounting/operator.js REQUEST_UUID
+
+Compare the displayed company, tool, document, amounts, inputs and fingerprint with the original business request. Abort on any mismatch. Confirming consumes the request and displays one short-lived token. Provide it only to the intended action over TLS. The server checks the live data and spends the token before dispatch. Never record the token in logs. A missing or expired request requires a new preview.
+
+For a staged proxy migration, first verify HTTPS health, authentication refusal and the admin login page. At cutover set both service hosts to loopback, set PRIORITY_ADMIN_SECURE=1, trust only the local admin proxy, and change both upstreams to loopback together. Block the old plaintext ports after checking clients. Keep a rollback copy of the proxy configuration and service environment.

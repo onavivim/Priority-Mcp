@@ -11,6 +11,7 @@ import { runAccountRecon } from '../../src/services/accounting/account-recon.js'
 import { runBankReconApprove } from '../../src/services/accounting/bank-recon-approve.js';
 import { runBankRecon } from '../../src/services/accounting/bank-recon.js';
 import { runJeReverse } from '../../src/services/accounting/je-reverse.js';
+import { extractOobCode, notifyOutOfBand } from './private-notifier.js';
 import { SYNTHETIC_WORLD } from './world.js';
 
 const tempDirs: string[] = [];
@@ -82,13 +83,6 @@ function makeFakeClient(
       return opts?.rawText ? JSON.stringify(page) : page;
     },
   } as unknown as PriorityClient;
-}
-
-function extractOobCode(filePath: string): string {
-  const txt = readFileSync(filePath, 'utf8');
-  const m = /^code=([A-Z2-9-]+)$/m.exec(txt);
-  if (!m) throw new Error('No code in out-of-band approval file');
-  return m[1];
 }
 
 afterEach(() => {
@@ -195,7 +189,7 @@ describe('Phase 4: Bank recon, Account recon, and Native Storno (acct_je_reverse
         untilDate: '2026-04-30',
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(occupied.status).toBe('refused');
     expect(occupied.refusal?.code).toBe('WORKSPACE_OCCUPIED');
@@ -211,7 +205,7 @@ describe('Phase 4: Bank recon, Account recon, and Native Storno (acct_je_reverse
         replaceWorkspace: true,
         dryRun: false,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(prepared.status).toBe('done');
     const prepFp = String(prepared.workspaceFingerprint);
@@ -236,7 +230,7 @@ describe('Phase 4: Bank recon, Account recon, and Native Storno (acct_je_reverse
         ],
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(badSum.status).toBe('refused');
 
@@ -259,7 +253,7 @@ describe('Phase 4: Bank recon, Account recon, and Native Storno (acct_je_reverse
         ],
         dryRun: false,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(staged.status).toBe('done');
     const stageJob = sdkCalls.find((j) => j.kind === 'form-edit');
@@ -307,7 +301,7 @@ describe('Phase 4: Bank recon, Account recon, and Native Storno (acct_je_reverse
         expectedBankLines: [{ bankPage: '260430', kline: 1 }],
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(extraRefused.status).toBe('refused');
     expect(extraRefused.refusal?.code).toBe('WORKSPACE_EXTRA_GROUPS');
@@ -325,12 +319,10 @@ describe('Phase 4: Bank recon, Account recon, and Native Storno (acct_je_reverse
         expectedJournalFncnums: [SYNTHETIC_WORLD.finals.pinv1],
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(approvePreview.status).toBe('preview');
-    const code = extractOobCode(
-      (approvePreview.approval as { outOfBandChannel: string }).outOfBandChannel,
-    );
+    const code = extractOobCode(approvePreview.approval);
 
     const approved = await runBankReconApprove(
       fakeClient,
@@ -344,7 +336,7 @@ describe('Phase 4: Bank recon, Account recon, and Native Storno (acct_je_reverse
         dryRun: false,
         approvalCode: code,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(approved.status).toBe('done');
     expect(approved.verified).toBe(true);
@@ -411,7 +403,7 @@ describe('Phase 4: Bank recon, Account recon, and Native Storno (acct_je_reverse
         balDate: '2026-04-30',
         dryRun: false,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(prep.status).toBe('done');
     const prepFp = String(prep.workspaceFingerprint);
@@ -430,7 +422,7 @@ describe('Phase 4: Bank recon, Account recon, and Native Storno (acct_je_reverse
         ],
         dryRun: false,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(staged.status).toBe('done');
 
@@ -457,12 +449,10 @@ describe('Phase 4: Bank recon, Account recon, and Native Storno (acct_je_reverse
         ],
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(appPrev.status).toBe('preview');
-    const code = extractOobCode(
-      (appPrev.approval as { outOfBandChannel: string }).outOfBandChannel,
-    );
+    const code = extractOobCode(appPrev.approval);
 
     const approved = await runAccountReconApprove(
       fakeClient,
@@ -478,7 +468,7 @@ describe('Phase 4: Bank recon, Account recon, and Native Storno (acct_je_reverse
         dryRun: false,
         approvalCode: code,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(approved.status).toBe('done');
     expect(approved.verified).toBe(true);
@@ -567,7 +557,7 @@ describe('Phase 4: Bank recon, Account recon, and Native Storno (acct_je_reverse
         },
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(locked.status).toBe('refused');
     expect(locked.bankLineLocked).toBe(true);
@@ -583,7 +573,7 @@ describe('Phase 4: Bank recon, Account recon, and Native Storno (acct_je_reverse
         reversalDate: '2026-04-15',
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(noVatDate.status).toBe('refused');
     expect(noVatDate.refusal?.code).toBe('VATDATE_REQUIRED');
@@ -598,10 +588,10 @@ describe('Phase 4: Bank recon, Account recon, and Native Storno (acct_je_reverse
         vatDate: '2026-04-15',
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(prev.status).toBe('preview');
-    const code = extractOobCode((prev.approval as { outOfBandChannel: string }).outOfBandChannel);
+    const code = extractOobCode(prev.approval);
 
     const done = await runJeReverse(
       fakeClient,
@@ -613,7 +603,7 @@ describe('Phase 4: Bank recon, Account recon, and Native Storno (acct_je_reverse
         dryRun: false,
         approvalCode: code,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(done.status).toBe('done');
     expect(done.verified).toBe(true);

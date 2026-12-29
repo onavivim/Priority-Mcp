@@ -43,7 +43,10 @@ export function prioritySourceFromEnv(
       }
       const response = await fetchImpl(url, {
         headers,
-        signal: AbortSignal.timeout(8000),
+        // Effective screen privileges can take longer at late paging offsets.
+        signal: AbortSignal.timeout(
+          head === 'PRIVFORM' ? 35000 : head === 'EXECUSERPRIV' ? 20000 : 8000,
+        ),
       });
       const text = await response.text();
       let body: unknown = null;

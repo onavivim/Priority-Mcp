@@ -1,11 +1,27 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { toMcpError } from '../client/errors.js';
 import type { PriorityClient } from '../client/priority-client.js';
 import type { Config } from '../config.js';
-import { CLOSABLE_FORM_NAMES, type CloseDeps, closeInvoice } from '../lib/invoice-close.js';
+import type { ApprovalDeliveryDeps } from '../lib/accounting/approvals.js';
+import {
+  CLOSABLE_FORM_NAMES,
+  type CloseApprovalDeps,
+  type CloseDeps,
+  DEFAULT_LEDGER_PATH,
+  closeInvoice,
+} from '../lib/invoice-close.js';
 import { defaultWebSdkGateway, getSharedWebSdkSession } from '../lib/sdk/gateway.js';
 import { textResult } from '../lib/write-guard.js';
+
+export interface CloseInvoiceToolDeps extends Omit<CloseDeps, 'approval'> {
+  stateDir?: string;
+  notifyOutOfBand?: ApprovalDeliveryDeps['notifyOutOfBand'];
+  elicitApproval?: ApprovalDeliveryDeps['elicitApproval'];
+}
 
 /**
  * priority_close_invoice — the sanctioned way to finalize an invoice draft: Priority's own
@@ -15,10 +31,53 @@ export function registerCloseInvoiceTool(
   server: McpServer,
   client: PriorityClient,
   config: Config,
-  deps: CloseDeps = {},
+  deps: CloseInvoiceToolDeps = {},
 ) {
   const usesSharedSdk = !deps.session;
   const sessionFactory = deps.session ?? (() => getSharedWebSdkSession(config));
+  const acctCfg = config.accounting;
+  const companyScope = config.priorityCompany ?? client.scopeId.slice(0, 16);
+  let demoStateDir: string | undefined;
+  const resolveStateDir = () => {
+    if (deps.stateDir) return deps.stateDir;
+    if (acctCfg?.stateDir) return acctCfg.stateDir;
+    if (config.priorityDemo) {
+      demoStateDir ??= mkdtempSync(join(tmpdir(), 'priority-close-demo-'));
+      return demoStateDir;
+    }
+    return join(dirname(deps.ledgerPath ?? DEFAULT_LEDGER_PATH), 'close-invoice-approvals');
+  };
+  const approvalDeps = (): CloseApprovalDeps => ({
+    delivery: config.priorityDemo
+      ? 'inline'
+      : config.mcpTransport === 'http'
+        ? 'issuer'
+        : acctCfg?.mode === 'off' || !acctCfg
+          ? deps.notifyOutOfBand
+            ? 'outofband'
+            : 'elicit'
+          : acctCfg.approvalDelivery,
+    isDemo: config.priorityDemo === true,
+    stateDir: resolveStateDir(),
+    issuerSecret: acctCfg?.stateKey,
+    notifyOutOfBand: deps.notifyOutOfBand,
+    elicitApproval:
+      deps.elicitApproval ??
+      (async ({ summary, fingerprint }) => {
+        const result = await server.server.elicitInput({
+          message: `${summary} Approval fingerprint ${fingerprint}`,
+          requestedSchema: {
+            type: 'object',
+            properties: { confirm: { type: 'boolean', title: 'Close this invoice permanently?' } },
+            required: ['confirm'],
+          },
+        });
+        return { approved: result.action === 'accept' && result.content?.confirm === true };
+      }),
+    now: deps.now,
+    companyScope,
+    configRevision: acctCfg?.configRevision ?? 'off',
+  });
 
   server.tool(
     'priority_close_invoice',
@@ -44,7 +103,7 @@ same document for 180 s.
 
 dryRun=true (default) returns the preflight result and the exact plan without logging into the
 SDK; probeSdk=true additionally logs in and locates the row read-only (no activation).
-dryRun=false runs the activation once — never retried — accepting only information messages and
+dryRun=false requires approval for the exact draft and runs the activation once — never retried — accepting only information messages and
 the exact prompt texts listed in acceptPrompts (anything else cancels and is reported), then
 verifies over OData: draft gone, one final document with the same internal IV, FINAL=Y, FNCNUM
 set, FNCTRANS entry final. Result status: closed | unverified (procedure ended, close not visible
@@ -52,6 +111,12 @@ yet) | unknown (dispatched, did not finish cleanly) | failed (nothing dispatched
 attempt is appended to a ledger file before and after the activation.
 No activation runs when PRIORITY_READ_ONLY=true (dry-run previews and probeSdk still work).`,
     {
+      approvalCode: z
+        .string()
+        .min(1)
+        .max(8192)
+        .optional()
+        .describe('Single-use approval for this exact close. Preview first.'),
       form: z
         .enum(CLOSABLE_FORM_NAMES as [string, ...string[]])
         .describe('EINVOICES | AINVOICES | PINVOICES'),
@@ -73,7 +138,9 @@ No activation runs when PRIORITY_READ_ONLY=true (dry-run previews and probeSdk s
       dryRun: z
         .boolean()
         .default(true)
-        .describe('true = preflight + plan only (default); false = run CLOSEANINVOICE once'),
+        .describe(
+          'true = preflight + plan only (default); false = requires approval for the exact preview before CLOSEANINVOICE',
+        ),
       probeSdk: z
         .boolean()
         .default(false)
@@ -101,7 +168,11 @@ No activation runs when PRIORITY_READ_ONLY=true (dry-run previews and probeSdk s
             client,
             { ...params, form: params.form as (typeof CLOSABLE_FORM_NAMES)[number] },
             config.priorityReadOnly,
-            { ...deps, session: sessionFactory },
+            {
+              ...deps,
+              session: sessionFactory,
+              approval: config.priorityReadOnly ? undefined : approvalDeps(),
+            },
           );
         const outcome =
           usesSharedSdk && (!params.dryRun || params.probeSdk)

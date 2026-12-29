@@ -199,6 +199,11 @@ describe('HTTP real listener lifecycle', () => {
     stalled.destroy();
     expect(result).toBe('closed');
   });
+  it('requires a local TLS proxy even with a bearer token', async () => {
+    await expect(start({ mcpHttpHost: '0.0.0.0', mcpHttpAuthToken: 'fixture' })).rejects.toThrow(
+      /HTTPS/,
+    );
+  });
   it('refuses a non-loopback listener without a token', async () => {
     await expect(start({ mcpHttpHost: '0.0.0.0', mcpHttpAuthToken: undefined })).rejects.toThrow(
       /token/i,

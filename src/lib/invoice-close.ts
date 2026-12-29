@@ -22,6 +22,13 @@ import {
   type WebSdkSession,
   withTimeout,
 } from '../client/web-sdk.js';
+import {
+  type AccountingApprovalBinding,
+  type ApprovalDeliveryDeps,
+  type IssuedApprovalPreview,
+  issueAccountingApproval,
+  verifyAndSpendAccountingApproval,
+} from './accounting/approvals.js';
 import { escapeODataString } from './sanitize.js';
 import { describeError, normalizeFormMessage } from './sdk/errors.js';
 
@@ -44,7 +51,9 @@ export { describeError, normalizeFormMessage };
  *   3. serializes closes per document AND per order (BOOKNUM for customer forms, BOOKNUM+party
  *      for supplier invoices), in this process and across
  *      processes (claim files), and re-reads the SDK rows right before activating;
- *   4. previews by default (dryRun) and never activates in read-only mode;
+ *   4. previews by default (dryRun) and never activates in read-only mode; the preview issues a
+ *      single-use approval bound to the identity and the preflight rows, and a real close spends
+ *      it right before activating (no approval, no close);
  *   5. drives the activation accepting only information messages (plus prompt texts the caller
  *      explicitly listed); any other message, warning or error cancels;
  *   6. never retries an activation. The OData readback decides the status: closed / unverified /
@@ -134,7 +143,8 @@ export type RefusalReason =
   | 'read-only'
   | 'in-flight'
   | 'cooldown'
-  | 'ledger-unwritable';
+  | 'ledger-unwritable'
+  | 'approval';
 
 export type PreflightResult =
   | { ok: true; row: InvoiceRow; others: InvoiceRow[] }
@@ -172,9 +182,16 @@ export type VerifyResult =
       journal?: JournalCheck;
     };
 
+export interface CloseApprovalDeps extends ApprovalDeliveryDeps {
+  companyScope: string;
+  configRevision: string;
+}
+
 export interface CloseDeps {
   /** Lazily created so a preview never loads or logs into the SDK. */
   session?: () => WebSdkSession;
+  /** Approval policy; without it a real close (dryRun=false) is refused. */
+  approval?: CloseApprovalDeps;
   ledgerPath?: string;
   now?: () => number;
   stepTimeoutMs?: number;
@@ -193,6 +210,8 @@ export interface CloseParams extends CloseIdentity {
   allowSiblingDrafts?: boolean;
   /** Exact prompt texts (as Priority shows them) that may be answered OK during the close. Default: none. */
   acceptPrompts?: string[];
+  /** Single-use code from this exact preview; required when dryRun=false (except elicit delivery). */
+  approvalCode?: string;
 }
 
 // ----------------------------------------------------------------- identity ---
@@ -912,7 +931,8 @@ export const DEFAULT_LEDGER_PATH = fileURLToPath(
 export function appendLedger(path: string, record: Record<string, unknown>): void {
   mkdirSync(dirname(path), { recursive: true });
   appendFileSync(path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
-  const fd = openSync(path, 'r');
+  // Windows refuses fsync on a read-only descriptor (EPERM).
+  const fd = openSync(path, 'r+');
   try {
     fsyncSync(fd);
   } finally {
@@ -1101,6 +1121,7 @@ export type CloseOutcome =
       preflight: PreflightResult;
       plan: Record<string, unknown>;
       sdkProbe?: unknown;
+      approval?: IssuedApprovalPreview;
     }
   | {
       status: 'refused';
@@ -1178,6 +1199,45 @@ export function closePlan(
   };
 }
 
+export const CLOSE_APPROVAL_TOOL = 'priority_close_invoice';
+
+/** What a close approval is bound to: the identity, the close options and every preflight row. */
+export function closeApprovalBinding(
+  id: CloseIdentity,
+  pre: { row: InvoiceRow; others: InvoiceRow[] },
+  options: { allowSiblingDrafts: boolean; acceptPrompts: string[] },
+  scope: Pick<CloseApprovalDeps, 'companyScope' | 'configRevision'>,
+): AccountingApprovalBinding {
+  const party = partyField(id.form);
+  const rowIdentity = (r: InvoiceRow) =>
+    JSON.stringify(
+      [
+        r.IVNUM,
+        r.IV,
+        r.IVTYPE,
+        r.DEBIT,
+        r.BOOKNUM,
+        r[party],
+        r.TOTPRICE,
+        r.STATDES,
+        r.FINAL,
+        r.FNCNUM,
+        r.IVDATE,
+      ].map((v) => String(v ?? '')),
+    );
+  return {
+    companyScope: scope.companyScope,
+    tool: CLOSE_APPROVAL_TOOL,
+    subject: `${id.form}:${id.ivnum}`,
+    inputs: { ...id, ...options },
+    rowIdentities: [pre.row, ...pre.others].map(rowIdentity),
+    amounts: { totprice: id.totprice.toFixed(2) },
+    dates: [],
+    periodProof: null,
+    configRevision: scope.configRevision,
+  };
+}
+
 export async function closeInvoice(
   client: PriorityClient,
   params: CloseParams,
@@ -1197,6 +1257,10 @@ export async function closeInvoice(
       rows: pre.rows,
     };
   }
+  const approvalDeps = deps.approval && { ...deps.approval, now: deps.approval.now ?? deps.now };
+  const approvalBinding =
+    approvalDeps &&
+    closeApprovalBinding(id, pre, { allowSiblingDrafts, acceptPrompts }, approvalDeps);
 
   if (params.dryRun) {
     const outcome: CloseOutcome = {
@@ -1214,6 +1278,9 @@ export async function closeInvoice(
         throw err instanceof Error ? err : new Error(describeError(err));
       }
     }
+    if (approvalDeps && approvalBinding) {
+      outcome.approval = issueAccountingApproval(approvalBinding, approvalDeps);
+    }
     return outcome;
   }
   if (readOnly) {
@@ -1222,6 +1289,15 @@ export async function closeInvoice(
       identity: id,
       reason: 'read-only',
       detail: 'Server is in read-only mode (PRIORITY_READ_ONLY=true); the activation was not run.',
+    };
+  }
+  if (!approvalDeps || !approvalBinding) {
+    return {
+      status: 'refused',
+      identity: id,
+      reason: 'approval',
+      detail:
+        'APPROVAL_NOT_CONFIGURED: no approval policy is configured; the activation was not run.',
     };
   }
   if (!deps.session) throw new Error('Web SDK session factory is not available');
@@ -1249,6 +1325,24 @@ export async function closeInvoice(
     );
     if (!claims.ok) {
       return { status: 'refused', identity: id, reason: claims.reason, detail: claims.detail };
+    }
+    const approved = await verifyAndSpendAccountingApproval(
+      approvalBinding,
+      params.approvalCode,
+      approvalDeps,
+    ).catch((err): { ok: false; code: string; reason: string } => ({
+      ok: false,
+      code: 'APPROVAL_UNREADABLE',
+      reason: describeError(err),
+    }));
+    if (!approved.ok) {
+      claims.release();
+      return {
+        status: 'refused',
+        identity: id,
+        reason: 'approval',
+        detail: `${approved.code}: ${approved.reason} Nothing was activated.`,
+      };
     }
     try {
       appendLedger(ledger, {

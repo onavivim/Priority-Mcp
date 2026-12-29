@@ -11,6 +11,7 @@ import type { SdkProcStep, SdkWorkerJob, WebSdkModule } from '../../src/lib/sdk/
 import { runJeDraft } from '../../src/services/accounting/je-draft.js';
 import { runJePost } from '../../src/services/accounting/je-post.js';
 import { runJeRound } from '../../src/services/accounting/je-round.js';
+import { extractOobCode, notifyOutOfBand } from './private-notifier.js';
 import { SYNTHETIC_WORLD } from './world.js';
 
 const tempDirs: string[] = [];
@@ -39,13 +40,6 @@ function makeWriteConfig(stateDir: string, extraEnv: Record<string, string> = {}
     priorityDemo: false,
     accounting,
   } as Config;
-}
-
-function extractOobCode(filePath: string): string {
-  const txt = readFileSync(filePath, 'utf8');
-  const m = /^code=([A-Z2-9-]+)$/m.exec(txt);
-  if (!m) throw new Error('No code in out-of-band approval file');
-  return m[1];
 }
 
 function parseQuery(query: unknown): Record<string, unknown> {
@@ -221,7 +215,7 @@ describe('Phase 3: FX journal drafts (acct_je_draft fx), acct_je_round, and acct
         ],
         dryRun: false,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
 
     expect(created.status).toBe('done');
@@ -239,7 +233,7 @@ describe('Phase 3: FX journal drafts (acct_je_draft fx), acct_je_round, and acct
         explicitLocalAmountsProvided: true,
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(forbiddenPlug.status).toBe('refused');
     expect(forbiddenPlug.refusal?.code).toBe('FX_PLUG_FORBIDDEN_WITH_EXPLICIT_LOCAL');
@@ -253,7 +247,7 @@ describe('Phase 3: FX journal drafts (acct_je_draft fx), acct_je_round, and acct
         expectedFncRef: 'FX20260401',
         dryRun: false,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(rounded.status).toBe('done');
     expect(rounded.verified).toBe(true);
@@ -274,7 +268,7 @@ describe('Phase 3: FX journal drafts (acct_je_draft fx), acct_je_round, and acct
         expectedFncRef: 'FX20260401',
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(tooLarge.status).toBe('refused');
     expect(tooLarge.refusal?.code).toBe('FX_ROUNDING_EXCEEDS_CAP');
@@ -407,7 +401,7 @@ describe('Phase 3: FX journal drafts (acct_je_draft fx), acct_je_round, and acct
         items: [{ fncnum: 'T1000*', expectedFncRef: 'BL00000000000001', expectedTotal: '250.00' }],
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(badWild.status).toBe('refused');
     expect(badWild.refusal?.code).toBe('NOT_TEMPORARY_DRAFT');
@@ -431,7 +425,7 @@ describe('Phase 3: FX journal drafts (acct_je_draft fx), acct_je_round, and acct
         ],
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(overCap.status).toBe('refused');
     expect(overCap.refusal?.code).toBe('BATCH_LIMIT_EXCEEDED');
@@ -450,13 +444,13 @@ describe('Phase 3: FX journal drafts (acct_je_draft fx), acct_je_round, and acct
         ],
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(preview.status).toBe('preview');
     expect(preview.nextAction).toBe('needs-approval');
-    const approval = preview.approval as { approvalCode?: string; outOfBandChannel: string };
+    const approval = preview.approval as { approvalCode?: string };
     expect(approval.approvalCode).toBeUndefined();
-    const oobCode = extractOobCode(approval.outOfBandChannel);
+    const oobCode = extractOobCode(approval);
 
     // 4. First test dialog drift: extra editable field MUST cancel CLOSEFNC without posting!
     extraDialogField = true;
@@ -474,7 +468,7 @@ describe('Phase 3: FX journal drafts (acct_je_draft fx), acct_je_round, and acct
         dryRun: false,
         approvalCode: oobCode,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(cancelledRes.status).toBe('cancelled');
     expect(cancelCalled).toBe(true);
@@ -498,11 +492,9 @@ describe('Phase 3: FX journal drafts (acct_je_draft fx), acct_je_round, and acct
         ],
         dryRun: true,
       },
-      { stateDir: stateDir2, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir: stateDir2, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
-    const oobCode2 = extractOobCode(
-      (preview2.approval as { outOfBandChannel: string }).outOfBandChannel,
-    );
+    const oobCode2 = extractOobCode(preview2.approval);
 
     const doneRes = await runJePost(
       fakeClient,
@@ -518,7 +510,7 @@ describe('Phase 3: FX journal drafts (acct_je_draft fx), acct_je_round, and acct
         dryRun: false,
         approvalCode: oobCode2,
       },
-      { stateDir: stateDir2, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir: stateDir2, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
 
     expect(doneRes.status).toBe('done');

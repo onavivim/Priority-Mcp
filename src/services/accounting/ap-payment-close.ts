@@ -200,6 +200,7 @@ export async function runApPaymentClose(
         }
 
         const seen = new Set<string>();
+        const references = new Set<string>();
         const checkedItems: CheckedApCloseItem[] = [];
         const allDates = new Set<string>();
         let totalBatchCents = 0n;
@@ -208,18 +209,20 @@ export async function runApPaymentClose(
           const ivnum = raw.ivnum.trim();
           const booknum = raw.booknum.trim();
           const accName = raw.accName.trim();
-          if (seen.has(ivnum)) {
+          const reference = JSON.stringify([accName, booknum]);
+          if (seen.has(ivnum) || references.has(reference)) {
             return {
               kind: 'refused',
               outcome: {
                 refusal: {
                   code: 'DUPLICATE_BATCH_ITEM',
-                  detail: `Payment draft '${ivnum}' appears more than once in items[].`,
+                  detail: 'Duplicate payment draft or supplier reference in items[].',
                 },
               },
             };
           }
           seen.add(ivnum);
+          references.add(reference);
 
           let expectedTotalCents: bigint;
           try {
@@ -269,21 +272,69 @@ export async function runApPaymentClose(
             maxPages: 5,
             cache: false,
           });
-          const finalHit = qRes.rows.find(
-            (r) =>
-              !TEMP_DOC_RE.test(String(r.IVNUM ?? '').trim()) &&
-              String(r.FINAL ?? '').toUpperCase() === 'Y',
-          );
-          const draftRow = qRes.rows.find((r) => String(r.IVNUM ?? '').trim() === ivnum);
-          if (!draftRow && finalHit && i.items.length === 1) {
+          if (!qRes.complete) {
             return {
-              kind: 'already-done',
-              previewSummary: {
-                draftIvnum: ivnum,
-                finalIvnum: String(finalHit.IVNUM ?? '').trim(),
-                fncnum: String(finalHit.FNCNUM ?? '').trim() || null,
-                booknum,
-                total: formatCents(fieldCents(finalHit.TOTPRICE)),
+              kind: 'refused',
+              outcome: {
+                nextAction: 'retry-read',
+                refusal: {
+                  code: 'PAYMENT_READ_INCOMPLETE',
+                  detail: `QINVOICES read for BOOKNUM='${booknum}' was incomplete; refusing to decide on a partial read.`,
+                },
+              },
+            };
+          }
+          const draftRow = qRes.rows.find((r) => String(r.IVNUM ?? '').trim() === ivnum);
+          const supplierFinals = qRes.rows.filter((r) => {
+            const iv = String(r.IVNUM ?? '').trim();
+            return (
+              r !== draftRow &&
+              iv.length > 0 &&
+              !TEMP_DOC_RE.test(iv) &&
+              String(r.FINAL ?? '').toUpperCase() === 'Y' &&
+              String(r.ACCNAME ?? '').trim() === accName
+            );
+          });
+          const describeFinals = () =>
+            supplierFinals
+              .map(
+                (r) =>
+                  `${String(r.IVNUM ?? '').trim()} (TOTPRICE=${formatCents(fieldCents(r.TOTPRICE))})`,
+              )
+              .join(', ');
+          if (!draftRow && supplierFinals.length > 0 && i.items.length === 1) {
+            const hit = supplierFinals[0];
+            if (supplierFinals.length === 1 && fieldCents(hit.TOTPRICE) === expectedTotalCents) {
+              return {
+                kind: 'already-done',
+                previewSummary: {
+                  draftIvnum: ivnum,
+                  finalIvnum: String(hit.IVNUM ?? '').trim(),
+                  fncnum: String(hit.FNCNUM ?? '').trim() || null,
+                  booknum,
+                  accName,
+                  total: formatCents(fieldCents(hit.TOTPRICE)),
+                },
+              };
+            }
+            return {
+              kind: 'refused',
+              outcome: {
+                refusal: {
+                  code: 'PAYMENT_FINAL_MISMATCH',
+                  detail: `Payment draft '${ivnum}' is gone, but the final payment(s) with BOOKNUM='${booknum}' for '${accName}' do not match exactly one document of ${formatCents(expectedTotalCents)}: ${describeFinals()}. Reconcile in Priority before retrying.`,
+                },
+              },
+            };
+          }
+          if (draftRow && supplierFinals.length > 0) {
+            return {
+              kind: 'refused',
+              outcome: {
+                refusal: {
+                  code: 'PAYMENT_ALREADY_FINAL_FOR_BOOKNUM',
+                  detail: `A final payment with BOOKNUM='${booknum}' for '${accName}' already exists (${describeFinals()}); closing '${ivnum}' would pay the supplier twice. Delete the draft or reconcile in Priority.`,
+                },
               },
             };
           }
@@ -476,7 +527,14 @@ export async function runApPaymentClose(
             ),
           },
           dates: [...allDates].sort(),
-          lockClaims: checkedItems.map((it) => entityLockClaim('draft-id', company, it.ivnum)),
+          lockClaims: checkedItems.flatMap((it) => [
+            entityLockClaim('draft-id', company, it.ivnum),
+            entityLockClaim(
+              'event',
+              company,
+              JSON.stringify(['ap-payment', it.accName, it.booknum]),
+            ),
+          ]),
           scopeKey:
             checkedItems.length === 1
               ? checkedItems[0].scopeKey

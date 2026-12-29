@@ -254,6 +254,14 @@ function deps(sdk: WebSdkModule, ledgerDir = mkdtempSync(join(tmpdir(), 'close-'
   const ledgerPath = join(ledgerDir, 'ledger.jsonl');
   let clock = Date.parse('2026-11-04T10:00:00.000Z');
   return {
+    approval: {
+      delivery: 'elicit' as const,
+      isDemo: false,
+      companyScope: 'fixture',
+      configRevision: 'test',
+      stateDir: ledgerDir,
+      elicitApproval: async () => ({ approved: true }),
+    },
     session: () => session,
     ledgerPath,
     now: () => clock,
@@ -784,7 +792,7 @@ describe('priority_close_invoice tool', () => {
       tool: (name: string, _desc: string, schema: z.ZodRawShape, fn: Handler) =>
         handlers.set(name, (p) => fn(z.object(schema).parse(p))),
     } as unknown as McpServer;
-    registerCloseInvoiceTool(server, client(), config, deps(sdk));
+    registerCloseInvoiceTool(server, client(), { ...config, priorityDemo: true }, deps(sdk));
     return async (p: unknown) => {
       const h = handlers.get('priority_close_invoice');
       if (!h) throw new Error('tool not registered');
@@ -829,7 +837,24 @@ describe('priority_close_invoice tool', () => {
     call = harness(
       fakeSdk({ steps: [{ type: 'message', messagetype: 'error', message: 'x' }] }).sdk,
     );
-    const unknown = await call({ ...T9308, dryRun: false });
+    const preview = await call(T9308);
+    expect(await call({ ...T9308, dryRun: false })).toMatchObject({
+      status: 'refused',
+      reason: 'approval',
+    });
+    expect(
+      await call({
+        ...T9308,
+        dryRun: false,
+        allowSiblingDrafts: true,
+        approvalCode: preview.approval.approvalCode,
+      }),
+    ).toMatchObject({ status: 'refused', reason: 'approval' });
+    const unknown = await call({
+      ...T9308,
+      dryRun: false,
+      approvalCode: preview.approval.approvalCode,
+    });
     expect(unknown).toMatchObject({
       status: 'unknown',
       acknowledged: false,

@@ -67,6 +67,9 @@ const ODATA_WORDS = new Set([
   'EXPAND',
 ]);
 const SYSTEM_SEGMENTS = new Set(['$COUNT', '$VALUE', '$REF']);
+/** Same ceiling as priority_query's `top`. */
+export const MAX_TOP = 1000;
+const MAX_EXPAND_DEPTH = 2;
 
 export interface FieldRef {
   entity: string;
@@ -245,7 +248,7 @@ export function prepareRawOData(
     const body = query.startsWith('?') ? query.slice(1) : query;
     if (body !== body.trim()) return { ok: false, detail: 'query' };
     const built = parseQuery(body, root, extraForms, fields, flags);
-    if (built === null) return { ok: false, detail: 'query' };
+    if (built === null) return { ok: false, detail: flags.rejected ?? 'query' };
     parsedQuery = built;
     root = forms[0];
   }
@@ -273,6 +276,17 @@ export function prepareRawOData(
 interface QueryFlags {
   searches: boolean;
   options: string[];
+  /** Why the query was refused, when a limit rather than a parse error refused it. */
+  rejected?: string;
+}
+
+function topWithinLimit(key: string, value: string, flags: QueryFlags): boolean {
+  if (!/^\d+$/.test(value)) return false;
+  if (key === '$top' && Number(value) > MAX_TOP) {
+    flags.rejected = `$top exceeds ${MAX_TOP}`;
+    return false;
+  }
+  return true;
 }
 
 /** A system option name. Encoded, repeated, or padded keys are rejected. */
@@ -370,7 +384,7 @@ function parseQuery(
       if (!parseExpression(value, root, forms, fields)) return null;
       parts.push(`${key}=${encodeURIComponent(value)}`);
     } else if (key === '$top' || key === '$skip') {
-      if (!/^\d+$/.test(value)) return null;
+      if (!topWithinLimit(key, value, flags)) return null;
       parts.push(`${key}=${value}`);
     } else if (key === '$count') {
       if (value !== 'true' && value !== 'false') return null;
@@ -569,7 +583,12 @@ function parseExpand(
   forms: string[],
   fields: FieldRef[],
   flags: QueryFlags,
+  depth = 1,
 ): string | null {
+  if (depth > MAX_EXPAND_DEPTH) {
+    flags.rejected = `$expand nested deeper than ${MAX_EXPAND_DEPTH} levels`;
+    return null;
+  }
   const items = splitOutside(value, ',');
   if (!items || items.some((item) => !item.trim())) return null;
   const rebuilt: string[] = [];
@@ -600,7 +619,7 @@ function parseExpand(
       seen.add(key);
       if (key === '$search') flags.searches = true;
       if (key === '$expand') {
-        const nested = parseExpand(rawPiece, forms, fields, flags);
+        const nested = parseExpand(rawPiece, forms, fields, flags, depth + 1);
         if (!nested) return null;
         builtOptions.push(`$expand=${nested}`);
         continue;
@@ -619,7 +638,7 @@ function parseExpand(
         if (!clause) return null;
         builtOptions.push(`$orderby=${clause}`);
       } else if (key === '$top' || key === '$skip') {
-        if (!/^\d+$/.test(raw)) return null;
+        if (!topWithinLimit(key, raw, flags)) return null;
         builtOptions.push(`${key}=${raw}`);
       } else if (key === '$count') {
         if (raw !== 'true' && raw !== 'false') return null;

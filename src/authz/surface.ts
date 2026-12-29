@@ -8,6 +8,9 @@ import {
   hasReadAccess,
   hasUsableEntityGrant,
 } from './evaluate.js';
+import { ceilingFieldRules } from './ceiling.js';
+import { fieldDenyGrants } from './evaluate.js';
+import { fieldHidden, fieldRulesFromGrants } from './fields.js';
 import { redactResourceText, redactSecrets } from './redact.js';
 import type { AuthzStore } from './store.js';
 import type { Principal } from './types.js';
@@ -104,6 +107,41 @@ export function beginToolCall(
   } catch {
     writeAudit(auth, principal, 'tool', name, args, 'deny', 'default_deny', 'denied', started);
     return { continue: false, result: deniedToolResult('default_deny', name) };
+  }
+  // Use only synchronized column names. The normal describe handler samples a live record.
+  if (
+    !decision.allow &&
+    decision.reason === 'row_scope_unknown' &&
+    name === 'priority_describe_form' &&
+    principal.ceiling?.fieldsKnown &&
+    principal.ceiling.rowScopeUnverified
+  ) {
+    const form = String((args as { form?: string })?.form ?? '').toUpperCase();
+    const rules = [
+      ...ceilingFieldRules(principal.ceiling, false),
+      ...fieldRulesFromGrants(fieldDenyGrants(principal)),
+    ];
+    const fields = auth.store
+      .syncedColumns(form)
+      .filter((x) => !fieldHidden(x, form, rules))
+      .map((name) => ({ name }));
+    if (fields.length) {
+      const payload = {
+        form,
+        fields,
+        fieldCount: fields.length,
+        source: 'PRIVFORM',
+        sampleAvailable: false,
+      };
+      writeAudit(auth, principal, 'tool', name, args, 'allow', 'column_metadata', 'ok', started);
+      return {
+        continue: false,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(payload) }],
+          structuredContent: payload,
+        },
+      };
+    }
   }
   if (!decision.allow) {
     writeAudit(

@@ -8,6 +8,7 @@ import { loginSourceKey } from './ip.js';
 import { priorityLoginKey } from './login-key.js';
 import { redactArgs } from './redact.js';
 import { hashToken, newApiToken, tokenPrefix } from './tokens.js';
+import type { PriorityMenuEntry } from './types.js';
 import {
   type AuditInput,
   AuthzError,
@@ -635,6 +636,20 @@ export class AuthzStore {
    * A non-admin who is still unbound is denied at call time until an admin links them.
    */
   private migratePriorityCeiling() {
+    this.db.exec(
+      'CREATE TABLE IF NOT EXISTS priority_column_snapshot (id INTEGER PRIMARY KEY CHECK(id=1), schema_json TEXT NOT NULL) STRICT',
+    );
+    this.db.exec(`CREATE TABLE IF NOT EXISTS priority_screen_choices (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      login_key TEXT NOT NULL, form TEXT NOT NULL,
+      choice TEXT NOT NULL CHECK(choice IN ('block','read')),
+      PRIMARY KEY(user_id,login_key,form)
+    ) STRICT`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS priority_menu_snapshots (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      login_key TEXT NOT NULL,
+      entries TEXT NOT NULL
+    ) STRICT`);
     const userColumns = this.db.prepare('PRAGMA table_info(users)').all() as Array<{
       name?: string;
     }>;
@@ -726,9 +741,44 @@ export class AuthzStore {
         'ALTER TABLE mcp_policy ADD COLUMN manual_permissions INTEGER NOT NULL DEFAULT 0',
       );
     }
+    if (!policyColumns.some((column) => column.name === 'mirror_priority_read')) {
+      this.db.exec(
+        'ALTER TABLE mcp_policy ADD COLUMN mirror_priority_read INTEGER NOT NULL DEFAULT 0',
+      );
+    }
     this.db.exec(
       'INSERT OR IGNORE INTO mcp_policy (id, allow_unknown_fields, manual_permissions) VALUES (1, 0, 0)',
     );
+  }
+
+  saveColumnSchema(schema: Record<string, string[]>) {
+    this.db
+      .prepare('INSERT OR REPLACE INTO priority_column_snapshot(id,schema_json) VALUES(1,?)')
+      .run(JSON.stringify(schema));
+  }
+
+  syncedColumns(form: string): string[] {
+    const snapshot = this.db
+      .prepare('SELECT schema_json FROM priority_column_snapshot WHERE id=1')
+      .get() as Row | undefined;
+    if (!snapshot) return [];
+    const schema = JSON.parse(String(snapshot.schema_json));
+    return Object.hasOwn(schema, form) && Array.isArray(schema[form]) ? schema[form] : [];
+  }
+
+  hasColumnSchema(): boolean {
+    return !!this.db.prepare('SELECT id FROM priority_column_snapshot WHERE id=1').get();
+  }
+
+  mirrorPriorityRead(): boolean {
+    const row = this.db.prepare('SELECT mirror_priority_read FROM mcp_policy WHERE id=1').get() as
+      | Row
+      | undefined;
+    return Number(row?.mirror_priority_read ?? 0) === 1;
+  }
+
+  enablePriorityReadMirror() {
+    this.db.prepare('UPDATE mcp_policy SET mirror_priority_read=1 WHERE id=1').run();
   }
 
   /** Off unless an admin turns it on. Applies to every person on this server. */
@@ -1676,6 +1726,13 @@ export class AuthzStore {
     const loginKey = priorityLoginKey(login);
     const username = usernameForLogin(login);
     const byLogin = this.userByLoginKey(loginKey);
+    if (
+      this.hasColumnSchema() &&
+      byLogin &&
+      byLogin.priorityLogin !== login &&
+      byLogin.priorityUserId !== input.priorityUserId
+    )
+      throw new AuthzError(409, 'Priority identity conflict');
     const byName = this.userByUsername(username) ?? this.userByUsernameFold(username);
     if (byName && byLogin && byName.id !== byLogin.id) {
       throw new AuthzError(409, 'That username is already linked to a different Priority user.');
@@ -1881,6 +1938,42 @@ export class AuthzStore {
         const restriction = field.restriction === 'readonly' ? 'readonly' : 'hidden';
         insertField.run(userId, form, name, restriction);
       }
+  }
+
+  replacePriorityMenu(userId: string, login: string, entries: PriorityMenuEntry[]) {
+    this.db
+      .prepare(`INSERT INTO priority_menu_snapshots (user_id, login_key, entries)
+      VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET
+        login_key=excluded.login_key, entries=excluded.entries`)
+      .run(userId, priorityLoginKey(login), JSON.stringify(entries));
+  }
+
+  screenChoices(user: UserRecord) {
+    const rows = this.db
+      .prepare('SELECT form,choice FROM priority_screen_choices WHERE user_id=? AND login_key=?')
+      .all(user.id, priorityLoginKey(user.priorityLogin));
+    return new Map(rows.map((row) => [String(row.form), String(row.choice)]));
+  }
+
+  setScreenChoices(user: UserRecord, forms: string[], action: 'block' | 'read' | 'reset') {
+    const stmt = this.db.prepare(
+      action === 'reset'
+        ? 'DELETE FROM priority_screen_choices WHERE user_id=? AND login_key=? AND form=?'
+        : 'INSERT OR REPLACE INTO priority_screen_choices(user_id, login_key, form, choice) VALUES(?,?,?,?)',
+    );
+    const login = priorityLoginKey(user.priorityLogin);
+    for (const form of forms) {
+      if (action === 'reset') stmt.run(user.id, login, form);
+      else stmt.run(user.id, login, form, action);
+    }
+  }
+
+  priorityMenuFor(user: UserRecord): PriorityMenuEntry[] {
+    if (!user.formsKnown || !user.priorityLogin) return [];
+    const row = this.db
+      .prepare('SELECT entries FROM priority_menu_snapshots WHERE user_id=? AND login_key=?')
+      .get(user.id, priorityLoginKey(user.priorityLogin)) as Row | undefined;
+    return row ? (JSON.parse(String(row.entries)) as PriorityMenuEntry[]) : [];
   }
 
   replaceApiForms(names: readonly string[]) {
@@ -2382,12 +2475,26 @@ export class AuthzStore {
       apiForms: names ? new Set(names) : null,
       forms,
       formsKnown: user.formsKnown,
+      rowScopeUnverified: this.mirrorPriorityRead(),
       fields: this.fieldCeilingFor(user.id),
       fieldsKnown: user.fieldsKnown,
     };
   }
 
   private principalFor(user: UserRecord): Principal {
+    const mirrorPriorityRead = this.mirrorPriorityRead();
+    const ceiling = user.ceilingEnforced ? this.loadCeiling(user) : undefined;
+    if (ceiling && mirrorPriorityRead) {
+      // Never add forms to the imported ceiling. A local read only clears a block.
+      const filtered = new Map(ceiling.forms);
+      for (const [form, choice] of this.screenChoices(user)) {
+        if (choice === 'block') filtered.delete(form);
+      }
+      ceiling.forms = filtered;
+      if (!user.priorityActive || this.lastSync()?.status === 'failed')
+        ceiling.syncStatus = 'failed';
+      if (user.fieldsStale) ceiling.fieldsKnown = false;
+    }
     const roles = this.rolesForUser(user.id);
     const roleGrants = roles.flatMap((role) =>
       this.permissionsFor('role', role.id).map(({ effect, scope, value }) => ({
@@ -2410,10 +2517,11 @@ export class AuthzStore {
       roleGrants,
       userGrants,
       priorityLogin: user.priorityLogin,
-      ceiling: user.ceilingEnforced ? this.loadCeiling(user) : undefined,
+      ceiling,
+      mirrorPriorityRead,
       strictUnlinked: !user.ceilingEnforced,
-      allowUnknownFields: this.allowUnknownFields(),
-      manualPermissions: this.manualPermissions(),
+      allowUnknownFields: !mirrorPriorityRead && this.allowUnknownFields(),
+      manualPermissions: !mirrorPriorityRead && this.manualPermissions(),
     };
   }
 

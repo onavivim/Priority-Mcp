@@ -1,4 +1,14 @@
 export const styles = `
+.branch-dialog { position:fixed; inset:auto; margin:0; width:min(310px,calc(100vw - 16px)); max-height:calc(100vh - 16px); padding:0; background:var(--card); color:var(--ink); border:1px solid var(--line); border-radius:14px; box-shadow:var(--shadow); }
+.branch-dialog::backdrop { background:rgb(27 43 40 / 18%); }
+.branch-dialog form { display:grid; gap:6px; padding:16px; }
+.branch-dialog strong { overflow-wrap:anywhere; font-size:1.1rem; }
+.branch-dialog p { margin:0 0 8px; font-size:.9rem; }
+.branch-dialog button { text-align:start; color:var(--ink); background:var(--paper); border:0; }
+.branch-dialog button[value=read] { color:var(--accent); background:var(--accent-soft); }
+.branch-dialog button[value=block] { color:var(--danger); background:var(--danger-soft); }
+.branch-dialog button:is(:hover,:focus-visible), .priv-leaf > .priv-row:focus-visible { outline:2px solid var(--accent); }
+
 :root {
   color-scheme: light;
   --ink: #1c2430;

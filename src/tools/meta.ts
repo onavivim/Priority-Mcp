@@ -10,6 +10,14 @@ import { filterForms, probeForm } from '../lib/forms.js';
 import { knowledgeFor } from '../lib/schema-service.js';
 import { textResult } from '../lib/write-guard.js';
 
+const DEFAULT_RAW_TOP = 100;
+
+/** A raw list without `$top` would ask Priority for the whole table. */
+export function withDefaultTop(query: string | undefined): string {
+  if (query && /[?&]\$top=/.test(query)) return query;
+  return query ? `${query}&$top=${DEFAULT_RAW_TOP}` : `?$top=${DEFAULT_RAW_TOP}`;
+}
+
 /**
  * Fetch the $metadata CSDL document, in whichever representation Priority feels like sending.
  *
@@ -257,6 +265,7 @@ Priority permission.`,
 ⚠️ POWER USER TOOL — use with caution. Allows running arbitrary OData queries.
 Only use this when the pre-built tools don't cover your use case.
 The query is parsed and rebuilt before it is sent. Encoded names, nested expands, and unknown options are rejected.
+A list without $top returns at most 100 rows. $top above 1000 and $expand nested more than 2 levels deep are rejected.
 
 Example: entity="CUSTOMERS", query="?$filter=CUSTBALANCE gt 5000&$select=CUSTNAME,CUSTDES&$top=10"`,
     {
@@ -279,7 +288,7 @@ Example: entity="CUSTOMERS", query="?$filter=CUSTBALANCE gt 5000&$select=CUSTNAM
           const result = await client.get(prepared.entity, prepared.key, prepared.query);
           return textResult(result);
         }
-        const result = await client.list(prepared.entity, prepared.query);
+        const result = await client.list(prepared.entity, withDefaultTop(prepared.query));
         return textResult({ value: result.value, count: result.value.length });
       } catch (err) {
         throw toMcpError(err);

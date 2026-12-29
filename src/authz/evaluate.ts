@@ -19,6 +19,7 @@ import type { Decision, Grant, Principal } from './types.js';
  * Authorization is default-deny.
  *
  * Merged grants: a user grant replaces every role grant with the same scope and value.
+ * Mirror mode replaces screen allows with the Priority ceiling. Screen denies still win.
  * Then, in order:
  *  1. An explicit tool deny wins.
  *  2. The access level is required. A tool grant does not replace it.
@@ -43,6 +44,24 @@ export function effectiveGrants(principal: Principal): Grant[] {
   }
   for (const grant of principal.userGrants) {
     map.set(grantKey(grant), normalizeGrant(grant));
+  }
+  if (principal.mirrorPriorityRead) {
+    for (const [key, grant] of map) {
+      if (grant.scope === 'entity' && grant.effect === 'allow') map.delete(key);
+    }
+    for (const grant of principal.roleGrants) {
+      if (grant.scope === 'entity' && grant.effect === 'deny')
+        map.set(grantKey(grant), normalizeGrant(grant));
+    }
+    const ceiling = principal.ceiling;
+    if (ceiling?.formsKnown && ceiling.syncStatus !== 'failed' && ceiling.syncStatus !== 'never') {
+      const read: Grant = { scope: 'access', effect: 'allow', value: 'read' };
+      map.set(grantKey(read), read);
+      for (const form of ceiling.forms.keys()) {
+        const screen: Grant = { scope: 'entity', effect: 'allow', value: form };
+        map.set(grantKey(screen), screen);
+      }
+    }
   }
   return [...map.values()];
 }
@@ -70,7 +89,7 @@ export function decide(
   const grants = effectiveGrants(principal);
   const meta = classify(tool);
   const listOnly = options?.listOnly === true;
-  const readOnly = options?.readOnly === true;
+  const readOnly = options?.readOnly === true || principal.mirrorPriorityRead === true;
 
   if (
     grants.some(
@@ -163,7 +182,13 @@ export function decide(
       return { allow: false, reason: 'field_denied', detail: field.name };
     }
   }
-  const hidden = deniedFieldUse(args, fieldEntities, rules, meta.operation !== 'read');
+  const hidden = deniedFieldUse(
+    args,
+    fieldEntities,
+    rules,
+    meta.operation !== 'read',
+    ['priority_add_line', 'priority_update_line', 'priority_delete_line'].includes(tool),
+  );
   if (hidden) return { allow: false, reason: 'field_denied', detail: hidden };
   if (rules.length > 0 && resolved.searches) {
     return { allow: false, reason: 'field_denied', detail: '$search' };
@@ -181,6 +206,17 @@ export function decide(
     resolved.canonicalQuery,
   );
   if (unread) return unread;
+  // The shared Priority 24.1 login cannot establish the caller's row scope.
+  // Check screen and column denials first so the audit preserves their specific reason.
+  if (
+    !listOnly &&
+    principal.ceiling?.rowScopeUnverified &&
+    meta.operation === 'read' &&
+    !localHealthcheck(tool, args, false) &&
+    !['priority_list_forms', 'priority_list_entities', 'priority_get_capabilities'].includes(tool)
+  ) {
+    return { allow: false, reason: 'row_scope_unknown' };
+  }
   if (!listOnly && printBlocked(tool, args, fieldEntities, grants, rules)) {
     return { allow: false, reason: 'print_blocked', detail: fieldEntities.join(',') };
   }
@@ -259,7 +295,7 @@ const COLUMN_SELECT_TOOLS = new Set([
  * Column privileges were not read and the server switch is off.
  * A read that would return every column is denied. A read is allowed only when
  * it names a non-empty column list and every named column has an explicit field allow.
- * Curated tools cannot name columns, so they stay hidden. Writes are denied earlier.
+ * Mirrored users discover read tools by screen. Execution still requires verified columns. Writes are denied earlier.
  */
 function unreadColumnRead(
   principal: Principal,
@@ -281,7 +317,8 @@ function unreadColumnRead(
   const business = entities.filter((form) => form !== '*');
   if (business.length === 0) return undefined;
   if (listOnly || !COLUMN_SELECT_TOOLS.has(tool)) {
-    if (listOnly && COLUMN_SELECT_TOOLS.has(tool)) return undefined;
+    if (listOnly && (principal.mirrorPriorityRead || COLUMN_SELECT_TOOLS.has(tool)))
+      return undefined;
     return { allow: false, reason: 'fields_unknown', detail: 'unfiltered' };
   }
   const selected =

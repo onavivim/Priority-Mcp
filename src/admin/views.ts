@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type {
   AuditRecord,
   PermissionRecord,
@@ -13,6 +14,9 @@ import {
   type TreeScreen,
   accessAllowsWrite,
   buildPrivilegeTree,
+  decorateScreenTree,
+  descendantMarks,
+  rollupMarks,
 } from './screen-tree.js';
 
 const NOTICES: Record<string, string> = {
@@ -57,9 +61,12 @@ export interface FieldToggle {
 }
 
 export interface PersonAccess {
+  branchReady?: boolean;
   readOnly: boolean;
   canWrite: boolean;
   screens: ScreenToggle[];
+  priorityMenu?: TreeScreen[];
+  mirrorPriorityRead?: boolean;
   fields: FieldToggle[];
   others: { id: string; label: string }[];
   pending: { login: string; displayName: string }[];
@@ -78,6 +85,7 @@ export interface HomeInfo {
   confirmSync: boolean;
   allowUnknownFields: boolean;
   manualPermissions: boolean;
+  mirrorPriorityRead?: boolean;
   starScreens?: { kind: 'template' | 'person'; name: string }[];
 }
 
@@ -129,7 +137,7 @@ export function shell(
       ${link('/users', 'אנשים', current)}
       ${link('/roles', 'תבניות', current)}
       ${link('/audit', 'יומן', current)}
-    </nav><p class="side-note">כלום לא פתוח עד שפותחים אותו. כל אדם מקבל מפתח משלו. הסיסמה של פריוריטי נשארת בשרת.</p></aside>
+    </nav><p class="side-note">כל אדם מקבל מפתח משלו. הסיסמה של פריוריטי נשארת בשרת.</p></aside>
     <main id="main"><div class="topbar"><span class="muted">${esc(session.username)}</span>
       <form method="post" action="/logout">${csrfField(session.csrf)}<button class="secondary" type="submit">יציאה</button></form>
     </div>${notice(flash)}${body}</main></div>`;
@@ -184,7 +192,7 @@ export function dashboard(
   const syncBox = home.confirmSync
     ? confirmBox(
         'לעדכן עכשיו את האנשים מפריוריטי?',
-        'העדכון קורא את האנשים ואת מה שפריוריטי מרשה להם. אחר כך אי אפשר לפתוח כאן מסך שסגור שם. אם פריוריטי לא משתף את ההרשאות, הגישה תיחסם עד שזה יתוקן.',
+        'לאחר ייבוא תקין של ההרשאות האפקטיביות, המסכים המורשים יהיו זמינים לקריאה בלבד דרך החיבור, בכפוף להרשאות העמודות.',
         `<form method="post" action="/sync">${csrfField(session.csrf)}<button type="submit">כן, לעדכן</button></form>`,
         '/',
       )
@@ -192,7 +200,7 @@ export function dashboard(
   return shell(
     'בית',
     `<h1>בית</h1>
-    <p class="lede">כאן רואים אם פריוריטי מחובר, כמה אנשים יש, ומה קרה לאחרונה. מתחילים בעדכון האנשים, ואז פותחים לכל אחד רק את המסכים שהוא צריך.</p>
+    <p class="lede">בדקו אם פריוריטי מחובר ועדכנו את האנשים ואת ההרשאות שלהם.</p>
     ${home.readOnly ? '<p class="confirm">השרת במצב קריאה בלבד. אפשר לראות נתונים, אי אפשר לשנות אותם בפריוריטי.</p>' : ''}
     <div class="counts">
       <section class="card count"><h2>חיבור לפריוריטי</h2><strong class="status">${esc(connection)}</strong>
@@ -206,10 +214,10 @@ export function dashboard(
       <p class="muted">מי שלא מקושר לפריוריטי לא יכול לקבל מפתח. מי שכובה כאן נשאר כבוי גם אם מפעילים אותו אחר כך בפריוריטי — ההפעלה נעשית כאן.</p>
       ${syncBox}
     </section>
-    ${home.manualPermissions ? '<p class="error" role="alert">מצב הרשאות ידני פועל. הרשאות המסכים לא יובאו מפריוריטי. כל מסך וכל תת-מסך נפתח רק אם סימנתם אותו לאדם. עמודה שלא הוסתרה כאן גלויה. שינוי נתונים עדיין חסום כשהשרת במצב קריאה בלבד.</p>' : ''}
+    ${!home.mirrorPriorityRead && home.manualPermissions ? '<p class="error" role="alert">מצב הרשאות ידני פועל. הרשאות המסכים לא יובאו מפריוריטי. כל מסך וכל תת-מסך נפתח רק אם סימנתם אותו לאדם. עמודה שלא הוסתרה כאן גלויה. שינוי נתונים עדיין חסום כשהשרת במצב קריאה בלבד.</p>' : ''}
     ${starScreenWarning(home.manualPermissions, home.starScreens ?? [])}
-    ${manualPermissionsBox(session.csrf, home.manualPermissions)}
-    ${unknownFieldsBox(session.csrf, home.allowUnknownFields)}
+    ${home.mirrorPriorityRead ? '<p class="confirm">הרשאות המסכים מסונכרנות מפריוריטי לקריאה בלבד.</p>' : manualPermissionsBox(session.csrf, home.manualPermissions)}
+    ${home.mirrorPriorityRead ? '' : unknownFieldsBox(session.csrf, home.allowUnknownFields)}
     <section class="card"><h2>מה קרה לאחרונה</h2>${auditTable(recent)}</section>`,
     session,
     '/',
@@ -694,17 +702,24 @@ function privilegeTree(
   csrf: string,
   path: string,
   screens: TreeScreen[],
-  ctx: { readOnly: boolean; canWrite: boolean },
+  ctx: { readOnly: boolean; canWrite: boolean; priorityMenu?: TreeScreen[] },
 ): string {
   const tree = buildPrivilegeTree(screens, ctx);
+  const priorityNodes = decorateScreenTree(ctx.priorityMenu ?? [], ctx);
+  const mark = priorityNodes.length
+    ? rollupMarks(priorityNodes.flatMap(descendantMarks))
+    : tree.mark;
+  const content = priorityNodes.length
+    ? priorityNodes.map((screen) => screenNode(csrf, path, screen)).join('')
+    : tree.modules.map((module) => moduleBranch(csrf, path, module)).join('');
   return `${privilegeToolbar()}
     <div class="priv-tree" data-priv-tree data-read-only="${ctx.readOnly ? '1' : '0'}" data-can-write="${ctx.canWrite ? '1' : '0'}">
       <details class="priv-node priv-root" data-tree-node data-tree-kind="root" data-label="תפריט ראשי" data-code="" open>
         <summary class="priv-row">
-          ${privilegeMark(tree.mark)}
+          ${privilegeMark(mark)}
           <span class="priv-name"><strong>תפריט ראשי</strong></span>
         </summary>
-        <div class="priv-children">${tree.modules.map((module) => moduleBranch(csrf, path, module)).join('')}</div>
+        <div class="priv-children">${content}</div>
       </details>
     </div>`;
 }
@@ -719,10 +734,75 @@ function moduleBranch(csrf: string, path: string, module: ScreenModule): string 
     </details>`;
 }
 
+export function branchModel(user: UserRecord, access: PersonAccess) {
+  const children = access.priorityMenu?.length
+    ? access.priorityMenu
+    : buildPrivilegeTree(access.screens, access).modules.map((m) => ({
+        menu: true,
+        form: m.id,
+        label: m.label,
+        allowed: false,
+        locked: false,
+        note: '',
+        children: m.screens,
+      }));
+  const root: TreeScreen = {
+    menu: true,
+    form: '',
+    label: 'תפריט ראשי',
+    allowed: false,
+    locked: false,
+    note: '',
+    children,
+  };
+  const nodes: TreeScreen[] = [];
+  function visit(node: TreeScreen) {
+    nodes.push(node);
+    node.children?.forEach(visit);
+  }
+  visit(root);
+  const revision = createHash('sha256')
+    .update(
+      JSON.stringify([
+        user.id,
+        user.priorityLogin,
+        nodes.map((n) => [
+          n.menu,
+          n.form,
+          n.label,
+          n.children?.length,
+          n.ceilingAccess,
+          n.allowed,
+          n.note,
+        ]),
+      ]),
+    )
+    .digest('hex');
+  return { root, nodes, revision };
+}
+
+function branchDialog(csrf: string, path: string, user: UserRecord, access: PersonAccess) {
+  return `<p class="muted">לחצו לחיצה ימנית על ענף או מסך לשינוי הגישה. במקלדת לחצו Shift + F10.</p>
+    <dialog class="branch-dialog" aria-labelledby="branch-title">
+      <form method="post" action="${esc(path)}/branch">${csrfField(csrf)}
+        <input type="hidden" name="revision" value="${branchModel(user, access).revision}">
+        <input type="hidden" name="index">
+        <strong id="branch-title"></strong>
+        <p class="muted" data-branch-count></p>
+        <button type="submit" name="action" value="read">פתח לקריאה</button>
+        <button type="submit" name="action" value="block">חסום גישה</button>
+        <button type="submit" name="action" value="reset">שחזר לפי פריוריטי</button>
+        <button type="button" data-cancel>ביטול</button>
+      </form>
+    </dialog>`;
+}
+
 function screenSection(csrf: string, path: string, user: UserRecord, access: PersonAccess): string {
-  const manualNote = access.manualPermissions
-    ? 'כל מסך מתחיל סגור. פתיחת מסך לא פותחת את התת-מסכים. הסימון ליד כל שורה הוא הגישה בפועל.'
-    : 'אפשר לפתוח רק מסך שכבר פתוח לאדם הזה בפריוריטי. פריוריטי הוא תקרה: מסך נעול שם נשאר סגור גם אם מנסים לאפשר אותו כאן.';
+  const manualNote = access.mirrorPriorityRead
+    ? 'מסכים שמורשים בפריוריטי וזמינים לממשק נפתחים כאן לקריאה בלבד. מגבלות העמודות נבדקות בכל קריאה.'
+    : access.manualPermissions
+      ? 'כל מסך מתחיל סגור. פתיחת מסך לא פותחת את התת-מסכים. הסימון ליד כל שורה הוא הגישה בפועל.'
+      : 'אפשר לפתוח רק מסך שכבר פתוח לאדם הזה בפריוריטי. פריוריטי הוא תקרה: מסך נעול שם נשאר סגור גם אם מנסים לאפשר אותו כאן.';
   if (!user.ceilingEnforced) {
     return `<section class="card"><h2>מסכים</h2>
       <p class="empty">קודם מעדכנים את האנשים מפריוריטי. בלי זה אי אפשר לדעת אילו מסכים פתוחים לו שם, ולכן לא פותחים כאן כלום אוטומטית.</p>
@@ -757,12 +837,29 @@ function screenSection(csrf: string, path: string, user: UserRecord, access: Per
     : access.fields;
   return `<section class="card"><h2>מסכים</h2>
     <p class="muted">${manualNote}</p>
+    ${access.branchReady ? branchDialog(csrf, path, user, access) : ''}
+    ${access.priorityMenu?.length ? '<p class="muted">המבנה מפריוריטי. הפריטים בכל ענף מסודרים לפי שם.</p>' : ''}
     ${privilegeTree(csrf, path, access.screens, access)}
     ${leftover.length ? fieldForms(csrf, path, leftover) : ''}
   </section>`;
 }
 
 function screenNode(csrf: string, path: string, screen: ScreenToggle | TreeScreen): string {
+  if ('menu' in screen && screen.menu) {
+    if (!screen.children?.length) {
+      return `<div class="priv-row" data-tree-node data-tree-kind="module" data-label="${esc(screen.label)}" data-code="${esc(screen.form)}" data-mark="${esc(screen.mark ?? 'X')}">
+        ${privilegeMark(screen.mark ?? 'X')}
+        <span class="priv-name"><strong>${esc(screen.label)}</strong></span>
+      </div>`;
+    }
+    return `<details class="priv-node priv-module" data-tree-node data-tree-kind="module" data-label="${esc(screen.label)}" data-code="${esc(screen.form)}">
+      <summary class="priv-row">
+        ${privilegeMark(screen.mark ?? 'X')}
+        <span class="priv-name"><strong>${esc(screen.label)}</strong></span>
+      </summary>
+      <div class="priv-children">${(screen.children ?? []).map((child) => screenNode(csrf, path, child)).join('')}</div>
+    </details>`;
+  }
   const own =
     screen.ownMark ??
     screen.mark ??
@@ -776,7 +873,7 @@ function screenNode(csrf: string, path: string, screen: ScreenToggle | TreeScree
             ? 'R'
             : 'X');
   const mark = screen.mark ?? own;
-  const locked = screen.locked ? ' disabled' : '';
+  const locked = screen.locked || ('managed' in screen && screen.managed) ? ' disabled' : '';
   const lockNote = lockCaption(screen);
   const ceilingNote = ceilingCaption(screen);
   const enabled = screen.allowed && !screen.locked ? '1' : '0';

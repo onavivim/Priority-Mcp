@@ -83,6 +83,59 @@ export const clientScript = `(function () {
   var screenFilter = 'all';
   var screenTree = document.querySelector('[data-priv-tree]');
   var applyScreens = function () {};
+  var dialog = document.querySelector('.branch-dialog');
+  if (dialog && screenTree) {
+    var nodes = Array.from(screenTree.querySelectorAll('[data-tree-node]'));
+    var saved = /^#branch-([0-9]+)$/.exec(location.hash);
+    if (saved && nodes[Number(saved[1])]) {
+      var selected = nodes[Number(saved[1])];
+      for (var parent = selected.parentElement; parent && parent !== screenTree; parent = parent.parentElement) {
+        if (parent.tagName === 'DETAILS') parent.open = true;
+      }
+      var savedRow = selected.querySelector('.priv-row');
+      if (savedRow) {
+        savedRow.setAttribute('tabindex','-1');
+        savedRow.focus({preventScroll:true});
+        savedRow.scrollIntoView({block:'center'});
+      }
+    }
+    var branchForm = dialog.querySelector('form');
+    var branchTitle = dialog.querySelector('strong');
+    var countText = dialog.querySelector('[data-branch-count]');
+    function chooseBranch(event) {
+      var row = event.target.closest('.priv-row,.priv-toggle');
+      if (!row) return;
+      var node = row.closest('[data-tree-node]');
+      if (!node || !node.contains(row)) return;
+      event.preventDefault();
+      var codes = new Set();
+      [node].concat(Array.from(node.querySelectorAll('[data-screen]'))).forEach(function(item) {
+        if (item.hasAttribute('data-screen') && item.dataset.ceiling && item.dataset.locked === '0')
+          codes.add(item.dataset.code);
+      });
+      branchForm.elements.namedItem('index').value = String(nodes.indexOf(node));
+      branchTitle.textContent = node.dataset.label;
+      countText.textContent = codes.size ? codes.size + ' מסכים מורשים, כולל כל תתי הענפים גם אם סוננו' : 'אין מסכים מורשים בענף';
+      dialog.querySelectorAll('button[type=submit]').forEach(function(b){ b.disabled = !codes.size; });
+      dialog.showModal();
+      var rect = row.getBoundingClientRect();
+      var x = event.clientX || rect.right;
+      var y = event.clientY || rect.bottom;
+      dialog.style.left = Math.max(8, Math.min(x-dialog.offsetWidth, innerWidth-dialog.offsetWidth-8)) + 'px';
+      dialog.style.top = Math.max(8, Math.min(y, innerHeight-dialog.offsetHeight-8)) + 'px';
+    }
+    screenTree.querySelectorAll('.priv-leaf > .priv-row').forEach(function(row){ row.tabIndex = 0; });
+    screenTree.addEventListener('contextmenu', chooseBranch);
+    screenTree.addEventListener('keydown', function(event) {
+      if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) chooseBranch(event);
+    });
+    dialog.querySelector('[data-cancel]').onclick = function(){ dialog.close(); };
+    dialog.addEventListener('click', function(e){ if (e.target === dialog) dialog.close(); });
+    branchForm.addEventListener('submit', function(e){
+      if (!e.submitter || !window.confirm([e.submitter.textContent,branchTitle.textContent,countText.textContent,
+        'השינוי חל על המסכים בכל מקום שבו הם מופיעים אצל המשתמש הזה. להמשיך?'].join(' · '))) e.preventDefault();
+    });
+  }
   if (screenSearch || screenTree) {
     applyScreens = function () {
       var query = screenSearch ? String(screenSearch.value || '').trim().toLowerCase() : '';
@@ -240,9 +293,15 @@ export const clientScript = `(function () {
   function applyToggleResult(form, button, kind, params) {
     if (kind === 'screen') {
       var open = params.get('allowed') === '1';
-      paintToggle(button, open ? 'on' : 'off', open ? 'פתוח' : 'סגור');
-      setNamed(form, 'allowed', open ? '0' : '1');
-      refreshScreenMarks(form, open);
+      var peers = document.querySelectorAll('form[data-toggle="screen"]');
+      for (var i = 0; i < peers.length; i++) {
+        var code = peers[i].querySelector('input[name="form"]');
+        var peerButton = peers[i].querySelector('button[type="submit"]');
+        if (!code || code.value !== params.get('form') || !peerButton) continue;
+        paintToggle(peerButton, open ? 'on' : 'off', open ? 'פתוח' : 'סגור');
+        setNamed(peers[i], 'allowed', open ? '0' : '1');
+        refreshScreenMarks(peers[i], open);
+      }
       applyScreens();
       return;
     }

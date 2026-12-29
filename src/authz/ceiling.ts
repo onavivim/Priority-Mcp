@@ -80,7 +80,7 @@ export function ceilingFieldRules(
   ceiling: PriorityCeiling | undefined,
   writing: boolean,
 ): FieldRule[] {
-  if (!ceiling?.enforced || !ceiling.fieldsKnown) return [];
+  if (!ceiling?.enforced) return [];
   const rules: FieldRule[] = [];
   for (const field of ceiling.fields) {
     if (field.restriction !== 'hidden' && !(writing && field.restriction === 'readonly')) continue;

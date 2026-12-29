@@ -20,6 +20,7 @@ import { runJeDraft } from '../../src/services/accounting/je-draft.js';
 import { runJePost } from '../../src/services/accounting/je-post.js';
 import { runPeriodStatus } from '../../src/services/accounting/periods.js';
 import { runVatExport } from '../../src/services/accounting/vat-export.js';
+import { extractOobCode, notifyOutOfBand } from './private-notifier.js';
 import { SYNTHETIC_WORLD } from './world.js';
 
 const tempDirs: string[] = [];
@@ -96,13 +97,6 @@ function makeFakeClient(
   } as unknown as PriorityClient;
 }
 
-function extractOobCode(filePath: string): string {
-  const txt = readFileSync(filePath, 'utf8');
-  const m = /^code=([A-Z2-9-]+)$/m.exec(txt);
-  if (!m) throw new Error('No code in out-of-band approval file');
-  return m[1];
-}
-
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
@@ -160,6 +154,7 @@ describe('Phase 5: PCN874 export, bounded batching, payroll/recurring/opening, c
       {
         stateDir,
         exportDir: resolve(process.cwd(), 'tmp-exports'),
+        notifyOutOfBand,
         companyScope: SYNTHETIC_WORLD.company,
         runSdkJob: async () => ({
           ok: true,
@@ -181,6 +176,7 @@ describe('Phase 5: PCN874 export, bounded batching, payroll/recurring/opening, c
       {
         stateDir,
         exportDir,
+        notifyOutOfBand,
         companyScope: SYNTHETIC_WORLD.company,
         runSdkJob: async () => ({
           ok: true,
@@ -192,9 +188,7 @@ describe('Phase 5: PCN874 export, bounded batching, payroll/recurring/opening, c
       },
     );
     expect(preview.status).toBe('preview');
-    const code = extractOobCode(
-      (preview.approval as { outOfBandChannel: string }).outOfBandChannel,
-    );
+    const code = extractOobCode(preview.approval);
 
     const exactPcnText =
       'OUTPUT_VAT=180.00\nINPUT_VAT=90.00\nNET_VAT=90.00\nSALES_DOCS=1\nPURCHASE_DOCS=1\n';
@@ -207,6 +201,7 @@ describe('Phase 5: PCN874 export, bounded batching, payroll/recurring/opening, c
       {
         stateDir,
         exportDir,
+        notifyOutOfBand,
         companyScope: SYNTHETIC_WORLD.company,
         runSdkJob: async () => ({
           ok: true,
@@ -253,6 +248,7 @@ describe('Phase 5: PCN874 export, bounded batching, payroll/recurring/opening, c
       {
         stateDir: stateDir2,
         exportDir,
+        notifyOutOfBand,
         companyScope: SYNTHETIC_WORLD.company,
         runSdkJob: async () => ({
           ok: true,
@@ -263,7 +259,7 @@ describe('Phase 5: PCN874 export, bounded batching, payroll/recurring/opening, c
         }),
       },
     );
-    const code2 = extractOobCode((prev2.approval as { outOfBandChannel: string }).outOfBandChannel);
+    const code2 = extractOobCode(prev2.approval);
     const offByOneAgora = 'OUTPUT_VAT=180.01\nINPUT_VAT=90.00\nNET_VAT=90.01\n';
 
     const mismatch = await runVatExport(
@@ -273,6 +269,7 @@ describe('Phase 5: PCN874 export, bounded batching, payroll/recurring/opening, c
       {
         stateDir: stateDir2,
         exportDir,
+        notifyOutOfBand,
         companyScope: SYNTHETIC_WORLD.company,
         runSdkJob: async () => ({
           ok: true,
@@ -408,18 +405,16 @@ describe('Phase 5: PCN874 export, bounded batching, payroll/recurring/opening, c
       fakeClient,
       config,
       { items, dryRun: true },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(preview.status).toBe('preview');
-    const code = extractOobCode(
-      (preview.approval as { outOfBandChannel: string }).outOfBandChannel,
-    );
+    const code = extractOobCode(preview.approval);
 
     const res = await runJePost(
       fakeClient,
       config,
       { items, dryRun: false, approvalCode: code },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
 
     expect(res.status).toBe('unverified');
@@ -513,7 +508,7 @@ describe('Phase 5: PCN874 export, bounded batching, payroll/recurring/opening, c
         ],
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company },
     );
     expect(badOpening.status).toBe('refused');
     expect(badOpening.refusal?.code).toBe('OPENING_BANK_LINES_FORBIDDEN');
@@ -533,7 +528,7 @@ describe('Phase 5: PCN874 export, bounded batching, payroll/recurring/opening, c
         ],
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company },
     );
     expect(payPreview.status).toBe('preview');
     expect(payPreview.fncRef).toBe('PAY:202604');
@@ -552,7 +547,7 @@ describe('Phase 5: PCN874 export, bounded batching, payroll/recurring/opening, c
         ],
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company },
     );
     expect(recPreview.status).toBe('preview');
     expect(String(recPreview.fncRef)).toMatch(/^RC[A-Z2-7]{14}$/);

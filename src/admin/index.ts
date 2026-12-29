@@ -1,7 +1,6 @@
 import type { Server } from 'node:http';
 import { serve } from '@hono/node-server';
-import { readPriorityDirectory } from '../authz/priority-directory.js';
-import { applyPriorityDirectory } from '../authz/priority-sync.js';
+import { syncPriorityDirectory } from '../authz/priority-sync.js';
 import { AuthzStore, authzLimitsFromEnv } from '../authz/store.js';
 import { parseReadOnly } from '../config.js';
 import { createAdminApp } from './app.js';
@@ -28,11 +27,6 @@ const syncTimer =
 syncTimer?.unref();
 const server = serve({ fetch: app.fetch, hostname: config.host, port: config.port }, (info) => {
   console.info(`Priority MCP admin UI: http://${info.address}:${info.port}`);
-  if (config.host !== '127.0.0.1' && config.host !== '::1' && config.host !== 'localhost') {
-    console.info(
-      'Admin UI is reachable beyond loopback. Keep it on the office LAN and put TLS in front (PRIORITY_ADMIN_SECURE=1).',
-    );
-  }
   if (store.counts().admins === 0) {
     console.info('No admin account yet. Run npm run admin:setup in another terminal.');
   }
@@ -48,7 +42,7 @@ async function runScheduledSync(store: AuthzStore) {
   const source = prioritySourceFromEnv();
   if (!source) return;
   try {
-    const result = applyPriorityDirectory(store, await readPriorityDirectory(source));
+    const result = await syncPriorityDirectory(store, source);
     store.audit({
       userId: null,
       username: 'system',

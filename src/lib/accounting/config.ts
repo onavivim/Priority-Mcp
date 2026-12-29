@@ -274,6 +274,10 @@ export function loadAccountingConfig(
       mode: 'off',
       writerId: 'local',
       approvalDelivery: ctx.demo ? 'inline' : 'outofband',
+      stateKey:
+        ctx.transport === 'http'
+          ? env.PRIORITY_ACCOUNTING_STATE_KEY?.trim() || undefined
+          : undefined,
       localCurrency: 'ILS',
       jeReservedPatterns: [],
       programs: {},

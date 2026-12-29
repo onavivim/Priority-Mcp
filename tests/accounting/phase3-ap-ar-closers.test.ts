@@ -9,6 +9,7 @@ import type { SdkWorkerJob } from '../../src/lib/sdk/types.js';
 import { runApPaymentClose } from '../../src/services/accounting/ap-payment-close.js';
 import { runApPaymentDraft } from '../../src/services/accounting/ap-payment-draft.js';
 import { runArReceiptClose } from '../../src/services/accounting/ar-receipt-close.js';
+import { extractOobCode, notifyOutOfBand } from './private-notifier.js';
 import { SYNTHETIC_WORLD } from './world.js';
 
 const tempDirs: string[] = [];
@@ -35,13 +36,6 @@ function makeWriteConfig(stateDir: string): Config {
     priorityDemo: false,
     accounting,
   } as Config;
-}
-
-function extractOobCode(filePath: string): string {
-  const txt = readFileSync(filePath, 'utf8');
-  const m = /^code=([A-Z2-9-]+)$/m.exec(txt);
-  if (!m) throw new Error('No code in out-of-band approval file');
-  return m[1];
 }
 
 function parseQuery(query: unknown): Record<string, unknown> {
@@ -171,12 +165,10 @@ describe('Phase 3: CLOSETIV (acct_ar_receipt_close) & QINVOICES/CLOSEQIV (acct_a
         ],
         dryRun: true,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
     expect(preview.status).toBe('preview');
-    const code = extractOobCode(
-      (preview.approval as { outOfBandChannel: string }).outOfBandChannel,
-    );
+    const code = extractOobCode(preview.approval);
 
     const res = await runArReceiptClose(
       fakeClient,
@@ -192,7 +184,7 @@ describe('Phase 3: CLOSETIV (acct_ar_receipt_close) & QINVOICES/CLOSEQIV (acct_a
         dryRun: false,
         approvalCode: code,
       },
-      { stateDir, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
+      { stateDir, notifyOutOfBand, companyScope: SYNTHETIC_WORLD.company, runSdkJob },
     );
 
     expect(res.status).toBe('done');
@@ -216,6 +208,7 @@ describe('Phase 3: CLOSETIV (acct_ar_receipt_close) & QINVOICES/CLOSEQIV (acct_a
 
     let draftExists = false;
     let paymentClosed = false;
+    let priorFinal = false;
     let hfncLines: Array<Record<string, unknown>> = [];
 
     const fakeClient = makeFakeClient(async (path, params) => {
@@ -260,6 +253,17 @@ describe('Phase 3: CLOSETIV (acct_ar_receipt_close) & QINVOICES/CLOSEQIV (acct_a
         }
         return {
           value: [
+            ...(priorFinal
+              ? [
+                  {
+                    IVNUM: 'QP260002',
+                    ACCNAME: SYNTHETIC_WORLD.suppliers.local,
+                    BOOKNUM: 'PAY-2026-001',
+                    FINAL: 'Y',
+                    TOTPRICE: 550,
+                  },
+                ]
+              : []),
             {
               IVNUM: SYNTHETIC_WORLD.drafts.inv1,
               ACCNAME: SYNTHETIC_WORLD.suppliers.local,
@@ -295,6 +299,7 @@ describe('Phase 3: CLOSETIV (acct_ar_receipt_close) & QINVOICES/CLOSEQIV (acct_a
       },
       {
         stateDir,
+        notifyOutOfBand,
         companyScope: SYNTHETIC_WORLD.company,
         runSdkJob: async () => ({
           ok: true,
@@ -330,6 +335,7 @@ describe('Phase 3: CLOSETIV (acct_ar_receipt_close) & QINVOICES/CLOSEQIV (acct_a
       },
       {
         stateDir,
+        notifyOutOfBand,
         companyScope: SYNTHETIC_WORLD.company,
         runSdkJob: async () => ({
           ok: true,
@@ -361,6 +367,7 @@ describe('Phase 3: CLOSETIV (acct_ar_receipt_close) & QINVOICES/CLOSEQIV (acct_a
       },
       {
         stateDir,
+        notifyOutOfBand,
         companyScope: SYNTHETIC_WORLD.company,
         runSdkJob: async () => ({
           ok: true,
@@ -396,6 +403,7 @@ describe('Phase 3: CLOSETIV (acct_ar_receipt_close) & QINVOICES/CLOSEQIV (acct_a
       },
       {
         stateDir,
+        notifyOutOfBand,
         companyScope: SYNTHETIC_WORLD.company,
         runSdkJob: async (job) => {
           resumeJob = job;
@@ -443,6 +451,7 @@ describe('Phase 3: CLOSETIV (acct_ar_receipt_close) & QINVOICES/CLOSEQIV (acct_a
       },
       {
         stateDir,
+        notifyOutOfBand,
         companyScope: SYNTHETIC_WORLD.company,
         runSdkJob: async () => ({
           ok: true,
@@ -454,10 +463,36 @@ describe('Phase 3: CLOSETIV (acct_ar_receipt_close) & QINVOICES/CLOSEQIV (acct_a
       },
     );
     expect(closePreview.status).toBe('preview');
-    const code = extractOobCode(
-      (closePreview.approval as { outOfBandChannel: string }).outOfBandChannel,
-    );
+    const code = extractOobCode(closePreview.approval);
 
+    priorFinal = true;
+    const duplicate = await runApPaymentClose(
+      fakeClient,
+      config,
+      {
+        items: [
+          {
+            ivnum: SYNTHETIC_WORLD.drafts.inv1,
+            booknum: 'PAY-2026-001',
+            accName: SYNTHETIC_WORLD.suppliers.local,
+            expectedTotal: '550.00',
+            expectedMarks: [{ ivnum: SYNTHETIC_WORLD.finals.pinv1, paySum: '400.00' }],
+            expectedAdvance: '150.00',
+          },
+        ],
+        dryRun: false,
+        approvalCode: code,
+      },
+      {
+        stateDir,
+        companyScope: SYNTHETIC_WORLD.company,
+        runSdkJob: async () => {
+          throw new Error('Unexpected dispatch');
+        },
+      },
+    );
+    expect(duplicate.refusal?.code).toBe('PAYMENT_ALREADY_FINAL_FOR_BOOKNUM');
+    priorFinal = false;
     const closedRes = await runApPaymentClose(
       fakeClient,
       config,
@@ -477,6 +512,7 @@ describe('Phase 3: CLOSETIV (acct_ar_receipt_close) & QINVOICES/CLOSEQIV (acct_a
       },
       {
         stateDir,
+        notifyOutOfBand,
         companyScope: SYNTHETIC_WORLD.company,
         runSdkJob: async (job) => {
           expect(job.kind).toBe('procedure');

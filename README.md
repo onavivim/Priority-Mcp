@@ -185,7 +185,7 @@ When `PRIORITY_ACCOUNTING_MODE` is unset or `off` (default), **zero** accounting
 - **Isolated Web SDK worker:** Every Web SDK read, staging action, and procedure runs FIFO in a dedicated `child_process.fork()` worker with hard deadline `SIGKILL`, automatic respawn, and zero-retry execution (`retryMode: 'never'`).
 - **Fail-closed procedures & wildcard guards:** `CLOSEFNC` verifies the exact single-field `FNCTRANS.FNCNUM` dialog before overwriting Priority's `*` wildcard default with `^T\d+$`; unexpected dialogs cancel immediately.
 - **Persistent quarantine & cross-process locks:** Uncertain mutations enter a 180-second cooldown and persistent quarantine outside Git (`PRIORITY_ACCOUNTING_STATE_DIR`); no blind re-dispatch.
-- **Approval v2 for Tier 3 closers:** Single-use codes bind `toolName`, exact `targetKey`, canonical input hash, live state `fingerprint`, `periodProof`, and `configRevision`. Production defaults to out-of-band (`stdio`) or external `issuer` (`http`); `inline` is restricted to `--demo`.
+- **Approval v2 for Tier 3 closers:** Single-use codes bind `toolName`, exact `targetKey`, canonical input hash, live state `fingerprint`, `periodProof`, and `configRevision`. Production defaults to out-of-band with an injected notifier (`stdio`) or external `issuer` (`http`); `inline` is restricted to `--demo`.
 - **Generic-write bypass guard:** When `PRIORITY_ACCOUNTING_MODE=write` is active, raw `priority_create_record` / `priority_update_record` / `priority_add_line` / `priority_delete_line` are blocked on sensitive accounting forms unless explicitly exempted.
 - **Zero-PII repository gate:** `npm run check:privacy` enforces placeholder-only fixtures and blocks real IDs, tokens, or tenant data from ever entering Git.
 
@@ -229,7 +229,7 @@ Key environment variables when enabling live accounting writes:
 - `PRIORITY_ACCOUNTING_MODE`: `off` (default) | `read` | `write`
 - `PRIORITY_TOOL_PROFILE=accounting`: focuses the tool surface on accounting + reusable core tools (`priority_ar_open_items`, `priority_customer_receipts_cheques`, `priority_close_invoice`, `priority_print_document`)
 - `PRIORITY_ACCOUNTING_STATE_DIR` / `PRIORITY_ACCOUNTING_EXPORT_DIR`: absolute directories **outside** any Git worktree (required for `write` mode / PCN874 private `0600` exports)
-- `PRIORITY_APPROVAL_DELIVERY`: `outofband` (default on `stdio`), `elicit`, `issuer` (required on `http`), or `inline` (`--demo` only)
+- `PRIORITY_APPROVAL_DELIVERY`: `outofband` (requires an injected notifier on `stdio`), `elicit`, `issuer` (required on `http`), or `inline` (`--demo` only)
 - `PRIORITY_ACCOUNTING_PILOT` / `PRIORITY_ACCOUNTING_ENABLED_TOOLS`: restrict live rollout to a single piloted tool or explicit allowlist
 
 ---
@@ -369,26 +369,13 @@ Open **Settings > MCP Servers > Add**, and paste the same JSON config as Claude 
 
 Add to your Windsurf MCP configuration with the same JSON structure as Claude Desktop.
 
-### Docker (Remote / HTTP mode)
+### Docker and remote access
 
-```bash
-docker run -p 127.0.0.1:3000:3000 \
-  -e MCP_HTTP_HOST=0.0.0.0 \
-  -e MCP_HTTP_AUTH_TOKEN="$MCP_HTTP_AUTH_TOKEN" \
-  -e MCP_TRANSPORT=http \
-  -e PRIORITY_API_URL="https://your-server.com/odata/Priority" \
-  -e PRIORITY_ENVIRONMENT="tabula.ini" \
-  -e PRIORITY_COMPANY="demodata" \
-  -e PRIORITY_USERNAME="apiuser" \
-  -e PRIORITY_PASSWORD="your-password" \
-  priority-mcp-server:0.2.0
-```
-
----
+Both services require loopback. Use a local HTTPS reverse proxy in the same network namespace. See [deployment and approval settings](docs/deployment.md#remote-access-and-approvals).
 
 ## Configuration
 
-Preferred token variable: `PRIORITY_PAT`. `PRIORITY_BASE_URL` can supply the URL through the `.ini` segment, with `PRIORITY_COMPANY` appended. HTTP defaults: host `127.0.0.1`, 30-minute idle sessions, maximum 100 sessions. Non-loopback binding requires `MCP_HTTP_AUTH_TOKEN`; optional `MCP_HTTP_ALLOWED_ORIGINS` allows specific browser origins. `REQUEST_TIMEOUT_MS` defaults to 120000.
+Preferred token variable: `PRIORITY_PAT`. `PRIORITY_BASE_URL` can supply the URL through the `.ini` segment, with `PRIORITY_COMPANY` appended. HTTP defaults: host `127.0.0.1`, 30-minute idle sessions, maximum 100 sessions. Direct non-loopback binding is refused. Optional `MCP_HTTP_ALLOWED_ORIGINS` allows specific browser origins. `REQUEST_TIMEOUT_MS` defaults to 120000.
 
 All configuration is via environment variables. Validated on startup — the server fails fast with a clear error if anything is missing.
 

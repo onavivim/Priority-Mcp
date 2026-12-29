@@ -7,8 +7,7 @@ import { effectiveGrants } from '../authz/evaluate.js';
 import { ipInNetwork, isIpAddress } from '../authz/ip.js';
 import { hashPassword } from '../authz/password.js';
 import type { ODataSource } from '../authz/priority-directory.js';
-import { readPriorityDirectory } from '../authz/priority-directory.js';
-import { applyPriorityDirectory } from '../authz/priority-sync.js';
+import { type SyncApplyResult, syncPriorityDirectory } from '../authz/priority-sync.js';
 import type { AdminSession, AuthzStore, UserRecord } from '../authz/store.js';
 import type { Grant } from '../authz/types.js';
 import { AuthzError } from '../authz/types.js';
@@ -25,7 +24,12 @@ import {
 } from './copy.js';
 import { fetchFieldNames } from './metadata.js';
 import { prioritySourceFromEnv } from './priority-source.js';
-import { accessAllowsWrite, buildPrivilegeTree, nestScreenToggles } from './screen-tree.js';
+import {
+  accessAllowsWrite,
+  buildPriorityMenu,
+  buildPrivilegeTree,
+  nestScreenToggles,
+} from './screen-tree.js';
 import { styles } from './styles.js';
 import * as views from './views.js';
 
@@ -208,6 +212,7 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
           allowUnknownFields: store.allowUnknownFields(),
           manualPermissions: store.manualPermissions(),
           starScreens: store.starScreenGrants(),
+          mirrorPriorityRead: store.mirrorPriorityRead(),
         },
       ),
     );
@@ -217,9 +222,9 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     const session = required(c);
     const source = options.directory ?? prioritySourceFromEnv();
     if (!source) throw new AuthzError(400, 'החיבור לפריוריטי לא הוגדר בשרת.');
-    let result: ReturnType<typeof applyPriorityDirectory>;
+    let result: SyncApplyResult;
     try {
-      result = applyPriorityDirectory(store, await readPriorityDirectory(source));
+      result = await syncPriorityDirectory(store, source);
     } catch (error) {
       if (error instanceof AuthzError) throw error;
       throw new AuthzError(500, 'העדכון מפריוריטי נכשל. נסו שוב בעוד רגע.');
@@ -385,6 +390,47 @@ export function createAdminApp(store: AuthzStore, options: AdminOptions) {
     return c.html(
       await showUser(store, session, user, c, options.readOnly !== false, issued.token),
     );
+  });
+  app.post('/users/:id/branch', (c) => {
+    const session = required(c);
+    const id = c.req.param('id');
+    const { action, index, revision } = c.get('form');
+    if (action !== 'read' && action !== 'block' && action !== 'reset')
+      throw new AuthzError(400, 'פעולה לא תקינה');
+    store.transaction(() => {
+      const user = store.userById(id);
+      if (!user) throw new AuthzError(404, 'משתמש לא נמצא');
+      const roles = store.rolesForUser(id).flatMap((role) => store.permissionsFor('role', role.id));
+      const access = personAccess(
+        store,
+        user,
+        roles,
+        store.permissionsFor('user', id),
+        options.readOnly !== false,
+      );
+      if (!access.branchReady) throw new AuthzError(403, 'נדרש סנכרון מסכים תקין');
+      const model = views.branchModel(user, access);
+      if (model.revision !== revision)
+        throw new AuthzError(409, 'העץ השתנה. רעננו את הדף ונסו שוב.');
+      const branch = model.nodes[Number(index)];
+      if (!branch || String(Number(index)) !== index) throw new AuthzError(400, 'ענף לא תקין');
+      const forms = new Set<string>();
+      function collect(node: typeof model.root) {
+        if (!node.menu && node.ceilingAccess && !node.locked) forms.add(node.form);
+        node.children?.forEach(collect);
+      }
+      collect(branch);
+      if (!forms.size) throw new AuthzError(400, 'אין מסכים מורשים בענף');
+      store.setScreenChoices(user, [...forms], action);
+      record(store, session, 'screen_branch', {
+        userId: id,
+        action,
+        branch: branch.label,
+        count: forms.size,
+        revision,
+      });
+    });
+    return c.redirect(`/users/${id}?notice=saved#branch-${index}`, 303);
   });
   app.post('/users/:id/screens', async (c) => {
     const session = required(c);
@@ -1005,15 +1051,30 @@ function personAccess(
       .map((grant) => grant.value),
   );
   const ceilingForms = user.ceilingEnforced ? store.formCeilingFor(user.id) : [];
-  const ceilingFields = user.ceilingEnforced ? store.fieldCeilingFor(user.id) : [];
-  const manual = store.manualPermissions() && user.ceilingEnforced && !user.formsKnown;
+  const ceilingFields = user.ceilingEnforced
+    ? store.fieldCeilingFor(user.id).filter((f) => f.restriction === 'hidden')
+    : [];
+  const mirrored = store.mirrorPriorityRead();
+  const choices = mirrored ? store.screenChoices(user) : new Map<string, string>();
+  const mirrorReady =
+    mirrored &&
+    user.priorityActive &&
+    user.formsKnown &&
+    user.syncStatus !== 'failed' &&
+    user.syncStatus !== 'never' &&
+    store.lastSync()?.status !== 'failed';
+  const manual = !mirrored && store.manualPermissions() && user.ceilingEnforced && !user.formsKnown;
   const apiForms = new Set(store.apiFormNames() ?? []);
   const names = manual
     ? SCREEN_GROUPS.flatMap((group) => [group.form, ...group.children])
     : [...new Set([...ceilingForms.map((form) => form.form), ...COMMON_FORMS])];
-  const canWrite = accessAllowsWrite(merged);
+  const canWrite = !mirrored && accessAllowsWrite(merged);
+  const deniedRead = merged.some(
+    (grant) => grant.scope === 'access' && grant.effect === 'deny' && grant.value === 'read',
+  );
+  const ceilingByForm = new Map(ceilingForms.map((item) => [item.form, item]));
   const flat = names.map((form) => {
-    const cap = ceilingForms.find((item) => item.form === form);
+    const cap = ceilingByForm.get(form);
     const locked = manual
       ? !(form.endsWith('_SUBFORM') || apiForms.has(form))
       : user.ceilingEnforced && (!user.formsKnown || !cap);
@@ -1026,7 +1087,13 @@ function personAccess(
           : locked
             ? 'priority'
             : '';
-    const open = allowed.has(form) && !denied.has(form) && !denied.has('*');
+    const open = mirrored
+      ? choices.get(form) !== 'block' &&
+        mirrorReady &&
+        !deniedRead &&
+        !!cap &&
+        (form.endsWith('_SUBFORM') || apiForms.has(form))
+      : allowed.has(form) && !denied.has(form) && !denied.has('*');
     const allowedHere = open && !locked;
     const note = !user.ceilingEnforced
       ? 'לא מקושר לפריוריטי'
@@ -1040,13 +1107,21 @@ function personAccess(
               : 'פתוח לקריאה ולשינוי'
             : manual
               ? 'סגור עד שתפתחו אותו כאן. תת-מסך נפתח בנפרד.'
-              : 'כבוי ידנית כאן. פריוריטי עדיין מתיר את המסך.';
+              : mirrored
+                ? 'המסך סגור לקריאה בחיבור. נדרשים סנכרון תקין וגישה דרך ממשק פריוריטי.'
+                : 'כבוי ידנית כאן. פריוריטי עדיין מתיר את המסך.';
     return {
       form,
       label: heFormChoice(form),
       allowed: allowedHere,
+      managed: mirrored,
       locked,
-      note,
+      note:
+        choices.get(form) === 'block' && cap
+          ? 'חסום ידנית בחיבור'
+          : choices.get(form) === 'read' && allowedHere
+            ? 'פתוח לקריאה בלבד לפי בחירה ידנית'
+            : note,
       ceilingAccess: cap?.access ?? ('' as const),
       lockKind,
     };
@@ -1127,9 +1202,14 @@ function personAccess(
           ? 'בפריוריטי לא נמצאה לאדם הזה גישה לאף מסך, ולכן אי אפשר לפתוח כלום.'
           : user.syncDetail || 'ההרשאות הוגבלו לפי מה שפתוח בפריוריטי.';
   return {
-    readOnly,
+    readOnly: readOnly || mirrored,
     canWrite,
+    branchReady: mirrorReady && user.ceilingEnforced && !!user.priorityLogin,
+    mirrorPriorityRead: mirrored,
     screens: user.ceilingEnforced ? screens : [],
+    priorityMenu: user.ceilingEnforced
+      ? buildPriorityMenu(screens, store.priorityMenuFor(user))
+      : [],
     fields: user.ceilingEnforced ? fields : [],
     others: store
       .listSelectableUsers()
@@ -1138,12 +1218,12 @@ function personAccess(
     pending: store.listPendingLinks(),
     fieldsNotice: !user.ceilingEnforced
       ? ''
-      : !user.fieldsKnown
+      : !user.fieldsKnown || (mirrored && user.fieldsStale)
         ? 'unknown'
         : user.fieldsStale
           ? 'stale'
           : '',
-    allowUnknownFields: store.allowUnknownFields(),
+    allowUnknownFields: !mirrored && store.allowUnknownFields(),
     manualPermissions: manual,
     syncLine,
     replacedRoleRule: replaced,

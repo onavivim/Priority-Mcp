@@ -5,10 +5,13 @@ import {
   fsyncSync,
   openSync,
   readFileSync,
+  readdirSync,
   renameSync,
+  statSync,
+  unlinkSync,
   writeSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import type { ApprovalDeliveryMode } from './config.js';
 import { ensurePrivateDir } from './locks.js';
 
@@ -72,8 +75,8 @@ export interface IssuedApprovalPreview {
   expiresAt: string;
   /** Included ONLY in `--demo` `inline` mode; omitted in `outofband`, `elicit`, and `issuer`. */
   approvalCode?: string;
-  /** File path where out-of-band code was written (mode 0o600), outside MCP tool text value. */
-  outOfBandChannel?: string;
+  /** Neutral channel label; never the file path, which would let the agent read its own code. */
+  outOfBandChannel?: 'out-of-band';
   hint: string;
 }
 
@@ -87,13 +90,13 @@ export interface ApprovalDeliveryDeps {
   stateDir: string;
   /** Required for `issuer` mode (HMAC-SHA256 verification of externally issued tokens). */
   issuerSecret?: string;
+  requestDir?: string;
   /** Optional private out-of-band notifier (e.g., stderr or local owner CLI notification). */
   notifyOutOfBand?: (notice: {
     approvalId: string;
     tool: string;
     subject: string;
     code: string;
-    filePath: string;
     expiresAt: string;
   }) => void;
   /** Optional MCP `elicitation/create` bridge for `elicit` mode. */
@@ -177,10 +180,6 @@ function spentRecordPath(stateDir: string, codeHash: string): string {
   return join(approvalsDir(stateDir), `${codeHash}.spent.json`);
 }
 
-function outOfBandPath(stateDir: string, approvalId: string): string {
-  return join(stateDir, 'approvals-outofband', `${approvalId}.txt`);
-}
-
 function writeExclusivePrivate(path: string, content: string): void {
   const dir = dirname(path);
   ensurePrivateDir(dir);
@@ -198,7 +197,7 @@ function writeExclusivePrivate(path: string, content: string): void {
  * Issue a preview-bound approval token for a Tier 3 accounting action.
  * Enforces delivery policy:
  *  - `inline`: ONLY in `--demo` mode (throws otherwise).
- *  - `outofband`: writes code to a private 0o600 file + private notifier, NEVER includes code in preview!
+ *  - `outofband`: requires a private notifier, NEVER includes code in preview!
  *  - `elicit`: returns fingerprint/metadata; actual approval happens interactively via MCP elicitation.
  *  - `issuer`: returns fingerprint/metadata for external issuer signing.
  */
@@ -231,6 +230,25 @@ export function issueAccountingApproval(
   }
 
   if (deps.delivery === 'issuer') {
+    const dir = deps.requestDir ?? process.env.PRIORITY_APPROVAL_REQUEST_DIR;
+    if (dir) {
+      if (!isAbsolute(dir) || !deps.issuerSecret || deps.issuerSecret.length < 32)
+        throw new Error('Private issuer directory and signing key required');
+      ensurePrivateDir(dir);
+      for (const file of readdirSync(dir)) {
+        if (!/^[a-f0-9-]{36}\.request$/.test(file)) continue;
+        const path = join(dir, file);
+        try {
+          if (statSync(path).mtimeMs + ACCOUNTING_APPROVAL_TTL_MS < now) unlinkSync(path);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        }
+      }
+      writeExclusivePrivate(
+        join(dir, `${approvalId}.request`),
+        JSON.stringify({ approvalId, binding, fingerprint, expiresAtMs }),
+      );
+    }
     return {
       approvalId,
       delivery: 'issuer',
@@ -266,26 +284,28 @@ export function issueAccountingApproval(
     }
 
     if (deps.delivery === 'outofband') {
-      const oobFile = outOfBandPath(deps.stateDir, approvalId);
-      writeExclusivePrivate(
-        oobFile,
-        `approvalId=${approvalId}\ntool=${binding.tool}\nsubject=${binding.subject}\nfingerprint=${fingerprint}\nexpiresAt=${expiresAt}\ncode=${code}\n`,
-      );
-      deps.notifyOutOfBand?.({
-        approvalId,
-        tool: binding.tool,
-        subject: binding.subject,
-        code,
-        filePath: oobFile,
-        expiresAt,
-      });
+      try {
+        if (!deps.notifyOutOfBand) throw new Error();
+        deps.notifyOutOfBand({
+          approvalId,
+          tool: binding.tool,
+          subject: binding.subject,
+          code,
+          expiresAt,
+        });
+      } catch {
+        unlinkSync(activeRecordPath(deps.stateDir, codeHash));
+        throw new Error(
+          'APPROVAL_DELIVERY_UNAVAILABLE: configure a private notifier or use issuer delivery.',
+        );
+      }
       return {
         approvalId,
         delivery: 'outofband',
         fingerprint,
         issuedAt,
         expiresAt,
-        outOfBandChannel: oobFile,
+        outOfBandChannel: 'out-of-band',
         hint: 'Approval code was delivered out-of-band (withheld from tool output). Owner must read the private out-of-band channel and supply the code explicitly.',
       };
     }
@@ -411,7 +431,7 @@ export async function verifyAndSpendAccountingApproval(
       tool: binding.tool,
       subject: binding.subject,
       fingerprint: expectedFingerprint,
-      summary: `${binding.tool} on ${binding.subject} (${binding.rowIdentities.length} item(s))`,
+      summary: `${binding.tool} on ${binding.subject} in ${binding.companyScope} (${binding.rowIdentities.length} item(s)) ${JSON.stringify(binding.amounts)}`,
     });
     if (!resp.approved) {
       return {
@@ -542,6 +562,13 @@ export async function verifyAndSpendAccountingApproval(
   }
 
   const stored = JSON.parse(readFileSync(active, 'utf8')) as StoredApprovalRecord;
+  if (stored.delivery !== deps.delivery) {
+    return {
+      ok: false,
+      code: 'APPROVAL_DELIVERY_MISMATCH',
+      reason: 'Approval was issued under a different delivery mode; run a fresh preview.',
+    };
+  }
   const checked = checkBindingMatch(stored, binding, expectedFingerprint, now);
   if (!checked.ok) return checked;
 

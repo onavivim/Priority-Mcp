@@ -1,4 +1,15 @@
 /** One grant. User grants replace role grants for the same scope and value. */
+export type PriorityMenuType = 'M' | 'F' | 'P' | 'R';
+
+export interface PriorityMenuEntry {
+  code: string;
+  type: PriorityMenuType;
+  title: string;
+  parent: string;
+  parentType: PriorityMenuType;
+  access: 'read' | 'write';
+}
+
 export interface Grant {
   effect: 'allow' | 'deny';
   scope: 'tool' | 'access' | 'entity' | 'field' | 'print';
@@ -26,6 +37,7 @@ export interface FieldCeiling {
  * an admin allow cannot widen it. Missing when the user was never linked.
  */
 export interface PriorityCeiling {
+  rowScopeUnverified?: boolean;
   enforced: boolean;
   syncStatus: CeilingSyncStatus;
   priorityLogin: string;
@@ -71,6 +83,7 @@ export interface Principal {
    * Omitted means off.
    */
   manualPermissions?: boolean;
+  mirrorPriorityRead?: boolean;
 }
 
 export interface Decision {

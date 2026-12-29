@@ -1,4 +1,4 @@
-import { decodeRepeated } from './odata-query.js';
+import { decodeRepeated, formReferences } from './odata-query.js';
 import type { Grant } from './types.js';
 
 const PRESET = 'sensitive-cost-price';
@@ -199,9 +199,29 @@ export function deniedFieldUse(
   entities: string[],
   rules: FieldRule[],
   writing: boolean,
+  isLine = false,
 ): string | undefined {
   if (rules.length === 0) return undefined;
-  return walk(args, entities, rules, writing, 0);
+  const line = isLine ? lineScope(args) : undefined;
+  if (!line) return walk(args, entities, rules, writing, 0);
+  const parent = entities.filter((entity) => entity !== line.subform);
+  return (
+    walk(line.rest, parent, rules, writing, 0) ?? walk(line.row, [line.subform], rules, writing, 0)
+  );
+}
+
+/** Line tools write `data` and address `lineKeys` on the sub-form, not on the parent screen. */
+function lineScope(
+  args: unknown,
+): { subform: string; row: unknown[]; rest: Record<string, unknown> } | undefined {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return undefined;
+  const { data, lineKeys, ...rest } = args as Record<string, unknown>;
+  if (typeof rest.subform !== 'string' || (data === undefined && lineKeys === undefined)) {
+    return undefined;
+  }
+  const subform = formReferences(rest.subform)?.at(-1);
+  if (!subform) return undefined;
+  return { subform, row: [data, lineKeys], rest };
 }
 
 function walk(

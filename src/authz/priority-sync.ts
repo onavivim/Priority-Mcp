@@ -1,4 +1,8 @@
-import type { DirectoryReport } from './priority-directory.js';
+import {
+  type DirectoryReport,
+  type ODataSource,
+  readPriorityDirectory,
+} from './priority-directory.js';
 import type { AuthzStore } from './store.js';
 import { AuthzError } from './types.js';
 
@@ -22,7 +26,31 @@ export function applyPriorityDirectory(
   return store.transaction(() => applyInside(store, report));
 }
 
+const running = new WeakMap<AuthzStore, Promise<SyncApplyResult>>();
+
+/**
+ * Reads Priority and applies the snapshot, one sync per store at a time.
+ * A caller that arrives mid-sync shares the running one, so an older snapshot
+ * is never applied over a newer one.
+ */
+export function syncPriorityDirectory(
+  store: AuthzStore,
+  source: ODataSource,
+): Promise<SyncApplyResult> {
+  const current = running.get(store);
+  if (current) return current;
+  const run = readPriorityDirectory(source)
+    .then((report) => applyPriorityDirectory(store, report))
+    .finally(() => running.delete(store));
+  running.set(store, run);
+  return run;
+}
+
 function applyInside(store: AuthzStore, report: DirectoryReport): SyncApplyResult {
+  if (store.hasColumnSchema() && !report.columnSchema) {
+    report.coverage.truncated = true;
+    report.coverage.fieldPrivileges = 'unavailable';
+  }
   const detail = hebrewDetail(report);
   if (report.coverage.users !== 'imported') {
     store.recordSync({
@@ -36,8 +64,16 @@ function applyInside(store: AuthzStore, report: DirectoryReport): SyncApplyResul
   if (report.coverage.apiForms === 'imported' && report.apiForms) {
     store.replaceApiForms(report.apiForms);
   }
-  const truncated = report.coverage.truncated;
+  const effective =
+    report.coverage.effectiveFormPrivileges === true &&
+    report.usersComplete &&
+    report.users.length > 0;
+  if (effective && !report.coverage.truncated && report.coverage.formPrivileges === 'imported') {
+    store.enablePriorityReadMirror();
+  }
+  const truncated = report.coverage.truncated || (store.mirrorPriorityRead() && !effective);
   const formsKnown = !truncated && report.coverage.formPrivileges === 'imported';
+  if (formsKnown && report.columnSchema) store.saveColumnSchema(report.columnSchema);
   const fieldsKnown = !truncated && report.coverage.fieldPrivileges === 'imported';
   const status = truncated
     ? 'failed'
@@ -81,6 +117,7 @@ function applyInside(store: AuthzStore, report: DirectoryReport): SyncApplyResul
         skipped.push(user.login);
         continue;
       }
+      if (formsKnown) store.replacePriorityMenu(saved.id, user.login, user.menu ?? []);
       if (saved.created) created += 1;
       else updated += 1;
       seen.push(user.login.trim());
@@ -142,5 +179,7 @@ function hebrewDetail(report: DirectoryReport): string {
     const more = missing.length > 12 ? ` ועוד ${missing.length - 12}` : '';
     parts.push(`לאנשים האלה לא נמצאה גישה לאף מסך בפריוריטי, ולכן אין להם גישה: ${shown}${more}.`);
   }
+  if (report.columnSchema)
+    parts.push('הרשאות העמודות סונכרנו. קריאת נתונים חסומה עד לאימות הרשאות הרשומות.');
   return parts.join(' ');
 }

@@ -1,5 +1,5 @@
 import { fork } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, utimesSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,6 +32,7 @@ import {
   releaseWorkspaceReservation,
   reserveWorkspace,
 } from '../../src/lib/accounting/locks.js';
+import { reviewRequest } from '../../src/lib/accounting/operator.js';
 import { SYNTHETIC_WORLD } from './world.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -267,7 +268,7 @@ describe('Accounting Approvals v2 (SHA-256 binding, atomic single-use, delivery 
     expect(fp1).toBe(fp2);
   });
 
-  it('outofband delivery withholds code from preview, writes 0600 channel, enforces single-use, and NEVER echoes code in errors', async () => {
+  it('outofband delivery withholds code from preview, requires a private notifier, enforces single-use, and NEVER echoes code in errors', async () => {
     const stateDir = makeStateDir();
     let clock = Date.parse('2026-11-30T10:00:00Z');
     let capturedCode = '';
@@ -277,7 +278,7 @@ describe('Accounting Approvals v2 (SHA-256 binding, atomic single-use, delivery 
       isDemo: false,
       stateDir,
       now: () => clock,
-      notifyOutOfBand: (n: { code: string; filePath: string }) => {
+      notifyOutOfBand: (n: { code: string }) => {
         capturedCode = n.code;
       },
     };
@@ -287,7 +288,21 @@ describe('Accounting Approvals v2 (SHA-256 binding, atomic single-use, delivery 
     expect(preview.approvalCode).toBeUndefined();
     expect(JSON.stringify(preview)).not.toContain(capturedCode);
     expect(capturedCode).toMatch(/^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/);
-    expect(readFileSync(preview.outOfBandChannel as string, 'utf8')).toContain(capturedCode);
+    // The operator's file path is never handed to the agent; only a neutral label is.
+    expect(preview.outOfBandChannel).toBe('out-of-band');
+    expect(JSON.stringify(preview)).not.toContain(stateDir.replace(/\\/g, '\\\\'));
+    expect(() =>
+      issueAccountingApproval(baseBinding, { ...deps, notifyOutOfBand: undefined }),
+    ).toThrow('APPROVAL_DELIVERY_UNAVAILABLE');
+    expect(existsSync(join(stateDir, 'approvals-outofband'))).toBe(false);
+
+    // A code issued out-of-band is refused once the configured delivery mode changes
+    const mismatched = await verifyAndSpendAccountingApproval(baseBinding, capturedCode, {
+      ...deps,
+      delivery: 'inline',
+      isDemo: true,
+    });
+    expect(mismatched).toMatchObject({ ok: false, code: 'APPROVAL_DELIVERY_MISMATCH' });
 
     // Wrong code refused without echoing submitted code
     const wrongCode = 'AAAA-BBBB-CCCC';
@@ -329,6 +344,48 @@ describe('Accounting Approvals v2 (SHA-256 binding, atomic single-use, delivery 
     const expired = await verifyAndSpendAccountingApproval(baseBinding, capturedCode, deps);
     expect(expired.ok).toBe(false);
     if (!expired.ok) expect(expired.code).toBe('APPROVAL_EXPIRED');
+  });
+
+  it('requires an independent decision and rejects changed, expired and replayed requests', async () => {
+    const stateDir = makeStateDir();
+    const secret = 'test-only-synthetic-private-issuer-123456';
+    const deps = {
+      stateDir,
+      requestDir: join(stateDir, 'queue'),
+      delivery: 'issuer' as const,
+      isDemo: false,
+      issuerSecret: secret,
+    };
+    const { approvalId: id, fingerprint } = issueAccountingApproval(baseBinding, deps);
+    const review = (answer: string, now = Date.now) =>
+      reviewRequest(
+        deps.requestDir,
+        id,
+        secret,
+        async (details) => {
+          expect(details).toContain(fingerprint);
+          expect(details).toContain('1234.56');
+          return answer;
+        },
+        now,
+      );
+    await expect(review('no')).rejects.toThrow('Declined');
+    await expect(
+      review(`APPROVE ${id}`, () => Date.now() + ACCOUNTING_APPROVAL_TTL_MS + 1),
+    ).rejects.toThrow('expired');
+    const token = await review(`APPROVE ${id}`);
+    await expect(review(`APPROVE ${id}`)).rejects.toThrow();
+    expect(
+      (
+        await verifyAndSpendAccountingApproval(
+          { ...baseBinding, amounts: { totalDebit: '5' } },
+          token,
+          deps,
+        )
+      ).ok,
+    ).toBe(false);
+    expect((await verifyAndSpendAccountingApproval(baseBinding, token, deps)).ok).toBe(true);
+    expect((await verifyAndSpendAccountingApproval(baseBinding, token, deps)).ok).toBe(false);
   });
 
   it('supports issuer HMAC tokens (single-use), elicit mode (fail-closed when unsupported), and demo-only inline', async () => {

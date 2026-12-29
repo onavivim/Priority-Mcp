@@ -18,6 +18,14 @@ import { createServer } from './server.js';
 
 export const SESSION_TTL_MS = 30 * 60_000;
 export const MAX_SESSIONS = 100;
+export const DEFAULT_MAX_SESSIONS_PER_USER = 5;
+
+export function maxSessionsPerUserFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.PRIORITY_MCP_MAX_SESSIONS_PER_USER?.trim();
+  if (!raw) return DEFAULT_MAX_SESSIONS_PER_USER;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_SESSIONS_PER_USER;
+}
 const backendPool = new Map<string, { client: PriorityClient; references: number }>();
 function acquireBackend(config: Config, logger: Logger) {
   // Only backend configuration belongs in the identity; listening ports and HTTP tokens do not.
@@ -58,6 +66,8 @@ export interface HttpOptions {
   ) => McpServer;
   /** Required when config.priorityAuthz is on. Holds per-user tokens. */
   authz?: AuthzStore;
+  /** Defaults to PRIORITY_MCP_MAX_SESSIONS_PER_USER, then 5. Applies to per-user tokens only. */
+  maxSessionsPerUser?: number;
 }
 interface Session {
   transport: StreamableHTTPServerTransport;
@@ -100,6 +110,8 @@ export async function startHttpServer(config: Config, logger: Logger, options: H
       'Non-loopback HTTP binding requires MCP_HTTP_AUTH_TOKEN or PRIORITY_AUTHZ=on (per-user tokens).',
     );
   }
+  if (!isLoopbackHost(config.mcpHttpHost))
+    throw new Error('Bind MCP to loopback and use a local HTTPS reverse proxy for remote access.');
   if (config.priorityAuthz && !options.authz) {
     throw new Error('PRIORITY_AUTHZ=on requires the permissions database to be open.');
   }
@@ -112,6 +124,7 @@ export async function startHttpServer(config: Config, logger: Logger, options: H
     ? { client: options.client, release: () => {} }
     : acquireBackend(config, logger);
   const now = options.now ?? Date.now;
+  const perUser = options.maxSessionsPerUser ?? maxSessionsPerUserFromEnv();
   const sessions = new Map<string, Session>();
   const records = new Set<Session>(); // Includes pending initializes so concurrent init cannot exceed the cap.
   const origins = new Set(config.mcpHttpAllowedOrigins ?? []);
@@ -138,6 +151,19 @@ export async function startHttpServer(config: Config, logger: Logger, options: H
         .filter((record) => !record.active && now() - record.lastUsed >= SESSION_TTL_MS)
         .map(dispose),
     );
+  }
+  /** Make room for one more session by closing this user's least recently used idle ones. */
+  async function evictForUser(userId: string): Promise<boolean> {
+    const owned = [...records].filter((record) => record.userId === userId);
+    const idle = owned
+      .filter((record) => !record.active && !record.closing)
+      .sort((a, b) => a.lastUsed - b.lastUsed);
+    const excess = owned.length - perUser + 1;
+    if (excess <= 0) return true;
+    if (idle.length < excess) return false;
+    await Promise.all(idle.slice(0, excess).map(dispose));
+    // Another initialize may have claimed the freed slot while the evicted sessions closed.
+    return [...records].filter((record) => record.userId === userId).length < perUser;
   }
   async function handle(req: IncomingMessage, res: ServerResponse) {
     if (stopping) {
@@ -233,6 +259,14 @@ export async function startHttpServer(config: Config, logger: Logger, options: H
     }
     if (req.method !== 'POST' || !isInitializeRequest(body)) {
       sendJson(res, 400, { error: 'Send an initialize request without a session id first.' });
+      return;
+    }
+    if (
+      principal &&
+      (!(await evictForUser(principal.id)) ||
+        [...records].filter((r) => r.userId === principal.id).length >= perUser)
+    ) {
+      sendJson(res, 429, { error: 'Session limit reached for this user' }, { 'Retry-After': '60' });
       return;
     }
     if (records.size >= MAX_SESSIONS) {

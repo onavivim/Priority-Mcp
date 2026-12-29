@@ -1,3 +1,4 @@
+import type { PriorityMenuEntry } from '../authz/types.js';
 import { SCREEN_GROUPS, type ScreenGroup } from './screens.js';
 
 /** Priority-style privilege mark: write, read, closed, or mixed descendants. */
@@ -6,6 +7,8 @@ export type PrivilegeMark = 'W' | 'R' | 'X' | '!';
 /** Minimal screen row the privilege tree groups and marks. */
 export interface TreeScreen {
   form: string;
+  menu?: boolean;
+  managed?: boolean;
   label: string;
   allowed: boolean;
   locked: boolean;
@@ -173,7 +176,7 @@ export function rollupMarks(marks: readonly PrivilegeMark[]): PrivilegeMark {
 export function descendantMarks(screen: TreeScreen): PrivilegeMark[] {
   const own = screen.ownMark ?? screen.mark ?? 'X';
   const nested = (screen.children ?? []).flatMap((child) => descendantMarks(child));
-  return [own, ...nested];
+  return screen.menu && nested.length ? nested : [own, ...nested];
 }
 
 export function nestScreenToggles<T extends TreeScreen>(
@@ -219,6 +222,79 @@ function decorateNode<T extends TreeScreen>(screen: T, ctx: PrivilegeContext): T
   } as T;
   node.mark = children && children.length > 0 ? rollupMarks(descendantMarks(node)) : ownMark;
   return node;
+}
+
+export function buildPriorityMenu(
+  screens: TreeScreen[],
+  entries: PriorityMenuEntry[],
+): TreeScreen[] {
+  const byForm = new Map<string, TreeScreen>();
+  for (const screen of screens) {
+    byForm.set(screen.form, screen);
+    for (const child of screen.children ?? []) byForm.set(child.form, child);
+  }
+  const children = new Map<string, Map<string, PriorityMenuEntry>>();
+  for (const entry of entries) {
+    const parent = `${entry.parentType}:${entry.parent}`;
+    const siblings = children.get(parent) ?? new Map<string, PriorityMenuEntry>();
+    siblings.set(`${entry.type}:${entry.code}`, entry);
+    children.set(parent, siblings);
+  }
+  const collator = new Intl.Collator('he', { numeric: true });
+  const placed = new Set<string>();
+  const lineage = new Set<string>();
+  // Repeated placements under different menus are legitimate. Limit malformed graphs.
+  let remaining = 30000;
+  function visit(parent: string): TreeScreen[] {
+    if (lineage.has(parent) || lineage.size >= 40 || remaining <= 0) return [];
+    lineage.add(parent);
+    const siblings = [...(children.get(parent)?.values() ?? [])].sort(
+      (a, b) => collator.compare(a.title, b.title) || a.code.localeCompare(b.code),
+    );
+    const nodes: TreeScreen[] = [];
+    for (const entry of siblings) {
+      const key = `${entry.type}:${entry.code}`;
+      if (lineage.has(key) || remaining <= 0) continue;
+      const screen = byForm.get(entry.code);
+      if (entry.type === 'F' && !screen) continue;
+      remaining -= 1;
+      const nested = visit(key);
+      if (entry.type !== 'F') {
+        nodes.push({
+          form: entry.code,
+          label: entry.title,
+          menu: true,
+          ceilingAccess: entry.access,
+          allowed: false,
+          locked: false,
+          note: '',
+          children: nested,
+        });
+      } else if (screen) {
+        placed.add(entry.code);
+        nodes.push({ ...screen, label: `${entry.title} (${entry.code})`, children: nested });
+      }
+    }
+    lineage.delete(parent);
+    return nodes;
+  }
+  const nodes = visit('M:MAIN');
+  if (nodes.length === 0) return [];
+  const extra = [...byForm.values()]
+    .filter((screen) => !placed.has(screen.form))
+    .map((screen) => ({ ...screen, children: undefined }));
+  if (extra.length) {
+    nodes.push({
+      form: '',
+      label: 'מסכים ללא שיוך לתפריט',
+      menu: true,
+      allowed: false,
+      locked: false,
+      note: '',
+      children: extra,
+    });
+  }
+  return nodes;
 }
 
 export function groupScreenModules(screens: TreeScreen[]): ScreenModule[] {

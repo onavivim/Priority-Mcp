@@ -134,6 +134,68 @@ describe('screen name canonicalization', () => {
   });
 });
 
+describe('line tools authorize the sub-form', () => {
+  const writer = (extra: Grant[]) =>
+    person([
+      allow('access', 'write'),
+      allow('access', 'irreversible'),
+      allow('entity', 'AINVOICES'),
+      ...extra,
+    ]);
+  const line = {
+    form: 'AINVOICES',
+    key: 'IV1',
+    subform: 'AINVOICEITEMS_SUBFORM',
+    lineKeys: { KLINE: 1 },
+  };
+
+  it('denies add, update, and delete when the sub-form is denied', () => {
+    const limited = writer([deny('entity', 'AINVOICEITEMS_SUBFORM')]);
+    const calls: Array<[string, Record<string, unknown>]> = [
+      ['priority_add_line', { form: 'AINVOICES', key: 'IV1', subform: line.subform, data: {} }],
+      ['priority_update_line', { ...line, data: { TQUANT: 2 } }],
+      ['priority_delete_line', line],
+    ];
+    for (const [tool, args] of calls) {
+      const decision = decide(limited, tool, args);
+      expect(decision.reason, tool).toBe('entity_denied');
+      expect(decision.detail, tool).toBe('AINVOICEITEMS_SUBFORM');
+    }
+    expect(
+      decide(limited, 'priority_update_line', { ...line, subform: 'ainvoiceitems_subform' }).reason,
+    ).toBe('entity_denied');
+  });
+
+  it('checks line data against the sub-form column rules', () => {
+    const both = writer([
+      allow('entity', 'AINVOICEITEMS_SUBFORM'),
+      deny('field', 'AINVOICEITEMS_SUBFORM.PRICE'),
+    ]);
+    const price = decide(both, 'priority_update_line', { ...line, data: { PRICE: 10 } });
+    expect(price.reason).toBe('field_denied');
+    expect(price.detail).toBe('PRICE');
+    expect(
+      decide(both, 'priority_add_line', {
+        form: 'AINVOICES',
+        key: 'IV1',
+        subform: line.subform,
+        data: { PARTNAME: 'P1', PRICE: 10 },
+      }).reason,
+    ).toBe('field_denied');
+    expect(decide(both, 'priority_update_line', { ...line, data: { TQUANT: 2 } }).allow).toBe(true);
+  });
+
+  it('does not apply a parent-only column hide to the line', () => {
+    const parentHide = writer([
+      allow('entity', 'AINVOICEITEMS_SUBFORM'),
+      deny('field', 'AINVOICES.PRICE'),
+    ]);
+    expect(decide(parentHide, 'priority_update_line', { ...line, data: { PRICE: 10 } }).allow).toBe(
+      true,
+    );
+  });
+});
+
 describe('print permission', () => {
   it('blocks a PDF when a field on the form is hidden unless print is granted', () => {
     const base = [
